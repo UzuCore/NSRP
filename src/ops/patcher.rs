@@ -1177,6 +1177,10 @@ fn extract_program_staged(
         native_error
     };
 
+    if crate::integrity::is_mismatch(&native_error) {
+        return Err(native_error
+            .context("Program integrity validation failed; compatibility retry refused"));
+    }
     let helper = match crate::process::nca_compatibility_tool(hactool) {
         Ok(helper) => helper,
         Err(_) => {
@@ -2010,6 +2014,40 @@ mod tests {
             Some(&exefs),
             &cancel
         ));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent Stage334 synthetic plain metadata fixture"]
+    fn stage397_program_integrity_failure_cannot_fall_back() -> Result<()> {
+        let reference = std::env::current_dir()?.join("_qa/stage334_metadata_edit_reference");
+        let root = tempfile::tempdir()?;
+        let prod = reference.join("synthetic.keys");
+        let keys = KeySet::load_with_local_title_keys(&prod)?;
+        let mut bytes = fs::read(reference.join("plain_clear_header.nca"))?;
+        bytes[0x403] ^= 0x7f;
+        let source = root.path().join("bad.nca");
+        fs::write(&source, &bytes)?;
+        let tool = root.path().join("hactoolnet.exe");
+        fs::write(&tool, b"not an executable")?;
+        let out = root.path().join("romfs");
+        fs::create_dir(&out)?;
+        let e = extract_program(
+            &source,
+            None,
+            Some(&out),
+            None,
+            &tool,
+            &prod,
+            &keys,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(crate::integrity::is_mismatch(&e));
+        assert!(fs::read_dir(&out)?.next().is_none());
+        assert_eq!(fs::read(&source)?, bytes);
+        assert_eq!(fs::read(&tool)?, b"not an executable");
+        println!("STAGE397_PROGRAM_GUARD typed=true output_unchanged=true");
         Ok(())
     }
 

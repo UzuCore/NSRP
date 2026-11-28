@@ -109,7 +109,9 @@ pub fn decrypt_header(encrypted_header: &[u8], keys: &KeySet) -> Result<NcaInfo>
 /// has a matching nonzero digest and the declared extents are bounded.
 pub(crate) fn read_extraction_header(data: &[u8], keys: &KeySet) -> Result<NcaInfo> {
     if data.get(0x200..0x204) != Some(b"NCA3") {
-        return decrypt_header(data, keys);
+        let info = decrypt_header(data, keys)?;
+        validate_extraction_fs_hashes(&info)?;
+        return Ok(info);
     }
     ensure!(
         data.len() >= NCA_XTS_HEADER_SIZE,
@@ -126,13 +128,33 @@ pub(crate) fn read_extraction_header(data: &[u8], keys: &KeySet) -> Result<NcaIn
         let fs_at = 0x400 + section.index * 0x200;
         let hash_at = 0x280 + section.index * 32;
         let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
-        ensure!(
+        crate::integrity::require_match(
             u16::from_le_bytes(fs[..2].try_into()?) == 2
                 && info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
-            "Clear NCA3 filesystem header digest mismatch"
-        );
+            "Clear NCA3 filesystem header digest mismatch",
+        )?;
     }
     Ok(info)
+}
+
+/// Read-only NCA3 inspection checks declared descriptor digests before
+/// filtering sections or deciding that a filesystem layout is unsupported.
+pub(crate) fn validate_extraction_fs_hashes(info: &NcaInfo) -> Result<()> {
+    if &info.decrypted_header[0x200..0x204] != b"NCA3" {
+        return Ok(());
+    }
+    for section in &info.sections {
+        let fs_at = 0x400 + section.index * 0x200;
+        let hash_at = 0x280 + section.index * 32;
+        let expected = &info.decrypted_header[hash_at..hash_at + 32];
+        if expected.iter().any(|&b| b != 0) {
+            crate::integrity::require_match(
+                expected == Sha256::digest(&info.decrypted_header[fs_at..fs_at + 0x200]).as_slice(),
+                "NCA3 filesystem header digest mismatch",
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn parse_decrypted_header(header: Vec<u8>) -> Result<NcaInfo> {

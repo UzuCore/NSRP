@@ -266,3 +266,41 @@ compressed-base overlays verify the full physical IVFC before extraction.
 Both real pairs matched LibHac by relative path and SHA256 (500 RomFS
 files, 10 ExeFS files). This qualifies those observed layouts, not all
 possible storage compositions.
+
+
+## Stage 381-410: integrity-safe fallback boundaries and verification throughput
+
+A typed integrity mismatch now survives the native reader's error context
+chain. CNMT, Control, Program and generic NCA extraction do not retry such
+a failure with LibHac. Generic extraction preserves the raw file, while
+metadata/Program extraction refuses publication. Valid but unqualified
+layouts still use the existing compatibility backend: this is deliberately
+not a claim that the remaining four LibHac dependencies have been removed.
+The independent plaintext hash-type-None PFS0 and RomFS probes both failed
+with the pinned helper, so no unsupported geometry was promoted. Metadata
+fallback requires a unique bounded CNMT file and rejects reparse points;
+Control output requires one bounded control.nacp.
+
+Native metadata and NCA readers retain stable read-only source handles.
+BKTR retains the original base/patch handles through verification and
+extraction, rechecking identity/size/time before returning. Windows share
+mode denies concurrent writes/deletes during these reads.
+
+IVFC verification uses bounded digest windows (up to 1 MiB) and sequential
+child reads (up to 2 MiB) instead of alternating source seeks per batch.
+Large compressed-base overlays can use at most four independent contiguous
+block ranges, after authenticating the entire parent level. Each range
+verifies all of its blocks including the padded last block. The independent
+synthetic benchmark checks exact read-byte counts, seek counts, corruption
+at four positions, and pre-cancellation. No hash layer is skipped. The
+additional worker memory is bounded; timings for retail compressed BKTR
+are not inferred from a synthetic file benchmark.
+
+XCI preset comparison additionally accepts independently verified full-line
+semicolon/hash comments, case-insensitive field/section names and quoted
+decimal values. Four opaque-payload references match all three native
+creation paths. Duplicate fields, inline comments, changed encrypted
+GameCard_Info fields and other unqualified presets remain conservative
+fallback cases. SparseStorage and combined type-6 layouts remain
+unqualified; independent valid layout fixtures are still required.
+No new key handling or proprietary game extraction is introduced here.

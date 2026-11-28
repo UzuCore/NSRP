@@ -26,7 +26,9 @@ use crate::{
             SectionReader, partitionfs_integrity_required, skip_hash_romfs_prefix,
             supports_xts_partition, supports_xts_romfs, verify_partitionfs_hashes,
         },
-        native_repack::{IvfcLevel, ivfc_levels, verify_ivfc, verify_ivfc_reader},
+        native_repack::{
+            IvfcLevel, ivfc_levels, verify_ivfc, verify_ivfc_reader, verify_ivfc_reader_parallel,
+        },
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -78,6 +80,12 @@ pub struct NativeFsStats {
 /// or sparse bytes as the logical filesystem. Only the independently
 /// bounded CompressionStorage geometry below is accepted for standalone data.
 fn validate_standard_storage(fs: &[u8], section: &NcaSection, header_hash: &[u8]) -> Result<()> {
+    if header_hash.iter().any(|&b| b != 0) {
+        crate::integrity::require_match(
+            header_hash == Sha256::digest(fs).as_slice(),
+            "Filesystem header digest mismatch",
+        )?;
+    }
     ensure!(
         fs[5] == 0
             && fs[0x100..0x140].iter().all(|&b| b == 0)
@@ -90,10 +98,10 @@ fn validate_standard_storage(fs: &[u8], section: &NcaSection, header_hash: &[u8]
         // A declared digest is not optional. Retain the old all-zero
         // synthetic/legacy descriptor route without claiming authentication.
         if header_hash.iter().any(|&b| b != 0) {
-            ensure!(
+            crate::integrity::require_match(
                 header_hash == Sha256::digest(fs).as_slice(),
-                "RomFS filesystem header digest mismatch"
-            );
+                "RomFS filesystem header digest mismatch",
+            )?;
         }
         let master_size = read_u32(fs, 0x10)?;
         if master_size != 0 {
@@ -105,10 +113,10 @@ fn validate_standard_storage(fs: &[u8], section: &NcaSection, header_hash: &[u8]
     }
 
     if fs[0x178..0x1a0].iter().any(|&b| b != 0) {
-        ensure!(
+        crate::integrity::require_match(
             header_hash == Sha256::digest(fs).as_slice(),
-            "Compressed NCA filesystem header SHA256 mismatch"
-        );
+            "Compressed NCA filesystem header SHA256 mismatch",
+        )?;
         validate_standalone_compressed_layout(fs, section.size)?;
     }
     Ok(())
@@ -185,8 +193,9 @@ fn unpack_nca_region_selected(
 ) -> Result<NativeFsStats> {
     ensure!(want_romfs || want_exefs, "No NCA filesystem requested");
     ensure_not_cancelled(cancel)?;
-    let mut file = File::open(container)?;
-    let container_size = file.metadata()?.len();
+    let mut file = crate::atomic_file::open_stable_input(container)?;
+    let source_stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+    let container_size = source_stamp.length;
     ensure!(
         nca_base
             .checked_add(nca_size)
@@ -289,6 +298,7 @@ fn unpack_nca_region_selected(
         )?;
     }
     ensure!(stats.total() > 0, "native NCA produced no files");
+    crate::atomic_file::check_stable_input(container, &file, &source_stamp)?;
     Ok(stats)
 }
 
@@ -313,11 +323,13 @@ pub fn unpack_patched_nca(
     if !want_romfs {
         return unpack_nca_selected(patch_path, output, keys, cancel, false, want_exefs);
     }
-    let mut patch = File::open(patch_path)?;
-    let patch_size = patch.metadata()?.len();
+    let mut patch = crate::atomic_file::open_stable_input(patch_path)?;
+    let patch_stamp = crate::atomic_file::SourceStamp::capture(&patch)?;
+    let patch_size = patch_stamp.length;
     let mut patch_header = [0u8; NCA_XTS_HEADER_SIZE];
     patch.read_exact(&mut patch_header)?;
     let patch_info = decrypt_header(&patch_header, keys)?;
+    crate::formats::nca::validate_extraction_fs_hashes(&patch_info)?;
     patch_info.validate_region_size(patch_size)?;
     // A complete replacement filesystem is independent of the base.
     if !patch_info
@@ -327,11 +339,13 @@ pub fn unpack_patched_nca(
     {
         return unpack_nca_selected(patch_path, output, keys, cancel, want_romfs, want_exefs);
     }
-    let mut base = File::open(base_path)?;
-    let base_size = base.metadata()?.len();
+    let mut base = crate::atomic_file::open_stable_input(base_path)?;
+    let base_stamp = crate::atomic_file::SourceStamp::capture(&base)?;
+    let base_size = base_stamp.length;
     let mut base_header = [0u8; NCA_XTS_HEADER_SIZE];
     base.read_exact(&mut base_header)?;
     let base_info = decrypt_header(&base_header, keys)?;
+    crate::formats::nca::validate_extraction_fs_hashes(&base_info)?;
     base_info.validate_region_size(base_size)?;
     let base_romfs = base_info
         .sections
@@ -385,10 +399,10 @@ pub fn unpack_patched_nca(
         if section.encryption_type == 4 {
             ensure!(fs[2] == 0 && fs[3] == 3, "BKTR section is not RomFS IVFC");
             let hash_at = 0x280 + section.index * 0x20;
-            ensure!(
+            crate::integrity::require_match(
                 patch_info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
-                "BKTR filesystem header SHA256 does not match NCA section descriptor"
-            );
+                "BKTR filesystem header SHA256 does not match NCA section descriptor",
+            )?;
             has_patch_section = true;
         }
     }
@@ -423,18 +437,21 @@ pub fn unpack_patched_nca(
                 base_path, patch_path, base_romfs, section, fs, base_key, patch_key,
             )?;
             let virtual_size = reader.virtual_size();
+            // All verification and extraction workers reuse the validated
+            // immutable map with independent source handles.
+            let reader_template = reader.shared_template(base_path, patch_path)?;
             if compressed_base {
                 ensure!(
                     fs[0xc8..0xe8].iter().any(|&b| b != 0),
                     "Compressed base BKTR overlay requires authenticated IVFC"
                 );
-                verify_ivfc_reader(&mut reader, fs, virtual_size, cancel)
-                    .context("Compressed base BKTR overlay physical IVFC")?;
+                let workers = num_cpus::get().min(4);
+                verify_ivfc_reader_parallel(&mut reader, fs, virtual_size, cancel, workers, || {
+                    reader_template.open()
+                })
+                .context("Compressed base BKTR overlay physical IVFC")?;
+                reader_template.validate_sources()?;
             }
-
-            // All workers decode the same BKTR mappings. Parse and validate
-            // them once, then give each worker independent source handles.
-            let reader_template = reader.shared_template(base_path, patch_path)?;
             if fs[0x178..0x1a0].iter().any(|byte| *byte != 0) {
                 // The raw BKTR overlay contains the compressed physical
                 // image. CompressionStorage maps the final IVFC data level
@@ -497,6 +514,8 @@ pub fn unpack_patched_nca(
         stats.total() > 0,
         "Native BKTR extraction produced no files"
     );
+    crate::atomic_file::check_stable_input(base_path, &base, &base_stamp)?;
+    crate::atomic_file::check_stable_input(patch_path, &patch, &patch_stamp)?;
     Ok(stats)
 }
 
@@ -601,10 +620,10 @@ pub fn unpack_patched_manual_from_package(
         "Manual BKTR storage is not the verified empty-patch variant"
     );
     let hash_offset = 0x280 + section.index * 0x20;
-    ensure!(
+    crate::integrity::require_match(
         patch_info.decrypted_header[hash_offset..hash_offset + 32] == Sha256::digest(fs)[..],
-        "Manual BKTR FS header SHA-256 mismatch"
-    );
+        "Manual BKTR FS header SHA-256 mismatch",
+    )?;
     let relocation = collect_relocations_from_reader(
         &mut patch,
         0,

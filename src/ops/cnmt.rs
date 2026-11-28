@@ -456,12 +456,17 @@ pub fn extract_and_parse_cnmts(
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
-        if let Some(info) = native_keys
-            .as_ref()
-            .and_then(|keys| read_cnmt_from_container_entry(container, entry, keys, cancel).ok())
-        {
-            result.push(info);
-            continue;
+        if let Some(keys) = native_keys.as_ref() {
+            match read_cnmt_from_container_entry(container, entry, keys, cancel) {
+                Ok(info) => {
+                    result.push(info);
+                    continue;
+                }
+                Err(error) if crate::integrity::is_mismatch(&error) => {
+                    return Err(error.context("Metadata integrity validation failed"));
+                }
+                Err(_) => {}
+            }
         }
         ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
         let nca_name = canonical_cnmt_nca_name(&entry.name)?;
@@ -506,12 +511,18 @@ pub(crate) fn extract_and_parse_cnmts_best_effort(
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
-        if let Some(info) = native_keys
-            .as_ref()
-            .and_then(|keys| read_cnmt_from_container_entry(container, entry, keys, cancel).ok())
-        {
-            result.push(info);
-            continue;
+        if let Some(keys) = native_keys.as_ref() {
+            match read_cnmt_from_container_entry(container, entry, keys, cancel) {
+                Ok(info) => {
+                    result.push(info);
+                    continue;
+                }
+                Err(error) if crate::integrity::is_mismatch(&error) => {
+                    report_failure(entry, "metadata integrity validation failed");
+                    continue;
+                }
+                Err(_) => {}
+            }
         }
         ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
         let stage = tempfile::Builder::new()
@@ -602,6 +613,10 @@ pub fn parse_cnmt_nca_file(
         Err(error) => error,
     };
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    if crate::integrity::is_mismatch(&native_error) {
+        return Err(native_error
+            .context("Metadata integrity validation failed; compatibility retry refused"));
+    }
     if !cfg!(feature = "legacy-hactoolnet") {
         return Err(native_error)
             .context("Native metadata read failed; compatibility helpers disabled");
@@ -660,7 +675,7 @@ fn extract_cnmt_payload(
     let output = run_tool(&helper, args, out_dir.parent(), cancel)?;
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     if output.success()
-        && let Some(path) = find_cnmt_payload(out_dir)
+        && let Some(path) = find_cnmt_payload(out_dir)?
     {
         return Ok(path);
     }
@@ -670,19 +685,39 @@ fn extract_cnmt_payload(
     )
 }
 
-fn find_cnmt_payload(out_dir: &Path) -> Option<PathBuf> {
-    walkdir::WalkDir::new(out_dir)
-        .into_iter()
-        .filter_map(|entry| entry.ok())
-        .find(|entry| {
-            entry.file_type().is_file()
-                && entry
-                    .path()
-                    .extension()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|value| value.eq_ignore_ascii_case("cnmt"))
-        })
-        .map(|entry| entry.path().to_path_buf())
+fn find_cnmt_payload(out_dir: &Path) -> Result<Option<PathBuf>> {
+    let mut found = None;
+    for entry in walkdir::WalkDir::new(out_dir).follow_links(false) {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        ensure!(
+            meta.is_file() || meta.is_dir(),
+            "Unexpected file type in metadata output"
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(
+                meta.file_attributes() & 0x400 == 0,
+                "Reparse point in metadata output"
+            );
+        }
+        if meta.is_file()
+            && entry
+                .path()
+                .extension()
+                .and_then(|v| v.to_str())
+                .is_some_and(|v| v.eq_ignore_ascii_case("cnmt"))
+        {
+            ensure!(found.is_none(), "Ambiguous CNMT compatibility output");
+            ensure!(
+                (0x20..=MAX_CNMT_PAYLOAD).contains(&meta.len()),
+                "Invalid CNMT compatibility payload size"
+            );
+            found = Some(entry.path().to_path_buf());
+        }
+    }
+    Ok(found)
 }
 
 pub fn get_nacp_summary_from_control_nca(
@@ -794,13 +829,18 @@ fn extract_control_romfs_staged(
             .prefix("nsrp_native_control_")
             .tempdir_in(parent)?;
         let staged_romfs = stage.path().join("romfs");
-        if native_fs::unpack_nca_selected(control_nca, stage.path(), &keys, cancel, true, false)
-            .is_ok()
-            && contains_control_nacp(&staged_romfs)
+        match native_fs::unpack_nca_selected(control_nca, stage.path(), &keys, cancel, true, false)
         {
-            fs::remove_dir_all(romfs)?;
-            fs::rename(staged_romfs, romfs)?;
-            return Ok(());
+            Ok(_) if contains_control_nacp(&staged_romfs) => {
+                fs::remove_dir_all(romfs)?;
+                fs::rename(staged_romfs, romfs)?;
+                return Ok(());
+            }
+            Err(error) if crate::integrity::is_mismatch(&error) => {
+                return Err(error
+                    .context("Control integrity validation failed; compatibility retry refused"));
+            }
+            _ => {}
         }
     }
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
@@ -873,7 +913,7 @@ fn contains_control_nacp(romfs: &Path) -> bool {
             count += 1;
         }
     }
-    count >= 1
+    count == 1
 }
 
 pub fn get_title_from_control_nca(
@@ -1116,6 +1156,70 @@ pub fn select_latest_by_title(cnmts: &[CnmtInfo]) -> Vec<CnmtInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage386_compatibility_output_requires_unique_bounded_metadata() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        assert!(find_cnmt_payload(root)?.is_none());
+        fs::write(root.join("one.cnmt"), [0u8; 0x40])?;
+        assert_eq!(find_cnmt_payload(root)?, Some(root.join("one.cnmt")));
+        fs::write(root.join("two.CNMT"), [0u8; 0x40])?;
+        assert!(find_cnmt_payload(root).is_err());
+        fs::remove_file(root.join("two.CNMT"))?;
+        fs::write(root.join("one.cnmt"), [0u8; 3])?;
+        assert!(find_cnmt_payload(root).is_err());
+        fs::write(root.join("control.nacp"), vec![0u8; 0x4000])?;
+        assert!(contains_control_nacp(root));
+        fs::create_dir(root.join("duplicate"))?;
+        fs::write(root.join("duplicate/CONTROL.NACP"), vec![0u8; 0x4000])?;
+        assert!(!contains_control_nacp(root));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent Stage334 and Stage311 plain fixtures only"]
+    fn stage388_known_digest_failure_does_not_launch_compatibility_helper() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa");
+        let reference = root.join("stage334_metadata_edit_reference");
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let tools = temp.path().join("tools");
+        fs::create_dir(&tools)?;
+        let helper = tools.join("hactoolnet.exe");
+        fs::write(&helper, b"not an executable; must not launch")?;
+        let prod = reference.join("synthetic.keys");
+        let source = reference.join("plain_clear_header.nca");
+        let mut raw = fs::read(&source)?;
+        raw[0x408] ^= 1;
+        let bad = temp.path().join("bad.cnmt.nca");
+        fs::write(&bad, &raw)?;
+        let out = temp.path().join("parsed");
+        let e =
+            parse_cnmt_nca_file(&bad, "bad.cnmt.nca", &out, &helper, &prod, &cancel).unwrap_err();
+        assert!(crate::integrity::is_mismatch(&e));
+        assert!(!out.exists());
+        let entry = ContainerEntry {
+            name: "bad.cnmt.nca".into(),
+            offset: 0,
+            size: raw.len() as u64,
+        };
+        let retry = temp.path().join("retry");
+        let e =
+            extract_and_parse_cnmts(&bad, &[entry], &retry, &helper, &prod, &cancel).unwrap_err();
+        assert!(crate::integrity::is_mismatch(&e));
+        assert_eq!(fs::read_dir(&retry)?.count(), 0);
+        let control_out = temp.path().join("control");
+        let e = extract_control_romfs(&bad, &control_out, &helper, &prod, &cancel).unwrap_err();
+        assert!(crate::integrity::is_mismatch(&e));
+        assert!(!control_out.exists());
+        assert_eq!(fs::read(&bad)?, raw);
+        assert_eq!(fs::read(&helper)?, b"not an executable; must not launch");
+        println!(
+            "STAGE388_METADATA_GUARD strict_read=true no_disk_retry=true control=true source_unchanged=true"
+        );
+        Ok(())
+    }
 
     #[test]
     fn stage135_metadata_and_control_failure_preserve_existing_outputs() -> Result<()> {

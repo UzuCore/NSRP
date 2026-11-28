@@ -19,7 +19,6 @@ use aes::{Aes128, cipher::KeyInit};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
     io::{Cursor, Read, Seek, SeekFrom},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -46,16 +45,19 @@ pub(crate) fn read_cnmt_from_nca_region_with_cancel(
     keys: &KeySet,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>> {
-    let mut file = File::open(container)?;
-    let container_size = file.metadata()?.len();
-    read_cnmt_from_nca_reader(
+    let mut file = crate::atomic_file::open_stable_input(container)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+    let container_size = stamp.length;
+    let result = read_cnmt_from_nca_reader(
         &mut file,
         container_size,
         nca_offset,
         nca_size,
         keys,
         cancel,
-    )
+    )?;
+    crate::atomic_file::check_stable_input(container, &file, &stamp)?;
+    Ok(result)
 }
 
 /// Decode CNMT from an in-memory metadata NCA without a temporary file.
@@ -124,6 +126,8 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
         // lack the descriptor, so retain their narrowly bounded probes.
         let fs_at = 0x400 + section.index * 0x200;
         let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
+        let hash_at = 0x280 + section.index * 32;
+        let header_hash = &info.decrypted_header[hash_at..hash_at + 32];
         // Plain CTR cannot interpret sparse/compressed storage or skip-layer
         // hash encryption. Keep those on their explicit compatibility path.
         if fs[5] != 0
@@ -135,8 +139,6 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
         if !matches!((fs[2], fs[3]), (1, 2) | (0, 0)) {
             continue;
         }
-        let hash_at = 0x280 + section.index * 32;
-        let header_hash = &info.decrypted_header[hash_at..hash_at + 32];
         let authenticated = partitionfs_integrity_required(fs, header_hash)?;
         let mut plaintext = match section.encryption_type {
             1 => SectionReader::new(&mut *file, nca_offset, section, None),
@@ -366,10 +368,10 @@ impl<'a, R: Read + Seek> SectionReader<'a, R> {
         let fs_at = 0x400 + section.index * 0x200;
         let hash_at = 0x280 + section.index * 32;
         let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
-        ensure!(
+        crate::integrity::require_match(
             info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
-            "Skip-layer RomFS header hash mismatch"
-        );
+            "Skip-layer RomFS header hash mismatch",
+        )?;
         let prefix =
             skip_hash_romfs_prefix(fs, section).context("Unsupported skip-layer RomFS geometry")?;
         let mut reader = Self::new(
@@ -392,10 +394,10 @@ impl<'a, R: Read + Seek> SectionReader<'a, R> {
         let fs_at = 0x400 + section.index * 0x200;
         let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
         let hash_at = 0x280 + section.index * 32;
-        ensure!(
+        crate::integrity::require_match(
             info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
-            "XTS filesystem header digest mismatch"
-        );
+            "XTS filesystem header digest mismatch",
+        )?;
         let key = derive_xts_section_key(info, keys)?;
         let cipher = Xts128::new(
             Aes128::new_from_slice(&key[..16])?,
@@ -425,10 +427,10 @@ pub(crate) fn partitionfs_integrity_required(fs: &[u8], header_hash: &[u8]) -> R
     }
     let layers = u32::from_le_bytes(fs[0x2c..0x30].try_into()?);
     if header_hash.iter().any(|&b| b != 0) {
-        ensure!(
+        crate::integrity::require_match(
             header_hash == Sha256::digest(fs).as_slice(),
-            "PartitionFS filesystem header digest mismatch"
-        );
+            "PartitionFS filesystem header digest mismatch",
+        )?;
     }
     if layers == 0 && fs[8..0x40].iter().all(|&b| b == 0) {
         return Ok(false);
@@ -484,10 +486,10 @@ pub(crate) fn verify_partitionfs_hashes<R: Read + Seek>(
     let mut hashes = vec![0; hash_len as usize];
     reader.seek(SeekFrom::Start(hash_at))?;
     reader.read_exact(&mut hashes)?;
-    ensure!(
+    crate::integrity::require_match(
         Sha256::digest(&hashes)[..] == fs[8..40],
-        "PartitionFS master digest mismatch"
-    );
+        "PartitionFS master digest mismatch",
+    )?;
     reader.seek(SeekFrom::Start(data_at))?;
     // Read complete batches of hash blocks instead of reopening the CTR
     // cipher or seeking the backing reader for each tiny hash block.
@@ -506,10 +508,10 @@ pub(crate) fn verify_partitionfs_hashes<R: Read + Seek>(
             let hash = hashes
                 .get(hash_index)
                 .context("PartitionFS hash coverage incomplete")?;
-            ensure!(
+            crate::integrity::require_match(
                 Sha256::digest(chunk)[..] == *hash,
-                "PartitionFS data digest mismatch"
-            );
+                "PartitionFS data digest mismatch",
+            )?;
             hash_index += 1;
         }
         left -= count as u64;

@@ -322,15 +322,20 @@ pub fn extract(
             let unpack_dir = unpack_temp.path().join("unpacked");
             fs::create_dir_all(&unpack_dir)?;
             let mut manual_base = None;
+            let mut integrity_error = None;
             let native_result = native_keys.as_ref().and_then(|keys| {
                 match native_fs::unpack_nca(&output_path, &unpack_dir, keys, cancel) {
                     Ok(stats) if stats.total() > 0 && unpack_has_output(&unpack_dir) => Some(stats),
+                    Err(error) if crate::integrity::is_mismatch(&error) => {
+                        integrity_error = Some(error);
+                        None
+                    }
                     _ => {
                         // An incomplete native attempt must never mingle
                         // with another native strategy or the tool fallback.
                         let _ = fs::remove_dir_all(&unpack_dir);
                         fs::create_dir_all(&unpack_dir).ok()?;
-                        native_fs::unpack_patched_manual_from_package(
+                        match native_fs::unpack_patched_manual_from_package(
                             &output_path,
                             input,
                             &entries,
@@ -338,12 +343,17 @@ pub fn extract(
                             &unpack_dir,
                             keys,
                             cancel,
-                        )
-                        .ok()
-                        .map(|(stats, matched_base)| {
-                            manual_base = Some(matched_base);
-                            stats
-                        })
+                        ) {
+                            Ok((stats, matched_base)) => {
+                                manual_base = Some(matched_base);
+                                Some(stats)
+                            }
+                            Err(error) if crate::integrity::is_mismatch(&error) => {
+                                integrity_error = Some(error);
+                                None
+                            }
+                            Err(_) => None,
+                        }
                     }
                 }
             });
@@ -378,7 +388,11 @@ pub fn extract(
             let mut has_output = false;
             let mut detail =
                 "Native NCA extraction failed; LibHac compatibility backend unavailable".to_owned();
-            if let Ok(hactoolnet) = crate::process::nca_compatibility_tool(hactool) {
+            if let Some(error) = integrity_error {
+                detail = format!(
+                    "Native integrity validation failed; compatibility retry refused: {error:#}"
+                );
+            } else if let Ok(hactoolnet) = crate::process::nca_compatibility_tool(hactool) {
                 let mut net_args = vec![
                     OsString::from("-k"),
                     prod_keys.as_os_str().to_owned(),
@@ -733,6 +747,45 @@ mod tests {
             fs::read(recovery.path().join("tree/romfs/file"))?,
             b"complete tree"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent Stage334 synthetic plain metadata fixture"]
+    fn stage398_general_extract_keeps_raw_after_integrity_failure() -> Result<()> {
+        let reference = std::env::current_dir()?.join("_qa/stage334_metadata_edit_reference");
+        let root = tempfile::tempdir()?;
+        let prod = root.path().join("prod.keys");
+        fs::copy(reference.join("synthetic.keys"), &prod)?;
+        let mut bytes = fs::read(reference.join("plain_clear_header.nca"))?;
+        bytes[0x408] ^= 1;
+        let source = root.path().join("bad.nca");
+        fs::write(&source, &bytes)?;
+        let package = root.path().join("synthetic.nsp");
+        crate::formats::pfs0::build_from_paths(&[("bad.nca".into(), source.clone())], &package)?;
+        let tool = root.path().join("hactoolnet.exe");
+        fs::write(&tool, b"not an executable")?;
+        let out = root.path().join("output");
+        let mut logs = Vec::new();
+        extract(
+            &package,
+            &out,
+            &root.path().join("work"),
+            &tool,
+            &prod,
+            &ExtractOptions::default(),
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &mut |line| logs.push(line),
+        )?;
+        assert_eq!(fs::read(out.join("bad.nca"))?, bytes);
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("compatibility retry refused"))
+        );
+        assert_eq!(fs::read(&source)?, bytes);
+        assert_eq!(fs::read(&tool)?, b"not an executable");
+        println!("STAGE398_EXTRACT_GUARD raw_preserved=true fallback_refused=true");
         Ok(())
     }
 

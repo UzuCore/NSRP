@@ -222,21 +222,19 @@ pub(crate) fn verify_ivfc(section: &[u8], header: &[u8], levels: &[IvfcLevel]) -
     Ok(true)
 }
 
-/// Verify the already qualified unsalted IVFC hierarchy without loading the
-/// whole section. Each hash level is bounded and disjoint. Read consecutive
-/// child blocks and their parent hashes in batches, including zero-padding
-/// of the final child block, exactly as the fixed-size native repacker does.
-pub(crate) fn verify_ivfc_reader<R: Read + Seek>(
-    reader: &mut R,
-    header: &[u8],
-    storage_len: u64,
-    cancel: &AtomicBool,
-) -> Result<()> {
+// Keep memory independent of the archive length. Reading a window of
+// parent digests first allows the child data to be consumed sequentially;
+// alternating between distant parent/child offsets every MiB invalidated
+// buffered readers and their cursor-local crypto state.
+const IVFC_READ_BATCH: usize = 2 * 1024 * 1024;
+const IVFC_HASH_WINDOW: usize = 1024 * 1024;
+const IVFC_PARALLEL_MIN_BYTES: u64 = 64 * 1024 * 1024;
+
+fn checked_ivfc_levels(header: &[u8], storage_len: u64) -> Result<Vec<IvfcLevel>> {
     ensure!(
         header.len() == 0x200 && &header[8..12] == b"IVFC",
         "Invalid IVFC header"
     );
-    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     let levels = ivfc_levels(header, storage_len)?;
     let mut extents = levels
         .iter()
@@ -252,11 +250,29 @@ pub(crate) fn verify_ivfc_reader<R: Read + Seek>(
         matches!(master_size, 0 | 32) && header[0xc8..0xe8].iter().any(|&b| b != 0),
         "IVFC master hash unavailable"
     );
-    let mut data = vec![0; 1024 * 1024];
-    let (top_offset, top_size, _) = levels[0];
+    // Check every parent before the first source read, including small
+    // levels. The streaming verifier never consumes unchecked geometry.
+    for pair in levels.windows(2) {
+        let count = pair[1].1.div_ceil(1u64 << pair[1].2);
+        ensure!(
+            count.checked_mul(32).is_some_and(|n| n <= pair[0].1),
+            "IVFC parent coverage incomplete"
+        );
+    }
+    Ok(levels)
+}
+
+fn verify_ivfc_master<R: Read + Seek>(
+    reader: &mut R,
+    header: &[u8],
+    top: IvfcLevel,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let (offset, size, _) = top;
+    let mut data = vec![0; IVFC_READ_BATCH.min(usize::try_from(size).unwrap_or(IVFC_READ_BATCH))];
     let mut hash = Sha256::new();
-    reader.seek(SeekFrom::Start(top_offset))?;
-    let mut left = top_size;
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut left = size;
     while left != 0 {
         ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         let n = left.min(data.len() as u64) as usize;
@@ -264,45 +280,153 @@ pub(crate) fn verify_ivfc_reader<R: Read + Seek>(
         hash.update(&data[..n]);
         left -= n as u64;
     }
-    ensure!(
+    crate::integrity::require_match(
         hash.finalize().as_slice() == &header[0xc8..0xe8],
-        "IVFC master digest mismatch"
+        "IVFC master digest mismatch",
+    )?;
+    Ok(())
+}
+
+fn verify_ivfc_block_range<R: Read + Seek>(
+    reader: &mut R,
+    parent: IvfcLevel,
+    child: IvfcLevel,
+    start: u64,
+    end: u64,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let (child_at, child_size, log) = child;
+    let block = 1usize << log;
+    let count = child_size.div_ceil(block as u64);
+    ensure!(
+        start <= end && end <= count,
+        "IVFC verification range out of bounds"
     );
-    for pair in levels.windows(2) {
-        let (parent, parent_size, _) = pair[0];
-        let (child, child_size, log) = pair[1];
-        let block = 1usize << log;
-        let count = child_size.div_ceil(block as u64);
-        ensure!(
-            count.checked_mul(32).is_some_and(|n| n <= parent_size),
-            "IVFC parent coverage incomplete"
-        );
-        let per_batch = data.len() / block;
-        let mut expected = vec![0; per_batch * 32];
-        let mut index = 0u64;
-        while index < count {
+    if start == end {
+        return Ok(());
+    }
+    let per_batch = IVFC_READ_BATCH / block;
+    let mut data = vec![0; (end - start).min(per_batch as u64) as usize * block];
+    let max_hashes = (IVFC_HASH_WINDOW / 32) as u64;
+    let mut expected = vec![0; (end - start).min(max_hashes) as usize * 32];
+    let mut index = start;
+    while index < end {
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        let window = (end - index).min(max_hashes);
+        reader.seek(SeekFrom::Start(parent.0 + index * 32))?;
+        reader.read_exact(&mut expected[..window as usize * 32])?;
+        reader.seek(SeekFrom::Start(child_at + index * block as u64))?;
+        let mut local = 0u64;
+        while local < window {
             ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-            let blocks = (count - index).min(per_batch as u64) as usize;
+            let blocks = (window - local).min(per_batch as u64) as usize;
             let padded = blocks * block;
-            let offset = index * block as u64;
+            let offset = (index + local) * block as u64;
             let n = (child_size - offset).min(padded as u64) as usize;
-            reader.seek(SeekFrom::Start(child + offset))?;
             reader.read_exact(&mut data[..n])?;
             data[n..padded].fill(0);
-            reader.seek(SeekFrom::Start(parent + index * 32))?;
-            reader.read_exact(&mut expected[..blocks * 32])?;
-            for (bytes, digest) in data[..padded]
-                .chunks_exact(block)
-                .zip(expected[..blocks * 32].as_chunks::<32>().0)
-            {
+            let hash_begin = local as usize * 32;
+            for (bytes, digest) in data[..padded].chunks_exact(block).zip(
+                expected[hash_begin..hash_begin + blocks * 32]
+                    .as_chunks::<32>()
+                    .0,
+            ) {
                 ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-                ensure!(
+                crate::integrity::require_match(
                     Sha256::digest(bytes).as_slice() == digest,
-                    "IVFC child block digest mismatch"
-                );
+                    "IVFC child block digest mismatch",
+                )?;
             }
-            index += blocks as u64;
+            local += blocks as u64;
         }
+        index += window;
+    }
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    Ok(())
+}
+
+/// Authenticate every byte of the same unsalted hierarchy as before,
+/// with bounded buffers and sequential child reads per digest window.
+pub(crate) fn verify_ivfc_reader<R: Read + Seek>(
+    reader: &mut R,
+    header: &[u8],
+    storage_len: u64,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let levels = checked_ivfc_levels(header, storage_len)?;
+    verify_ivfc_master(reader, header, levels[0], cancel)?;
+    for pair in levels.windows(2) {
+        verify_ivfc_block_range(
+            reader,
+            pair[0],
+            pair[1],
+            0,
+            pair[1].1.div_ceil(1u64 << pair[1].2),
+            cancel,
+        )?;
+    }
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    Ok(())
+}
+
+/// Independent cursors verify disjoint contiguous child-block ranges.
+/// Keep each parent level fully verified before trusting its digests;
+/// small levels remain serial and workers are bounded to four. This does
+/// not change hash semantics, coverage, padding or publication rules.
+pub(crate) fn verify_ivfc_reader_parallel<R, F>(
+    reader: &mut R,
+    header: &[u8],
+    storage_len: u64,
+    cancel: &AtomicBool,
+    workers: usize,
+    create_reader: F,
+) -> Result<()>
+where
+    R: Read + Seek + Send,
+    F: Fn() -> Result<R> + Sync,
+{
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let levels = checked_ivfc_levels(header, storage_len)?;
+    let workers = workers.clamp(1, 4);
+    verify_ivfc_master(reader, header, levels[0], cancel)?;
+    for pair in levels.windows(2) {
+        let parent = pair[0];
+        let child = pair[1];
+        let count = child.1.div_ceil(1u64 << child.2);
+        if workers < 2 || child.1 < IVFC_PARALLEL_MIN_BYTES {
+            verify_ivfc_block_range(reader, parent, child, 0, count, cancel)?;
+            continue;
+        }
+        let per_worker = count.div_ceil(workers as u64);
+        std::thread::scope(|scope| -> Result<()> {
+            let mut jobs = Vec::with_capacity(workers);
+            for i in 0..workers {
+                let start = i as u64 * per_worker;
+                let end = count.min(start + per_worker);
+                if start >= end {
+                    break;
+                }
+                let factory = &create_reader;
+                jobs.push(scope.spawn(move || {
+                    let mut local = factory()?;
+                    verify_ivfc_block_range(&mut local, parent, child, start, end, cancel)
+                }));
+            }
+            let mut first_error = None;
+            for job in jobs {
+                let result = job
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("IVFC verification worker panicked"))
+                    .and_then(|r| r);
+                if let Err(error) = result
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        })?;
     }
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     Ok(())
@@ -341,4 +465,164 @@ pub(crate) fn rebuild_ivfc(
     let master: [u8; 32] = Sha256::digest(&section[start..end]).into();
     header[0xc8..0xe8].copy_from_slice(&master);
     Ok(())
+}
+
+#[cfg(test)]
+mod stage399_tests {
+    use super::*;
+    use std::{
+        fs::File,
+        io,
+        sync::{Arc, atomic::AtomicU64},
+        time::Instant,
+    };
+
+    #[derive(Default)]
+    struct Counters {
+        seeks: AtomicU64,
+        bytes: AtomicU64,
+    }
+    struct Counted {
+        file: File,
+        counters: Arc<Counters>,
+        fault: Option<u64>,
+        position: u64,
+    }
+    impl Counted {
+        fn open(path: &Path, counters: Arc<Counters>, fault: Option<u64>) -> Result<Self> {
+            Ok(Self {
+                file: File::open(path)?,
+                counters,
+                fault,
+                position: 0,
+            })
+        }
+    }
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.file.read(buf)?;
+            self.counters.bytes.fetch_add(n as u64, Ordering::Relaxed);
+            if let Some(at) = self.fault
+                && at >= self.position
+                && at - self.position < n as u64
+            {
+                buf[(at - self.position) as usize] ^= 1;
+            }
+            self.position += n as u64;
+            Ok(n)
+        }
+    }
+    impl Seek for Counted {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.counters.seeks.fetch_add(1, Ordering::Relaxed);
+            self.position = self.file.seek(position)?;
+            Ok(self.position)
+        }
+    }
+    // Independent performance baseline for the previous alternating
+    // parent/child 1 MiB read strategy. The exact same digests are checked.
+    fn alternating<R: Read + Seek>(
+        r: &mut R,
+        h: &[u8],
+        size: u64,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let levels = checked_ivfc_levels(h, size)?;
+        verify_ivfc_master(r, h, levels[0], cancel)?;
+        for pair in levels.windows(2) {
+            let (parent, _, _) = pair[0];
+            let (child, len, log) = pair[1];
+            let block = 1usize << log;
+            let count = len.div_ceil(block as u64);
+            let per = 1024 * 1024 / block;
+            let mut data = vec![0; per * block];
+            let mut hashes = vec![0; per * 32];
+            let mut i = 0;
+            while i < count {
+                let n = (count - i).min(per as u64) as usize;
+                let padded = n * block;
+                let off = i * block as u64;
+                let bytes = (len - off).min(padded as u64) as usize;
+                r.seek(SeekFrom::Start(child + off))?;
+                r.read_exact(&mut data[..bytes])?;
+                data[bytes..padded].fill(0);
+                r.seek(SeekFrom::Start(parent + i * 32))?;
+                r.read_exact(&mut hashes[..n * 32])?;
+                for (chunk, digest) in data[..padded]
+                    .chunks_exact(block)
+                    .zip(hashes[..n * 32].as_chunks::<32>().0)
+                {
+                    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+                    crate::integrity::require_match(
+                        Sha256::digest(chunk).as_slice() == digest,
+                        "baseline digest mismatch",
+                    )?;
+                }
+                i += n as u64;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent 128 MiB synthetic IVFC benchmark"]
+    fn stage399_ivfc_window_parallel_matches_independent_reference() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage399_ivfc_reference");
+        let path = root.join("storage.bin");
+        let h = fs::read(root.join("fs.bin"))?;
+        let size = fs::metadata(&path)?.len();
+        let cancel = AtomicBool::new(false);
+        let levels = checked_ivfc_levels(&h, size)?;
+        let mut results = Vec::new();
+        for workers in [0, 1, 2, 4] {
+            let c = Arc::new(Counters::default());
+            let mut reader = Counted::open(&path, c.clone(), None)?;
+            let t = Instant::now();
+            if workers == 0 {
+                alternating(&mut reader, &h, size, &cancel)?;
+            } else if workers == 1 {
+                verify_ivfc_reader(&mut reader, &h, size, &cancel)?;
+            } else {
+                verify_ivfc_reader_parallel(&mut reader, &h, size, &cancel, workers, || {
+                    Counted::open(&path, c.clone(), None)
+                })?;
+            }
+            let elapsed = t.elapsed().as_micros();
+            let seeks = c.seeks.load(Ordering::Relaxed);
+            let bytes = c.bytes.load(Ordering::Relaxed);
+            println!(
+                "STAGE399_IVFC workers={workers} seeks={seeks} bytes={bytes} elapsed_us={elapsed}"
+            );
+            results.push((seeks, bytes));
+        }
+        assert!(results[1].0 < results[0].0 / 8);
+        assert!(
+            results.iter().all(|r| r.1 == results[0].1),
+            "Verification must read every digest/data byte"
+        );
+        let child = levels[1];
+        for at in [0, child.0, child.0 + child.1 / 2, child.0 + child.1 - 1] {
+            let c = Arc::new(Counters::default());
+            let mut r = Counted::open(&path, c.clone(), Some(at))?;
+            let err = verify_ivfc_reader_parallel(&mut r, &h, size, &cancel, 4, || {
+                Counted::open(&path, c.clone(), Some(at))
+            })
+            .unwrap_err();
+            assert!(crate::integrity::is_mismatch(&err));
+        }
+        let c = Arc::new(Counters::default());
+        let mut r = Counted::open(&path, c.clone(), None)?;
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            verify_ivfc_reader_parallel(&mut r, &h, size, &cancelled, 4, || Counted::open(
+                &path,
+                c.clone(),
+                None
+            ))
+            .is_err()
+        );
+        assert_eq!(c.bytes.load(Ordering::Relaxed), 0);
+        println!("STAGE399_CORRUPTION rejected=4 precancel_read_bytes=0");
+        Ok(())
+    }
 }

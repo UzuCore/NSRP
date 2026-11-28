@@ -51,26 +51,35 @@ fn preset_fields(bytes: &[u8]) -> Option<BTreeMap<(String, String), String>> {
         .trim_start_matches('\u{feff}');
     let mut fields = BTreeMap::new();
     let mut sections = HashSet::new();
-    let mut section = None;
+    let mut section: Option<String> = None;
     for raw in text.lines() {
         let line = raw.trim();
-        if line.is_empty() {
+        // Stage402 independent hacbuild references: full-line comments,
+        // case-insensitive names and quoted decimal values are equivalent.
+        // Inline comments and conflicting/duplicate fields are not guessed.
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
             continue;
         }
         if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if !matches!(name, "XCI_Header" | "GameCard_Info") || !sections.insert(name) {
+            let name = name.to_ascii_lowercase();
+            if !matches!(name.as_str(), "xci_header" | "gamecard_info")
+                || !sections.insert(name.clone())
+            {
                 return None;
             }
             section = Some(name);
             continue;
         }
         let (name, value) = line.split_once('=')?;
-        let (name, value) = (name.trim(), value.trim());
-        // Stage268 independently compared all default decimal fields
-        // with leading zeros, and both hex fields in lowercase. Normalize
-        // only those equivalent spellings; changed encrypted-info values,
-        // IVs and KEK indices still fail the verified-preset comparison.
-        let normalized = if matches!(name, "GamecardIV" | "InitialDataHash") {
+        let name = name.trim().to_ascii_lowercase();
+        let mut value = value.trim();
+        if let Some(quoted) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+            if quoted.is_empty() || !quoted.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            value = quoted;
+        }
+        let normalized = if matches!(name.as_str(), "gamecardiv" | "initialdatahash") {
             value.to_ascii_uppercase()
         } else if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
             value.parse::<u64>().ok()?.to_string()
@@ -80,7 +89,7 @@ fn preset_fields(bytes: &[u8]) -> Option<BTreeMap<(String, String), String>> {
         if name.is_empty()
             || value.is_empty()
             || fields
-                .insert((section?.to_owned(), name.to_owned()), normalized)
+                .insert((section.as_ref()?.clone(), name), normalized)
                 .is_some()
         {
             return None;
@@ -144,9 +153,9 @@ fn verified_header_preset(bytes: &[u8]) -> Option<VerifiedHeaderPreset> {
     }
     let mut fields = preset_fields(bytes)?;
     let mut default = preset_fields(GAME_INFO_PRESET)?;
-    let package_key = ("XCI_Header".to_owned(), "PackageID".to_owned());
-    let hash_key = ("XCI_Header".to_owned(), "InitialDataHash".to_owned());
-    let kek_key = ("XCI_Header".to_owned(), "KEKIndex".to_owned());
+    let package_key = ("xci_header".to_owned(), "packageid".to_owned());
+    let hash_key = ("xci_header".to_owned(), "initialdatahash".to_owned());
+    let kek_key = ("xci_header".to_owned(), "kekindex".to_owned());
     let kek_index: u8 = fields.remove(&kek_key)?.parse().ok()?;
     default.remove(&kek_key)?;
     let package = fields.remove(&package_key)?;
@@ -1597,6 +1606,58 @@ mod tests {
                 assert_eq!(fs::read(p)?[0x100..], reference[0x100..]);
             }
             println!("STAGE376_KEK case={case} exact_paths=3");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent Stage402 opaque XCI preset references"]
+    fn stage403_preset_syntax_matches_hacbuild_three_paths() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage402_preset_syntax_reference");
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let name = "00000000000000000000000000000001.nca";
+        let data = (0..=255u8).chain(0..=255u8).chain([1]).collect::<Vec<_>>();
+        for case in [
+            "semicolon_comment",
+            "hash_comment",
+            "mixed_case",
+            "quoted_numeric",
+        ] {
+            let work = root.join(case);
+            let preset = fs::read(work.join("game_info.ini"))?;
+            assert!(is_default_game_info(&preset));
+            let expected = fs::read(root.join(format!("{case}.xci")))?;
+            let source = [XciSource {
+                name: name.into(),
+                path: work.join("secure").join(name),
+                offset: 0,
+                length: data.len() as u64,
+            }];
+            let entries = [(name.to_owned(), data.len() as u64)];
+            let staged = temp.path().join(format!("{case}-staged.xci"));
+            let direct = temp.path().join(format!("{case}-direct.xci"));
+            let stream = temp.path().join(format!("{case}-stream.xci"));
+            build_verified_xci(&staged, &work, &preset, &cancel)?;
+            build_default_xci_from_sources(&direct, &source, &preset, &cancel)?;
+            build_default_xci_from_virtual_sources(
+                &stream,
+                &entries,
+                &preset,
+                &cancel,
+                |_, out| {
+                    out.write_all(&data)?;
+                    Ok(())
+                },
+            )?;
+            for p in [staged, direct, stream] {
+                assert_eq!(fs::read(p)?[0x100..], expected[0x100..]);
+            }
+            println!("STAGE403_PRESET case={case} exact_paths=3");
+        }
+        for case in ["semicolon_inline", "duplicate_identical"] {
+            let p = fs::read(root.join(case).join("game_info.ini"))?;
+            assert!(!is_default_game_info(&p));
         }
         Ok(())
     }

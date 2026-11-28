@@ -5,6 +5,7 @@ pub mod config;
 pub mod crypto;
 mod disk_space;
 pub mod formats;
+mod integrity;
 pub mod keys;
 pub mod ops;
 pub mod process;

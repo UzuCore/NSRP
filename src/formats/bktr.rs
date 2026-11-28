@@ -180,10 +180,10 @@ pub fn verify_patch_metadata_integrity<R: Read + Seek>(
     };
     let mut metadata = [0u8; 0xe8];
     read_decrypted(info_offset, &mut metadata)?;
-    ensure!(
+    crate::integrity::require_match(
         Sha256::digest(metadata)[..] == trailer[0x10..0x30],
-        "BKTR metadata SHA256 differs from NCA FS header"
-    );
+        "BKTR metadata SHA256 differs from NCA FS header",
+    )?;
     // The authenticated NcaMetaDataHashData prefixes an IVFC metadata
     // structure with its physical hash-layer offset.
     let layer_offset = LittleEndian::read_u64(&metadata[0..8]);
@@ -209,10 +209,10 @@ pub fn verify_patch_metadata_integrity<R: Read + Seek>(
     );
     let mut hash_layer = [0u8; NODE_SIZE];
     read_decrypted(layer_offset, &mut hash_layer)?;
-    ensure!(
+    crate::integrity::require_match(
         Sha256::digest(hash_layer)[..] == metadata[0xc8..0xe8],
-        "BKTR metadata IVFC root hash mismatch"
-    );
+        "BKTR metadata IVFC root hash mismatch",
+    )?;
     let mut block = [0u8; NODE_SIZE];
     for index in 0..data_size / NODE_SIZE as u64 {
         read_decrypted(
@@ -220,10 +220,10 @@ pub fn verify_patch_metadata_integrity<R: Read + Seek>(
             &mut block,
         )?;
         let start = index as usize * 32;
-        ensure!(
+        crate::integrity::require_match(
             Sha256::digest(block)[..] == hash_layer[start..start + 32],
-            "BKTR metadata IVFC lookup-table block hash mismatch"
-        );
+            "BKTR metadata IVFC lookup-table block hash mismatch",
+        )?;
     }
     Ok(true)
 }
