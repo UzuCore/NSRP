@@ -277,15 +277,22 @@ pub(crate) fn plain_indirect_extent(fs: &[u8], section_size: u64) -> Option<(u64
 
 /// Type-6 qualification is limited to the authenticated unsalted IVFC
 /// layout with explicit CTR-EX clear/encrypted span flags. The two lookup
-/// tables retain the ordinary section CTR representation. No sparse or
-/// compressed combination is enabled by this predicate.
+/// tables retain the ordinary section CTR representation. Compression may
+/// follow the authenticated overlay; its geometry is checked separately
+/// against the complete virtual IVFC image. No sparse combination.
 pub(crate) fn supports_skip_hash_indirect(fs: &[u8], section_size: u64) -> bool {
     fs.len() == 0x200
         && fs[2..6] == [0, 3, 6, 0]
         && &fs[8..12] == b"IVFC"
         && fs[0x10..0x14] == 32u32.to_le_bytes()
         && fs[0xc8..0xe8].iter().any(|&b| b != 0)
-        && fs[0x148..0x200].iter().all(|&b| b == 0)
+        && fs[0x148..0x178].iter().all(|&b| b == 0)
+        && fs[0x1a0..0x200].iter().all(|&b| b == 0)
+        && (fs[0x178..0x1a0].iter().all(|&b| b == 0)
+            || (&fs[0x188..0x18c] == b"BKTR"
+                && LittleEndian::read_u32(&fs[0x18c..0x190]) == 1
+                && (1..=1_000_000).contains(&LittleEndian::read_u32(&fs[0x190..0x194]))
+                && fs[0x194..0x1a0].iter().all(|&b| b == 0)))
         && &fs[0x110..0x114] == b"BKTR"
         && &fs[0x130..0x134] == b"BKTR"
         && LittleEndian::read_u32(&fs[0x114..0x118]) == 1

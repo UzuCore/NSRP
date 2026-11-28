@@ -245,10 +245,16 @@ fn parse_decrypted_header(header: Vec<u8>, read_only_sparse: bool) -> Result<Nca
         // exceed the physical archive length. Only the read-only header
         // entry point may defer this bound to the qualified sparse parser.
         // All raw-copy, normalization and repacking callers stay strict.
-        let compact_sparse = read_only_sparse && sections.len() == 1 && {
-            let at = 0x400 + sections[0].index * 0x200;
+        let read_extent_fits = |section: &NcaSection| {
+            if section.offset + section.size <= declared {
+                return true;
+            }
+            if !read_only_sparse {
+                return false;
+            }
+            let at = 0x400 + section.index * 0x200;
             let fs = &header[at..at + 0x200];
-            let digest_at = 0x280 + sections[0].index * 32;
+            let digest_at = 0x280 + section.index * 32;
             &fs[0x158..0x15c] == b"BKTR"
                 && fs[0x170..0x172].iter().any(|&b| b != 0)
                 && header[digest_at..digest_at + 32] == Sha256::digest(fs)[..]
@@ -256,7 +262,7 @@ fn parse_decrypted_header(header: Vec<u8>, read_only_sparse: bool) -> Result<Nca
         ensure!(
             declared == 0
                 || (declared >= NCA_XTS_HEADER_SIZE as u64
-                    && (compact_sparse || extents.last().is_none_or(|e| e.1 <= declared))),
+                    && sections.iter().all(read_extent_fits)),
             "NCA3 section exceeds declared content size"
         );
     }

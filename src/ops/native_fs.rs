@@ -2162,6 +2162,77 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "independently built compressed Type-4 and Type-6 overlay fixtures"]
+    fn stage448_compressed_type6_overlay_matrix() -> Result<()> {
+        let qa = std::env::current_dir()?.join("_qa");
+        let root = qa.join("stage445_type6_compressed");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let base = root.join("base_compressed.nca");
+        let base_bytes = fs::read(&base)?;
+        let base_info = decrypt_header(&base_bytes, &keys)?;
+        let expected = fs::read(root.join("overlay.bin"))?;
+        let cancel = AtomicBool::new(false);
+        let temp = tempfile::tempdir()?;
+        for typ in [4, 6] {
+            let source = root.join(format!("type{typ}.nca"));
+            let bytes = fs::read(&source)?;
+            let patch_info = decrypt_header(&bytes, &keys)?;
+            let sec = &patch_info.sections[0];
+            let header = &patch_info.decrypted_header[0x400..0x600];
+            let key = derive_section_key(&patch_info, &keys)?;
+            let mut reader = BktrVirtualReader::open(
+                &base,
+                &source,
+                &base_info.sections[0],
+                sec,
+                header,
+                None,
+                key,
+            )?;
+            let mut decoded = Vec::new();
+            reader.read_to_end(&mut decoded)?;
+            assert_eq!(decoded, expected);
+            let out = temp.path().join(format!("out-{typ}"));
+            let stats = unpack_patched_nca(&source, &base, &out, &keys, &cancel, true, false)?;
+            assert_eq!(stats.romfs_files, 4);
+            for name in ["a.txt", "empty.bin", "nested/b.bin", "nested/short.txt"] {
+                let actual = fs::read(out.join("romfs").join(name))?;
+                assert_eq!(
+                    actual,
+                    fs::read(qa.join("stage424_indirect_reference/expected").join(name))?
+                );
+                assert_eq!(actual, fs::read(root.join("type4_libhac").join(name))?);
+            }
+            for (i, at) in [
+                sec.offset,
+                sec.offset + read_u64(header, 0x48)? + 0x100,
+                sec.offset + read_u64(header, 0x100)? + 4,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut bad = bytes.clone();
+                bad[at as usize] ^= 1;
+                let path = temp.path().join(format!("bad-{typ}-{i}.nca"));
+                fs::write(&path, bad)?;
+                let rejected = temp.path().join(format!("rejected-{typ}-{i}"));
+                assert!(
+                    unpack_patched_nca(&path, &base, &rejected, &keys, &cancel, true, false)
+                        .is_err()
+                );
+                assert!(!rejected.exists());
+            }
+            assert_eq!(fs::read(&source)?, bytes);
+            println!(
+                "STAGE448_TYPE{typ} logical_exact=true files=4 corruptions_rejected=3 direct_helper_parity={}",
+                typ == 4
+            );
+        }
+        assert_eq!(fs::read(&base)?, base_bytes);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "independent Stage424 synthetic full indirect/skip-layer references"]
     fn stage425_authenticated_indirect_and_type6_matrix() -> Result<()> {
         let qa = std::env::current_dir()?.join("_qa");

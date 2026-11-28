@@ -19,6 +19,236 @@ use std::{
 };
 
 #[test]
+#[ignore = "requires user-authorized real sample, private key copies and isolated output"]
+fn stage451_real_native_merge_compress_split_patch() -> Result<()> {
+    use crate::ops::{
+        compress::CompressOptions,
+        merge::{MergeFormat, MergeOptions, merge_packages},
+        native_fs::unpack_nca_region,
+        patcher::{PatchOptions, patch_packages},
+        split::split_package,
+    };
+    let env_path = |name: &str| -> Result<PathBuf> {
+        Ok(PathBuf::from(
+            std::env::var_os(name).context("Missing isolated QA argument")?,
+        ))
+    };
+    let input = env_path("NSRP_STAGE451_INPUT")?;
+    let prod = env_path("NSRP_STAGE451_KEYS")?;
+    let root = env_path("NSRP_STAGE451_OUTPUT")?;
+    ensure!(
+        !root.exists(),
+        "Refusing to overwrite an existing real QA run"
+    );
+    fs::create_dir_all(&root)?;
+    let resources = root.join("no-external-tools");
+    fs::create_dir(&resources)?;
+    let helper = resources.join("hactoolnet.exe");
+    fs::write(&helper, b"inert helper: all workflows must run natively")?;
+    let source = crate::atomic_file::open_stable_input(&input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&source)?;
+    let cancel = AtomicBool::new(false);
+    let mut keys = KeySet::load_with_local_title_keys(&prod)?;
+    let entries = crate::ops::container::list_entries(&input, true)?;
+    let metas = entries
+        .iter()
+        .filter(|e| is_cnmt_container_entry(&e.name))
+        .map(|e| read_cnmt_from_container_entry(&input, e, &keys, &cancel))
+        .collect::<Result<Vec<_>>>()?;
+    let identity = |infos: &[CnmtInfo]| {
+        infos
+            .iter()
+            .map(|m| {
+                (
+                    m.title_id.clone(),
+                    m.version,
+                    m.cnmt_nca_name.to_ascii_lowercase(),
+                )
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let meta_set = identity(&metas);
+    let mut log = |line: String| {
+        println!("WORKFLOW {line}");
+    };
+    let split = split_package(
+        &input,
+        &root.join("split"),
+        &helper,
+        &prod,
+        false,
+        &cancel,
+        &mut |_| {},
+        &mut log,
+    )?;
+    ensure!(split.len() >= 2, "No real base/update split pair");
+    println!("STAGE451_SPLIT packages={}", split.len());
+    let compression = CompressOptions {
+        level: 3,
+        threads: 4,
+        block_mode: true,
+        long_mode: false,
+    };
+    for (target, compressed, dir) in [
+        (MergeFormat::Xci, false, "xci"),
+        (MergeFormat::Nsp, true, "nsz"),
+    ] {
+        let output = merge_packages(
+            &split,
+            &root.join(dir),
+            true,
+            &resources,
+            &helper,
+            &prod,
+            &mut keys,
+            &MergeOptions {
+                output_format: target,
+                compress_after: compressed,
+                use_game_title: false,
+                decompression_threads: 4,
+                compression: compression.clone(),
+            },
+            &cancel,
+            &mut |_| {},
+            &mut log,
+        )?;
+        ensure!(output.len() == 1, "Unexpected merge output count");
+        let output = &output[0];
+        let entries = crate::ops::container::list_entries(output, true)?;
+        let infos = entries
+            .iter()
+            .filter(|e| is_cnmt_container_entry(&e.name))
+            .map(|e| read_cnmt_from_container_entry(output, e, &keys, &cancel))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(identity(&infos), meta_set);
+        let mut required = 0usize;
+        for cnmt in &infos {
+            for c in &cnmt.contents {
+                let name = format!("{}.nca", c.nca_id);
+                let Some(entry) = resolve_content_entry(&entries, &name) else {
+                    ensure!(c.content_type == 6, "Required content missing after merge");
+                    continue;
+                };
+                let raw_size = if entry.name.to_ascii_lowercase().ends_with(".ncz") {
+                    crate::formats::ncz_stream::reconstructed_nca_size(
+                        &mut File::open(output)?,
+                        entry.offset,
+                        entry.size,
+                    )?
+                } else {
+                    entry.size
+                };
+                assert_eq!(raw_size, c.size);
+                required += 1;
+            }
+        }
+        let resplit = split_package(
+            output,
+            &root.join(format!("resplit-{dir}")),
+            &helper,
+            &prod,
+            false,
+            &cancel,
+            &mut |_| {},
+            &mut log,
+        )?;
+        assert_eq!(resplit.len(), split.len());
+        // Compare every NCA and CNMT member from the first and second split.
+        let members =
+            |paths: &[PathBuf]| -> Result<std::collections::BTreeMap<String, (u64, [u8; 32])>> {
+                let mut result = std::collections::BTreeMap::new();
+                for p in paths {
+                    let entries = crate::ops::container::list_entries(p, false)?;
+                    for e in entries
+                        .into_iter()
+                        .filter(|e| e.name.to_ascii_lowercase().ends_with(".nca"))
+                    {
+                        let mut f = File::open(p)?;
+                        f.seek(std::io::SeekFrom::Start(e.offset))?;
+                        let mut digest = Sha256::new();
+                        let n = std::io::copy(&mut f.take(e.size), &mut digest)?;
+                        assert_eq!(n, e.size);
+                        let item = (e.size, digest.finalize().into());
+                        if let Some(old) = result.insert(e.name.to_ascii_lowercase(), item) {
+                            assert_eq!(old, item);
+                        }
+                    }
+                }
+                Ok(result)
+            };
+        let before = members(&split)?;
+        assert_eq!(members(&resplit)?, before);
+        println!(
+            "STAGE451_ROUNDTRIP format={dir} bytes={} cnmts={} required={} exact_nca_members={}",
+            fs::metadata(output)?.len(),
+            infos.len(),
+            required,
+            before.len()
+        );
+    }
+    let patch = root.join("patch-input").join("romfs");
+    fs::create_dir_all(&patch)?;
+    let marker = b"NSRP isolated native patch verification\n";
+    fs::write(patch.join("nsrp_qa_probe.txt"), marker)?;
+    let patched = patch_packages(
+        &split,
+        &[patch.parent().unwrap().to_path_buf()],
+        &root.join("patched"),
+        &resources,
+        &helper,
+        &prod,
+        &mut keys,
+        &PatchOptions {
+            compression,
+            ..Default::default()
+        },
+        &cancel,
+        &mut |_| {},
+        &mut log,
+    )?;
+    let entries = crate::ops::container::list_entries(&patched, true)?;
+    let infos = entries
+        .iter()
+        .filter(|e| is_cnmt_container_entry(&e.name))
+        .map(|e| read_cnmt_from_container_entry(&patched, e, &keys, &cancel))
+        .collect::<Result<Vec<_>>>()?;
+    let updated = infos
+        .iter()
+        .find(|m| m.meta_type == ContentMetaType::Update)
+        .context("Patched update metadata absent")?;
+    let program = updated
+        .contents
+        .iter()
+        .find(|c| c.content_type == 1)
+        .context("Patched Program metadata absent")?;
+    let entry = resolve_content_entry(&entries, &format!("{}.nca", program.nca_id))
+        .context("Patched program entry absent")?;
+    let mut f = File::open(&patched)?;
+    f.seek(std::io::SeekFrom::Start(entry.offset))?;
+    let mut digest = Sha256::new();
+    assert_eq!(
+        std::io::copy(&mut f.take(entry.size), &mut digest)?,
+        program.size
+    );
+    assert_eq!(digest.finalize().as_slice(), &program.hash);
+    let dest = root.join("patch-verify");
+    let stats = unpack_nca_region(&patched, entry.offset, entry.size, &dest, &keys, &cancel)?;
+    assert_eq!(fs::read(dest.join("romfs/nsrp_qa_probe.txt"))?, marker);
+    assert_eq!(
+        fs::read(helper)?,
+        b"inert helper: all workflows must run natively"
+    );
+    crate::atomic_file::check_stable_input(&input, &source, &stamp)?;
+    println!(
+        "STAGE451_PATCH bytes={} romfs={} exefs={} program_hash_exact=true marker_exact=true",
+        fs::metadata(&patched)?.len(),
+        stats.romfs_files,
+        stats.pfs0_files
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires user-authorized local package samples and their runtime keys"]
 fn stage89_native_metadata_real_package_matrix() -> Result<()> {
     let root =

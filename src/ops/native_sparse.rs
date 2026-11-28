@@ -1,5 +1,5 @@
 //! Bounded standalone SparseStorage for the independently qualified
-//! single-section NCA3 layouts. This is an original reader of the observed
+//! NCA3 layouts. This is an original reader of the observed
 //! packed mapping records, not an imported third-party implementation.
 //! Physical remapping precedes ordinary section decryption; the caller
 //! must authenticate the complete resulting PFS0/IVFC image before use.
@@ -62,7 +62,6 @@ struct SparseLayout {
 fn layout(fs: &[u8], section: &NcaSection, info: &NcaInfo, nca_size: u64) -> Option<SparseLayout> {
     if fs.len() != 0x200
         || &info.decrypted_header[0x200..0x204] != b"NCA3"
-        || info.sections.len() != 1
         || info.rights_id.iter().any(|&x| x != 0)
         || fs[5] != 0
         || !matches!(fs[4], 1 | 3)
@@ -111,8 +110,8 @@ fn layout(fs: &[u8], section: &NcaSection, info: &NcaInfo, nca_size: u64) -> Opt
     if bytes > MAX_TREE_BYTES
         || u64_at(fs, 0x150) != bytes as u64
         || generation == 0
-        || physical_base != section.offset
         || physical_base < NCA_XTS_HEADER_SIZE as u64
+        || !physical_base.is_multiple_of(0x200)
         || !offset.is_multiple_of(16)
         || offset == 0
         || declared == 0
@@ -143,8 +142,8 @@ pub(crate) fn supports_sparse(
 }
 
 /// The ordinary raw-section bound is still mandatory everywhere else.
-/// A compact standalone sparse archive has an independently bounded
-/// physical map and a larger virtual section length.
+/// Sparse virtual addresses and physical archive extents are independent.
+/// Validate every physical section (including maps) together before reads.
 pub(crate) fn validate_region_for_read(info: &NcaInfo, nca_size: u64) -> Result<()> {
     if &info.decrypted_header[0x200..0x204] == b"NCA2" {
         let declared = u64_at(&info.decrypted_header, 0x208);
@@ -165,13 +164,54 @@ pub(crate) fn validate_region_for_read(info: &NcaInfo, nca_size: u64) -> Result<
             "Legacy NCA2 read extent invalid"
         );
     }
-    if info.sections.len() == 1 {
-        let section = &info.sections[0];
-        let at = 0x400 + section.index * 0x200;
-        let fs = &info.decrypted_header[at..at + 0x200];
-        if supports_sparse(fs, section, info, nca_size) {
-            return Ok(());
+    let sparse_layouts = info
+        .sections
+        .iter()
+        .map(|section| {
+            let at = 0x400 + section.index * 0x200;
+            layout(
+                &info.decrypted_header[at..at + 0x200],
+                section,
+                info,
+                nca_size,
+            )
+        })
+        .collect::<Vec<_>>();
+    if sparse_layouts.iter().any(Option::is_some) {
+        let declared = u64_at(&info.decrypted_header, 0x208);
+        let mut physical_extents = Vec::with_capacity(info.sections.len());
+        for (section, sparse) in info.sections.iter().zip(sparse_layouts) {
+            let (start, size) = if let Some(l) = sparse {
+                (
+                    l.physical_base,
+                    l.offset
+                        .checked_add(l.bytes as u64)
+                        .context("Sparse physical extent overflow")?,
+                )
+            } else {
+                let at = 0x400 + section.index * 0x200;
+                let fs = &info.decrypted_header[at..at + 0x200];
+                ensure!(
+                    fs[0x148..0x178].iter().all(|&b| b == 0),
+                    "Unqualified sparse companion section"
+                );
+                (section.offset, section.size)
+            };
+            let end = start
+                .checked_add(size)
+                .context("NCA physical extent overflow")?;
+            ensure!(
+                start >= NCA_XTS_HEADER_SIZE as u64 && end <= declared && end <= nca_size,
+                "NCA physical section exceeds declared archive"
+            );
+            physical_extents.push((start, end));
         }
+        physical_extents.sort_unstable();
+        require_match(
+            physical_extents.windows(2).all(|w| w[0].1 <= w[1].0),
+            "NCA sparse physical sections overlap",
+        )?;
+        return Ok(());
     }
     info.validate_region_size(nca_size)
 }
@@ -546,6 +586,53 @@ mod tests {
             bytes.len(),
             sec.size
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent Stage441 mixed and relocated sparse archive references"]
+    fn stage444_multi_section_sparse_physical_bounds_and_parity() -> Result<()> {
+        let qa = std::env::current_dir()?.join("_qa");
+        let root = qa.join("stage441_multisection_sparse");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let cancel = AtomicBool::new(false);
+        let temp = tempfile::tempdir()?;
+        let cnmt = fs::read(qa.join("stage334_metadata_edit_reference/old.cnmt"))?;
+        let mut total = 0;
+        for case in ["mixed", "two_sparse", "relocated"] {
+            let path = root.join(format!("{case}.nca"));
+            let bytes = fs::read(&path)?;
+            let info = read_extraction_header(&bytes, &keys)?;
+            assert_eq!(info.sections.len(), 2);
+            assert!(info.sections[1].offset + info.sections[1].size > bytes.len() as u64);
+            assert!(crate::formats::nca::decrypt_header(&bytes, &keys).is_err());
+            validate_region_for_read(&info, bytes.len() as u64)?;
+            assert!(validate_region_for_read(&info, bytes.len() as u64 - 1).is_err());
+            let out = temp.path().join(case);
+            let stats = unpack_nca_selected(&path, &out, &keys, &cancel, true, true)?;
+            let matched = compare_tree(&out.join("section0"), &root.join(format!("{case}_exefs")))?
+                + compare_tree(&out.join("romfs"), &root.join(format!("{case}_romfs")))?;
+            assert_eq!(stats.total(), matched);
+            assert_eq!(read_cnmt_from_nca_bytes(&bytes, &keys)?, cnmt);
+            total += matched;
+            assert_eq!(fs::read(&path)?, bytes);
+            // Independently modify physical placement while leaving the
+            // virtual ranges untouched, then refresh the descriptor digest.
+            // All section extents must be checked before any extraction.
+            let mut bad = info.clone();
+            let at = 0x400 + bad.sections[1].index * 0x200;
+            let hash_at = 0x280 + bad.sections[1].index * 32;
+            let aliases = bad.sections[0].offset;
+            bad.decrypted_header[at + 0x168..at + 0x170].copy_from_slice(&aliases.to_le_bytes());
+            let digest = Sha256::digest(&bad.decrypted_header[at..at + 0x200]);
+            bad.decrypted_header[hash_at..hash_at + 32].copy_from_slice(&digest);
+            let error = validate_region_for_read(&bad, bytes.len() as u64).unwrap_err();
+            assert!(crate::integrity::is_mismatch(&error));
+            println!(
+                "STAGE444_MULTISECTION case={case} files={matched} cnmt_exact=true physical_overlap_rejected=true"
+            );
+        }
+        assert_eq!(total, 18);
         Ok(())
     }
 
