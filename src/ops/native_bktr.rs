@@ -26,6 +26,36 @@ use std::{
 };
 
 type CachedCtr = Ctr128BE<Aes128>;
+
+/// Sequential filesystem reads usually remain in the current mapping or
+/// move to its immediate successor. Random/backward seeks still use the
+/// validated sorted table. Hints are local to each reader/worker.
+pub(crate) fn span_index<T>(
+    entries: &[T],
+    position: u64,
+    limit: u64,
+    hint: &mut usize,
+    offset: impl Fn(&T) -> u64,
+) -> io::Result<usize> {
+    if position >= limit {
+        return Err(io::Error::other("Storage position exceeds mapping bounds"));
+    }
+    for i in [*hint, hint.saturating_add(1)] {
+        if let Some(entry) = entries.get(i)
+            && offset(entry) <= position
+            && position < entries.get(i + 1).map_or(limit, &offset)
+        {
+            *hint = i;
+            return Ok(i);
+        }
+    }
+    let i = entries
+        .partition_point(|entry| offset(entry) <= position)
+        .checked_sub(1)
+        .ok_or_else(|| io::Error::other("Storage read before first mapping"))?;
+    *hint = i;
+    Ok(i)
+}
 // Measured with real compressed BKTR reads: 256 KiB avoids excessive
 // read-ahead for short mapped spans, and 2 handles x 4 workers use ~2 MiB
 // instead of the former ~8 MiB of physical reader buffers.
@@ -50,6 +80,8 @@ pub(crate) struct BktrVirtualReader {
     relocation: Arc<BktrRelocationTable>,
     crypto: Arc<BktrSectionInfo>,
     position: u64,
+    relocation_hint: usize,
+    crypto_hint: usize,
     base_cipher: Option<CachedCtr>,
     base_cipher_at: Option<u64>,
     patch_ciphers: HashMap<u32, CachedCtr>,
@@ -129,6 +161,8 @@ impl BktrVirtualReader {
             relocation,
             crypto,
             position: 0,
+            relocation_hint: 0,
+            crypto_hint: 0,
             base_cipher,
             base_cipher_at: None,
             patch_ciphers: HashMap::new(),
@@ -273,15 +307,15 @@ impl BktrVirtualReader {
         })
     }
 
-    fn select(&self, position: u64) -> io::Result<(usize, &BktrRelocationEntry)> {
-        let count = self
-            .relocation
-            .entries
-            .partition_point(|entry| entry.virtual_offset <= position);
-        let index = count
-            .checked_sub(1)
-            .ok_or_else(|| io::Error::other("BKTR read before first mapping"))?;
-        Ok((index, &self.relocation.entries[index]))
+    fn select(&mut self, position: u64) -> io::Result<(usize, BktrRelocationEntry)> {
+        let index = span_index(
+            &self.relocation.entries,
+            position,
+            self.relocation.virtual_size,
+            &mut self.relocation_hint,
+            |entry| entry.virtual_offset,
+        )?;
+        Ok((index, self.relocation.entries[index].clone()))
     }
 }
 
@@ -330,12 +364,13 @@ impl Read for BktrVirtualReader {
             .checked_add(self.position - entry.virtual_offset)
             .ok_or_else(|| io::Error::other("BKTR mapping overflow"))?;
         let actual = if entry.from_patch {
-            let index = self
-                .crypto
-                .entries
-                .partition_point(|crypt| crypt.offset <= source)
-                .checked_sub(1)
-                .ok_or_else(|| io::Error::other("BKTR encryption segment not mapped"))?;
+            let index = span_index(
+                &self.crypto.entries,
+                source,
+                self.crypto.bktr_offset,
+                &mut self.crypto_hint,
+                |crypt| crypt.offset,
+            )?;
             let crypt = &self.crypto.entries[index];
             let crypt_end = self
                 .crypto
@@ -917,6 +952,68 @@ mod tests {
     }
 
     #[test]
+    fn stage168_mapping_hints_match_binary_search_for_sequential_and_random_reads() -> Result<()> {
+        let entries = (0..32768u64).map(|i| i * 4096).collect::<Vec<_>>();
+        let limit = 32768 * 4096;
+        let mut hint = 0;
+        for p in (0..limit).step_by(251) {
+            let expected = entries.partition_point(|&entry| entry <= p) - 1;
+            assert_eq!(
+                span_index(&entries, p, limit, &mut hint, |&entry| entry)?,
+                expected
+            );
+        }
+        let mut state = 0x8356a44du64;
+        for _ in 0..100_000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let p = state % limit;
+            assert_eq!(
+                span_index(&entries, p, limit, &mut hint, |&entry| entry)?,
+                entries.partition_point(|&entry| entry <= p) - 1
+            );
+        }
+        assert!(span_index(&entries, limit, limit, &mut hint, |&entry| entry).is_err());
+        assert!(span_index(&entries[1..], 0, limit, &mut hint, |&entry| entry).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "synthetic timing, run separately outside the regression suite"]
+    fn stage170_mapping_lookup_benchmark() -> Result<()> {
+        let entries = (0..32768u64).map(|i| i * 4096).collect::<Vec<_>>();
+        let limit = 32768 * 4096;
+        let positions = (0..limit).step_by(127).collect::<Vec<_>>();
+        for order in [false, true, true, false] {
+            let start = Instant::now();
+            let mut total = 0u64;
+            let mut hint = 0;
+            if order {
+                for &p in &positions {
+                    total += span_index(
+                        &entries,
+                        std::hint::black_box(p),
+                        limit,
+                        &mut hint,
+                        |&entry| entry,
+                    )? as u64;
+                }
+            } else {
+                for &p in &positions {
+                    total += (entries.partition_point(|&entry| entry <= std::hint::black_box(p))
+                        - 1) as u64;
+                }
+            }
+            println!(
+                "STAGE170_MAPPING cached={order} queries={} elapsed_us={} checksum={}",
+                positions.len(),
+                start.elapsed().as_micros(),
+                std::hint::black_box(total)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn virtual_reads_cross_base_patch_and_crypto_boundaries() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let base_path = temp.path().join("base.bin");
@@ -995,6 +1092,8 @@ mod tests {
                 ],
             }),
             position: 0,
+            relocation_hint: 0,
+            crypto_hint: 0,
             base_cipher: None,
             base_cipher_at: None,
             patch_ciphers: HashMap::new(),

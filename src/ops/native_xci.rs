@@ -4,8 +4,8 @@
 //! three disposable hacbuild v1.1 XCI images. The 0x70-byte encrypted
 //! GameCard_Info fixture is not a secret key: it is the constant output of
 //! hacbuild for NSRP's bundled public game_info_preset.ini. We only use it
-//! when the preset bytes match exactly. Any custom game info, nonempty
-//! system partition or unverified capacity uses the existing external tool.
+//! when the preset fields match. Independently verified update/normal/logo
+//! partitions are supported. Other presets or capacity gaps retain fallback.
 //!
 //! Just like hacbuild, this creates a *non-retail-signed* card header. It
 //! does not forge a valid Nintendo RSA signature.
@@ -123,7 +123,7 @@ fn sector_aligned(bytes: u64) -> Result<u64> {
         .context("XCI alignment overflow")
 }
 
-fn default_layout_size<'a>(entries: impl IntoIterator<Item = (&'a str, u64)>) -> Result<u64> {
+fn partition_layout_size<'a>(entries: impl IntoIterator<Item = (&'a str, u64)>) -> Result<u64> {
     let mut header = 16u64;
     let mut payload = 0u64;
     for (name, size) in entries {
@@ -137,10 +137,16 @@ fn default_layout_size<'a>(entries: impl IntoIterator<Item = (&'a str, u64)>) ->
     }
     let header = sector_aligned(header)?;
     let payload = sector_aligned(payload)?;
+    header
+        .checked_add(payload)
+        .context("XCI partition size overflow")
+}
+
+fn default_layout_size<'a>(entries: impl IntoIterator<Item = (&'a str, u64)>) -> Result<u64> {
+    let part = partition_layout_size(entries)?;
     ROOT_OFFSET
         .checked_add(0x600)
-        .and_then(|v| v.checked_add(header))
-        .and_then(|v| v.checked_add(payload))
+        .and_then(|v| v.checked_add(part))
         .context("XCI image size overflow")
 }
 
@@ -158,8 +164,28 @@ fn inspect_supported_sources(
     sources: &[XciSource],
     game_info: &[u8],
 ) -> Result<Option<Vec<XciSource>>> {
-    // The encrypted default info bytes are valid only for the bundled preset.
-    if !is_default_game_info(game_info) || sources.is_empty() || sources.len() > 16_384 {
+    if !is_default_game_info(game_info) {
+        return Ok(None);
+    }
+    let Some(files) = inspect_partition_sources(sources, true)? else {
+        return Ok(None);
+    };
+    let bytes = default_layout_size(
+        files
+            .iter()
+            .map(|source| (source.name.as_str(), source.length)),
+    )?;
+    if verified_card_tier(bytes).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(files))
+}
+
+fn inspect_partition_sources(
+    sources: &[XciSource],
+    require_nca: bool,
+) -> Result<Option<Vec<XciSource>>> {
+    if sources.len() > 16_384 {
         return Ok(None);
     }
     let mut files = Vec::with_capacity(sources.len());
@@ -167,8 +193,15 @@ fn inspect_supported_sources(
     let mut nca_count = 0usize;
     for source in sources {
         let metadata = fs::symlink_metadata(&source.path)?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
+        if !metadata.is_file() || metadata.file_type().is_symlink() || source.length == 0 {
             return Ok(None);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Ok(None);
+            }
         }
         let name = source.name.as_str();
         validate_container_filename(name)?;
@@ -193,7 +226,7 @@ fn inspect_supported_sources(
         );
         files.push(source.clone());
     }
-    if nca_count == 0 {
+    if require_nca && nca_count == 0 {
         return Ok(None);
     }
     // Up to the independently observed 32 GiB tier is permitted only for
@@ -203,51 +236,106 @@ fn inspect_supported_sources(
             .to_ascii_lowercase()
             .cmp(&b.name.to_ascii_lowercase())
     });
-    let bytes = default_layout_size(
-        files
-            .iter()
-            .map(|source| (source.name.as_str(), source.length)),
-    )?;
-    if verified_card_tier(bytes).is_none() {
-        return Ok(None);
-    }
     Ok(Some(files))
 }
 
-fn inspect_supported_layout(work_root: &Path, game_info: &[u8]) -> Result<Option<Vec<XciSource>>> {
-    for part in ["update", "normal"] {
+type PartitionSources = Vec<(String, Vec<XciSource>)>;
+
+fn inspect_supported_layout(
+    work_root: &Path,
+    game_info: &[u8],
+) -> Result<Option<PartitionSources>> {
+    if !is_default_game_info(game_info) {
+        return Ok(None);
+    }
+    let mut partitions = Vec::new();
+    let mut total = ROOT_OFFSET + ROOT_HASH_SIZE;
+    for part in ["update", "normal", "secure", "logo"] {
         let path = work_root.join(part);
-        if !path.is_dir() || fs::read_dir(&path)?.next().is_some() {
-            return Ok(None);
+        if part == "logo" && !path.exists() {
+            continue;
         }
-    }
-    if work_root.join("logo").exists() {
-        return Ok(None);
-    }
-    let secure = work_root.join("secure");
-    if !secure.is_dir() {
-        return Ok(None);
-    }
-    let mut sources = Vec::new();
-    for entry in fs::read_dir(&secure)? {
-        let path = entry?.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
             return Ok(None);
         };
-        sources.push(XciSource {
-            name: name.to_owned(),
-            length: fs::symlink_metadata(&path)?.len(),
-            path,
-            offset: 0,
-        });
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Ok(None);
+            }
+        }
+        let mut sources = Vec::new();
+        for entry in fs::read_dir(&path)? {
+            let entry = entry?;
+            if sources.len() >= 16_384 {
+                return Ok(None);
+            }
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                return Ok(None);
+            };
+            // Only independently checked system-partition entry types.
+            if part != "secure" && !name.to_ascii_lowercase().ends_with(".nca") {
+                return Ok(None);
+            }
+            sources.push(XciSource {
+                name: name.to_owned(),
+                length: fs::symlink_metadata(&path)?.len(),
+                path,
+                offset: 0,
+            });
+        }
+        let Some(files) = inspect_partition_sources(&sources, part == "secure")? else {
+            return Ok(None);
+        };
+        if part == "logo" && files.is_empty() {
+            return Ok(None);
+        }
+        total = total
+            .checked_add(partition_layout_size(
+                files
+                    .iter()
+                    .map(|source| (source.name.as_str(), source.length)),
+            )?)
+            .context("XCI total layout overflow")?;
+        partitions.push((part.to_owned(), files));
     }
-    inspect_supported_sources(&sources, game_info)
+    if verified_card_tier(total).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(partitions))
 }
 
 /// Check whether native output is proven for this exact format. Call this
 /// before attempting to publish; unsupported inputs use hacbuild unchanged.
+#[cfg(test)]
 pub(crate) fn supports_layout(work_root: &Path, game_info: &[u8]) -> Result<bool> {
     Ok(inspect_supported_layout(work_root, game_info)?.is_some())
+}
+
+pub(crate) fn planned_partitioned_layout_size(
+    work_root: &Path,
+    game_info: &[u8],
+) -> Result<Option<u64>> {
+    let Some(parts) = inspect_supported_layout(work_root, game_info)? else {
+        return Ok(None);
+    };
+    Ok(Some(parts.iter().try_fold(
+        ROOT_OFFSET + ROOT_HASH_SIZE,
+        |total, (_, files)| -> Result<u64> {
+            total
+                .checked_add(partition_layout_size(
+                    files
+                        .iter()
+                        .map(|source| (source.name.as_str(), source.length)),
+                )?)
+                .context("XCI total layout overflow")
+        },
+    )?))
 }
 
 pub(crate) fn supports_sources(sources: &[XciSource], game_info: &[u8]) -> Result<bool> {
@@ -266,7 +354,10 @@ fn inspect_virtual_sources(
     }
     let mut names = HashSet::new();
     let mut ncas = 0usize;
-    for (name, _) in sources {
+    for (name, length) in sources {
+        if *length == 0 {
+            return Ok(None);
+        }
         let lower = name.to_ascii_lowercase();
         validate_container_filename(name)?;
         if !matches!(
@@ -364,9 +455,21 @@ pub(crate) fn build_default_xci(
     cancel: &AtomicBool,
 ) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    let files = inspect_supported_layout(work_root, GAME_INFO_PRESET)?
+    let parts = inspect_supported_layout(work_root, GAME_INFO_PRESET)?
         .context("Native XCI layout not supported")?;
-    build_default_xci_verified_files(staged, &files, cancel)
+    let names = parts
+        .iter()
+        .map(|(name, files)| {
+            (
+                name.clone(),
+                files.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    build_partitioned_xci_contents(staged, &names, cancel, |i, j, output| {
+        copy_file_verified(output, &parts[i].1[j], cancel, &mut buffer)
+    })
 }
 
 /// Write native XCI from bounded source regions rather than per-NCA copies.
@@ -446,6 +549,23 @@ fn build_default_xci_streamed_contents<F>(
 where
     F: FnMut(usize, &mut File) -> Result<()>,
 {
+    let parts = vec![
+        ("update".into(), vec![]),
+        ("normal".into(), vec![]),
+        ("secure".into(), secure_names.to_vec()),
+    ];
+    build_partitioned_xci_contents(staged, &parts, cancel, |_, i, file| write_entry(i, file))
+}
+
+fn build_partitioned_xci_contents<F>(
+    staged: &Path,
+    parts: &[(String, Vec<String>)],
+    cancel: &AtomicBool,
+    mut write_entry: F,
+) -> Result<()>
+where
+    F: FnMut(usize, usize, &mut File) -> Result<()>,
+{
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
     let mut output = OpenOptions::new()
         .read(true)
@@ -459,31 +579,24 @@ where
     output.write_all(&[0xffu8; SYSTEM_FILL_BYTES])?;
     output.seek(SeekFrom::Start(ROOT_OFFSET))?;
 
-    let partition_names = ["update".into(), "normal".into(), "secure".into()];
+    let partition_names = parts
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
     let mut secure_start = None::<u64>;
-    hfs0::build_to_stream(
-        &partition_names,
-        &mut output,
-        0x200,
-        0x200,
-        cancel,
-        |i, file| {
-            match i {
-                0 | 1 => write_empty_partition(file)?,
-                2 => {
-                    secure_start = Some(file.stream_position()?);
-                    hfs0::build_to_stream(secure_names, file, 0x200, 0x200, cancel, |j, file| {
-                        write_entry(j, file)
-                    })?;
-                    // The root secure entry includes trailing sector padding,
-                    // while its individual ticket/certificate entries do not.
-                    pad_to_sector(file)?;
-                }
-                _ => bail!("Unexpected XCI partition"),
-            }
-            Ok(())
-        },
-    )?;
+    hfs0::build_xci_to_stream(&partition_names, &mut output, cancel, |i, file| {
+        let (name, entries) = &parts[i];
+        if name == "secure" {
+            secure_start = Some(file.stream_position()?);
+        }
+        if entries.is_empty() {
+            write_empty_partition(file)?;
+        } else {
+            hfs0::build_xci_to_stream(entries, file, cancel, |j, file| write_entry(i, j, file))?;
+            pad_to_sector(file)?;
+        }
+        Ok(())
+    })?;
     let end = output.stream_position()?;
     let secure_start = secure_start.context("XCI secure-partition start missing")?;
     let (capacity, card_size_code) = verified_card_tier(end)
@@ -548,7 +661,21 @@ where
         "XCI secure header offset mismatch"
     );
     let mut f = File::open(staged)?;
-    let _ = Hfs0Index::parse_partition_at(&mut f, secure_start, secure.size, end)?;
+    for partition in &root.entries {
+        let at = root
+            .data_start
+            .checked_add(partition.offset)
+            .context("XCI partition start overflow")?;
+        let index = Hfs0Index::parse_partition_at(&mut f, at, partition.size, end)?;
+        let expected = parts
+            .iter()
+            .find(|(name, _)| name == &partition.name)
+            .context("Unexpected XCI partition")?;
+        ensure!(
+            index.entries.iter().map(|e| &e.name).eq(expected.1.iter()),
+            "XCI partition entry list mismatch"
+        );
+    }
     Ok(())
 }
 
@@ -935,6 +1062,72 @@ mod tests {
             b"not part of XCI",
         )?;
         assert!(!supports_layout(&work, GAME_INFO_PRESET)?);
+        Ok(())
+    }
+
+    #[test]
+    fn stage153_multi_partition_native_geometry_is_exact() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let work = temp.path().join("work");
+        synthetic_work(&work, 8193)?;
+        fs::write(work.join("update/u.nca"), [0x35; 255])?;
+        fs::write(work.join("normal/n.nca"), [0x46; 127])?;
+        fs::create_dir(work.join("logo"))?;
+        fs::write(work.join("logo/l.nca"), [0x57; 201])?;
+        let out = temp.path().join("card.xci");
+        let planned = planned_partitioned_layout_size(&work, GAME_INFO_PRESET)?
+            .context("unsupported geometry")?;
+        build_default_xci(&out, &work, &AtomicBool::new(false))?;
+        assert_eq!(fs::metadata(&out)?.len(), planned);
+        let all = hfs0::collect_leaf_entries(&out, false)?;
+        assert_eq!(all.len(), 7);
+        assert_eq!(hfs0::collect_leaf_entries(&out, true)?.len(), 4);
+        let mut file = File::open(&out)?;
+        for (name, offset, len) in all
+            .iter()
+            .filter(|(name, _, _)| matches!(name.as_str(), "u.nca" | "n.nca" | "l.nca"))
+        {
+            file.seek(SeekFrom::Start(*offset))?;
+            let mut data = vec![0; *len as usize];
+            file.read_exact(&mut data)?;
+            let expected = match name.as_str() {
+                "u.nca" => 0x35,
+                "n.nca" => 0x46,
+                _ => 0x57,
+            };
+            assert!(data.iter().all(|b| *b == expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires independently generated synthetic Stage151 hacbuild reference cards"]
+    fn stage154_independent_multi_partition_xci_equivalence() -> Result<()> {
+        let dir = PathBuf::from(
+            std::env::var_os("NSRP_STAGE151_REFERENCE_DIR")
+                .context("Stage151 fixture directory missing")?,
+        );
+        let temp = tempfile::tempdir()?;
+        for case in ["system", "logo", "ticket"] {
+            let path = temp.path().join(format!("{case}.xci"));
+            let work = dir.join(case);
+            assert!(supports_layout(&work, GAME_INFO_PRESET)?);
+            build_default_xci(&path, &work, &AtomicBool::new(false))?;
+            let actual = fs::read(&path)?;
+            let expected = fs::read(dir.join(format!("{case}.xci")))?;
+            assert_eq!(actual.len(), expected.len(), "{case}");
+            if let Some(at) = (0x100..actual.len()).find(|&i| actual[i] != expected[i]) {
+                bail!(
+                    "{case}: reference difference at {at:#x}: {:#x} != {:#x}",
+                    actual[at],
+                    expected[at]
+                );
+            }
+            println!(
+                "STAGE154_REFERENCE_MATCH case={case} bytes={}",
+                actual.len()
+            );
+        }
         Ok(())
     }
 

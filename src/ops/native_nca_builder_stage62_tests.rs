@@ -108,6 +108,85 @@ fn stage130_standard_metadata_edit_and_integrity_without_helpers() -> Result<()>
     Ok(())
 }
 
+#[test]
+fn stage165_multi_section_metadata_preserves_unselected_storage() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut sections = Vec::new();
+    let mut old = vec![0u8; 0x20 + 0x18 + 0x38 + 32];
+    old[0x0c] = 0x80;
+    old[0x0e..0x10].copy_from_slice(&0x18u16.to_le_bytes());
+    old[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+    let digest_at = old.len() - 32;
+    let hash = Sha256::digest(&old[..digest_at]);
+    old[digest_at..].copy_from_slice(&hash);
+    for i in 0..2 {
+        let scratch = temp.path().join(format!("scratch{i}"));
+        let dir = scratch.join("files");
+        fs::create_dir_all(&dir)?;
+        if i == 0 {
+            fs::write(dir.join("unchanged.bin"), vec![0x4b; 1500])?;
+        } else {
+            fs::write(dir.join("meta.cnmt"), &old)?;
+        }
+        let (mut fs_header, section) = fake_exefs_section(&dir, &scratch)?;
+        fs_header[0x2c..0x30].copy_from_slice(&2u32.to_le_bytes());
+        sections.push((fs_header, section));
+    }
+    let input = temp.path().join("source.nca");
+    let output = temp.path().join("edited.nca");
+    let keys = keys();
+    synthetic_nca(&input, &keys, 1, &sections)?;
+    let before = fs::read(&input)?;
+    let mut replacement = old.clone();
+    replacement[0x38..0x58].fill(0x71);
+    assert!(crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+        &input,
+        &old,
+        &replacement,
+        &output,
+        &keys,
+        &AtomicBool::new(false)
+    )?);
+    let after = fs::read(&output)?;
+    let info = decrypt_header(&before, &keys)?;
+    let kept = &info.sections[0];
+    let range = kept.offset as usize..(kept.offset + kept.size) as usize;
+    assert_eq!(&before[range.clone()], &after[range]);
+    let after_header = decrypt_header(&after, &keys)?;
+    assert_eq!(
+        &info.decrypted_header[0x400..0x600],
+        &after_header.decrypted_header[0x400..0x600]
+    );
+    assert_eq!(fs::read(&input)?, before);
+    let expected_digest = Sha256::digest(&replacement[..digest_at]);
+    replacement[digest_at..].copy_from_slice(&expected_digest);
+    assert_eq!(
+        crate::ops::native_meta::read_cnmt_from_nca_bytes(&after, &keys)?,
+        replacement
+    );
+    let ambiguous = temp.path().join("ambiguous.nca");
+    synthetic_nca(
+        &ambiguous,
+        &keys,
+        1,
+        &[sections[1].clone(), sections[1].clone()],
+    )?;
+    let rejected = temp.path().join("rejected.nca");
+    assert!(
+        crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+            &ambiguous,
+            &old,
+            &replacement,
+            &rejected,
+            &keys,
+            &AtomicBool::new(false)
+        )
+        .is_err()
+    );
+    assert!(!rejected.exists());
+    Ok(())
+}
+
 fn fake_romfs_section(root: &Path, scratch: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     let image_path = scratch.join("romfs-image.bin");
     build_romfs(root, &image_path, &AtomicBool::new(false))?;

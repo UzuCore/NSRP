@@ -10,7 +10,10 @@ use crate::{
         pfs0::Pfs0Index,
     },
     keys::KeySet,
-    ops::{cnmt::parse_cnmt, native_meta::read_cnmt_from_nca_bytes},
+    ops::{
+        cnmt::parse_cnmt,
+        native_meta::{SectionReader, read_cnmt_from_nca_bytes},
+    },
 };
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -37,6 +40,16 @@ fn range(header: &[u8], at: usize, limit: usize) -> Result<Range<usize>> {
 fn check(cancel: &AtomicBool) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     Ok(())
+}
+
+fn is_standard_partition(fs: &[u8], encryption: u8) -> bool {
+    (fs[2], fs[3]) == (1, 2)
+        && matches!(fs[4], 1 | 3)
+        && fs[4] == encryption
+        && fs[5] == 0
+        && fs[0x100..0x140].iter().all(|b| *b == 0)
+        && fs[0x148..0x200].iter().all(|b| *b == 0)
+        && u32::from_le_bytes(fs[0x2c..0x30].try_into().expect("fixed FS header")) == 2
 }
 
 /// The source payload must match the metadata selected by the caller. The
@@ -69,24 +82,66 @@ pub(crate) fn try_repack_standard_cnmt(
     };
     if info.content_type != 1
         || &info.decrypted_header[0x200..0x204] != b"NCA3"
-        || info.sections.len() != 1
+        || info.sections.is_empty()
         || info.rights_id.iter().any(|b| *b != 0)
     {
         return Ok(false);
     }
-    let section = &info.sections[0];
+    // Select exactly one standard CNMT-bearing PartitionFS. Other standard
+    // sections remain byte-identical, with their original offsets, and are
+    // never mistaken for the selected metadata. Unknown storage is refused.
+    let mut ordered = info.sections.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|section| section.offset);
+    let mut previous_end = NCA_XTS_HEADER_SIZE as u64;
+    let mut selected = None;
+    for section in ordered {
+        check(cancel)?;
+        let end = section
+            .offset
+            .checked_add(section.size)
+            .context("Metadata section overflow")?;
+        ensure!(
+            section.offset >= previous_end && end <= size,
+            "Metadata sections overlap or exceed the file"
+        );
+        previous_end = end;
+        let fs_at = 0x400 + section.index * 0x200;
+        let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
+        if !is_standard_partition(fs, section.encryption_type) {
+            return Ok(false);
+        }
+        let hash_at = 0x280 + section.index * 32;
+        ensure!(
+            info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
+            "Metadata filesystem header integrity mismatch"
+        );
+        let pfs = range(fs, 0x40, usize::try_from(section.size)?)?;
+        let key = (section.encryption_type == 3)
+            .then(|| derive_section_key(&info, keys))
+            .transpose()?;
+        let mut cursor = Cursor::new(&bytes);
+        let mut reader = SectionReader::new(&mut cursor, 0, section, key);
+        let index = Pfs0Index::parse_reader(&mut reader, pfs.start as u64, pfs.len() as u64)?;
+        let count = index
+            .entries
+            .iter()
+            .filter(|entry| entry.name.to_ascii_lowercase().ends_with(".cnmt"))
+            .count();
+        if count != 0 {
+            ensure!(
+                count == 1 && selected.is_none(),
+                "Ambiguous CNMT across metadata sections"
+            );
+            selected = Some(section);
+        }
+    }
+    ensure!(
+        previous_end == size,
+        "Metadata contains unknown trailing storage"
+    );
+    let section = selected.context("Metadata CNMT payload is absent")?;
     let fs_at = 0x400 + section.index * 0x200;
     let mut fs = info.decrypted_header[fs_at..fs_at + 0x200].to_vec();
-    if (fs[2], fs[3]) != (1, 2)
-        || !matches!(fs[4], 1 | 3)
-        || fs[4] != section.encryption_type
-        || fs[5] != 0
-        || fs[0x100..0x140].iter().any(|b| *b != 0)
-        || fs[0x148..0x200].iter().any(|b| *b != 0)
-        || u32::from_le_bytes(fs[0x2c..0x30].try_into()?) != 2
-    {
-        return Ok(false);
-    }
     let start = usize::try_from(section.offset)?;
     let end = usize::try_from(
         section
@@ -95,7 +150,7 @@ pub(crate) fn try_repack_standard_cnmt(
             .context("Metadata section overflow")?,
     )?;
     ensure!(
-        start >= NCA_XTS_HEADER_SIZE && end == bytes.len() && start < end,
+        start >= NCA_XTS_HEADER_SIZE && end <= bytes.len() && start < end,
         "Metadata section has invalid geometry"
     );
     ensure!(
@@ -196,7 +251,11 @@ pub(crate) fn try_repack_standard_cnmt(
         replacement[digest_at..].copy_from_slice(&digest);
     }
     plain[at..payload_end].copy_from_slice(&replacement);
-    for i in 0..pfs.len().div_ceil(block) {
+    // All original blocks were checked. Rehash only blocks intersecting
+    // the changed payload, leaving unrelated integrity entries untouched.
+    let first_changed = (at - pfs.start) / block;
+    let last_changed = (payload_end - pfs.start).div_ceil(block);
+    for i in first_changed..last_changed {
         check(cancel)?;
         let from = pfs.start + i * block;
         let to = (from + block).min(pfs.end);

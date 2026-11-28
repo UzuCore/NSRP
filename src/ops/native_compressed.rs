@@ -45,6 +45,7 @@ pub(crate) struct CompressedBktrReader<R> {
     logical_size: u64,
     entries: Arc<[Entry]>,
     position: u64,
+    mapping_hint: usize,
     cached: Option<(usize, Vec<u8>)>,
     compressed_scratch: Vec<u8>,
     profile: Option<CompressedReaderProfile>,
@@ -120,7 +121,7 @@ pub(crate) fn validate_compressed_bktr_layout(
     fs: &[u8],
     physical_virtual_size: u64,
 ) -> Result<CompressedBktrLayout> {
-    validate_compressed_bktr_layout_inner(fs, physical_virtual_size, false)
+    validate_compressed_bktr_layout_inner(fs, physical_virtual_size, false, false)
 }
 
 /// Called only after the patch's metadata SHA and every lookup-table IVFC
@@ -130,13 +131,24 @@ pub(crate) fn validate_compressed_bktr_layout_after_verified_patch(
     fs: &[u8],
     physical_virtual_size: u64,
 ) -> Result<CompressedBktrLayout> {
-    validate_compressed_bktr_layout_inner(fs, physical_virtual_size, true)
+    validate_compressed_bktr_layout_inner(fs, physical_virtual_size, true, false)
+}
+
+/// The same bounded CompressionStorage geometry is supported on a
+/// standalone plain/CTR RomFS. Never treat sparse or indirect storage as
+/// a standalone physical reader.
+pub(crate) fn validate_standalone_compressed_layout(
+    fs: &[u8],
+    physical_size: u64,
+) -> Result<CompressedBktrLayout> {
+    validate_compressed_bktr_layout_inner(fs, physical_size, false, true)
 }
 
 fn validate_compressed_bktr_layout_inner(
     fs: &[u8],
     physical_virtual_size: u64,
     verified_patch_metadata: bool,
+    standalone: bool,
 ) -> Result<CompressedBktrLayout> {
     ensure!(
         fs.len() == 0x200,
@@ -151,8 +163,14 @@ fn validate_compressed_bktr_layout_inner(
         }
         _ => false,
     };
+    let crypto_supported = if standalone {
+        matches!(fs[4], 1 | 3) && fs[5] == 0 && fs[0x100..0x140].iter().all(|&b| b == 0)
+    } else {
+        fs[4] == 4
+    };
     ensure!(
-        (fs[2], fs[3], fs[4]) == (0, 3, 4)
+        (fs[2], fs[3]) == (0, 3)
+            && crypto_supported
             && metadata_storage_supported
             && &fs[8..12] == b"IVFC"
             && fs[0x148..0x178].iter().all(|&b| b == 0)
@@ -209,6 +227,7 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
             logical_size: index.logical_size,
             entries: Arc::clone(&index.entries),
             position: 0,
+            mapping_hint: 0,
             cached: None,
             compressed_scratch: Vec::new(),
             profile: std::env::var_os("NSRP_STAGE14_PROFILE").map(|_| CompressedReaderProfile {
@@ -220,17 +239,24 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
 
     #[cfg(test)]
     pub(crate) fn open(source: R, fs: &[u8], physical_virtual_size: u64) -> Result<Self> {
-        Self::open_with_verified_patch(source, fs, physical_virtual_size, false)
+        Self::open_with_layout(source, fs, physical_virtual_size, false, false)
     }
 
-    fn open_with_verified_patch(
+    pub(crate) fn open_standalone(source: R, fs: &[u8], physical_size: u64) -> Result<Self> {
+        Self::open_with_layout(source, fs, physical_size, false, true)
+    }
+
+    fn open_with_layout(
         mut source: R,
         fs: &[u8],
         physical_virtual_size: u64,
         verified_patch_metadata: bool,
+        standalone: bool,
     ) -> Result<Self> {
         let started = Instant::now();
-        let layout = if verified_patch_metadata {
+        let layout = if standalone {
+            validate_standalone_compressed_layout(fs, physical_virtual_size)?
+        } else if verified_patch_metadata {
             validate_compressed_bktr_layout_after_verified_patch(fs, physical_virtual_size)?
         } else {
             validate_compressed_bktr_layout(fs, physical_virtual_size)?
@@ -405,7 +431,7 @@ impl CompressedBktrReader<super::native_bktr::BktrVirtualReader> {
         fs: &[u8],
         physical_virtual_size: u64,
     ) -> Result<Self> {
-        Self::open_with_verified_patch(source, fs, physical_virtual_size, true)
+        Self::open_with_layout(source, fs, physical_virtual_size, true, false)
     }
 }
 
@@ -515,11 +541,13 @@ impl<R: Read + Seek> Read for CompressedBktrReader<R> {
         if bytes.is_empty() || self.position >= self.logical_size {
             return Ok(0);
         }
-        let index = self
-            .entries
-            .partition_point(|entry| entry.virtual_offset <= self.position)
-            .checked_sub(1)
-            .ok_or_else(|| io::Error::other("BKTR compressed position has no mapping"))?;
+        let index = super::native_bktr::span_index(
+            &self.entries,
+            self.position,
+            self.logical_size,
+            &mut self.mapping_hint,
+            |entry| entry.virtual_offset,
+        )?;
         let entry = self.entries[index];
         let end = self
             .entries

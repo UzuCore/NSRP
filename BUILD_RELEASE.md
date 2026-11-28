@@ -50,6 +50,15 @@ extraction is now native-first rather than selected by base file size.
 This prioritizes independence; large real-ROM throughput equivalence
 still needs measurements before a native-only production release.
 
+Stage 151-180 expands the default-preset native XCI builder to populated
+update/normal partitions and a nonempty logo partition. Independently
+generated synthetic reference cards also establish 0x200-byte hashes for
+short entries. The generic HFS0/NCZ writer retains its own hash policy.
+Standalone compressed RomFS uses the bounded mapping reader only with the
+supported geometry; multiple standard metadata sections are accepted only
+when exactly one contains CNMT. These are fixture-verified improvements,
+not a guarantee of all retail layouts or hardware compatibility.
+
 ```bat
 build.bat
 ```

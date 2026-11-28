@@ -18,7 +18,7 @@ use crate::{
     ops::{
         container::{self, ContainerEntry},
         native_bktr::BktrVirtualReader,
-        native_compressed::CompressedBktrReader,
+        native_compressed::{CompressedBktrReader, validate_standalone_compressed_layout},
         native_meta::SectionReader,
         native_repack::{IvfcLevel, ivfc_levels, verify_ivfc},
     },
@@ -63,6 +63,28 @@ thread_local! {
 pub struct NativeFsStats {
     pub romfs_files: usize,
     pub pfs0_files: usize,
+}
+
+/// A normal section's storage extensions must be interpreted explicitly.
+/// Previously plain CTR extraction could attempt to parse the compressed
+/// or sparse bytes as the logical filesystem. Only the independently
+/// bounded CompressionStorage geometry below is accepted for standalone data.
+fn validate_standard_storage(fs: &[u8], section: &NcaSection, header_hash: &[u8]) -> Result<()> {
+    ensure!(
+        fs[5] == 0
+            && fs[0x100..0x140].iter().all(|&b| b == 0)
+            && fs[0x148..0x178].iter().all(|&b| b == 0)
+            && fs[0x1a0..0x200].iter().all(|&b| b == 0),
+        "NCA section has unsupported sparse, indirect or metadata storage"
+    );
+    if fs[0x178..0x1a0].iter().any(|&b| b != 0) {
+        ensure!(
+            header_hash == Sha256::digest(fs).as_slice(),
+            "Compressed NCA filesystem header SHA256 mismatch"
+        );
+        validate_standalone_compressed_layout(fs, section.size)?;
+    }
+    Ok(())
 }
 
 impl NativeFsStats {
@@ -176,6 +198,8 @@ fn unpack_nca_region_selected(
                 && matches!((fs[2], fs[3]), (0, 3) | (1, 2)),
             "NCA has a filesystem section requiring legacy fallback"
         );
+        let hash_at = 0x280 + section.index * 32;
+        validate_standard_storage(fs, section, &info.decrypted_header[hash_at..hash_at + 32])?;
     }
     let mut stats = NativeFsStats::default();
 
@@ -267,6 +291,18 @@ pub fn unpack_patched_nca(
             fs[2] == 0 && fs[3] == 3 && matches!(section.encryption_type, 1 | 3)
         })
         .context("Base Program has no supported RomFS section")?;
+    let base_fs_at = 0x400 + base_romfs.index * 0x200;
+    let base_fs = &base_info.decrypted_header[base_fs_at..base_fs_at + 0x200];
+    let base_hash_at = 0x280 + base_romfs.index * 32;
+    validate_standard_storage(
+        base_fs,
+        base_romfs,
+        &base_info.decrypted_header[base_hash_at..base_hash_at + 32],
+    )?;
+    ensure!(
+        base_fs[0x178..0x1a0].iter().all(|b| *b == 0),
+        "Compressed base storage requires explicit BKTR composition support"
+    );
     let mut has_patch_section = false;
     for section in &patch_info.sections {
         ensure!(
@@ -284,6 +320,14 @@ pub fn unpack_patched_nca(
                 && matches!(section.encryption_type, 1 | 3 | 4),
             "Patch NCA section type requires legacy fallback"
         );
+        if section.encryption_type != 4 {
+            let hash_at = 0x280 + section.index * 32;
+            validate_standard_storage(
+                fs,
+                section,
+                &patch_info.decrypted_header[hash_at..hash_at + 32],
+            )?;
+        }
         if section.encryption_type == 4 {
             ensure!(fs[2] == 0 && fs[3] == 3, "BKTR section is not RomFS IVFC");
             let hash_at = 0x280 + section.index * 0x20;
@@ -676,9 +720,17 @@ fn extract_section<R: Read + Seek>(
     }
     let files = match (fs_type, hash_type) {
         (0, 3) => {
-            let (offset, size) = ivfc_image_bounds(fs_header, logical_size)?;
-            stats.romfs_files +=
-                extract_romfs(reader, offset, size, &output.join("romfs"), cancel)?;
+            if fs_header[0x178..0x1a0].iter().any(|&b| b != 0) {
+                let mut compressed =
+                    CompressedBktrReader::open_standalone(reader, fs_header, logical_size)?;
+                let size = compressed.logical_size();
+                stats.romfs_files +=
+                    extract_romfs(&mut compressed, 0, size, &output.join("romfs"), cancel)?;
+            } else {
+                let (offset, size) = ivfc_image_bounds(fs_header, logical_size)?;
+                stats.romfs_files +=
+                    extract_romfs(reader, offset, size, &output.join("romfs"), cancel)?;
+            }
             return Ok(());
         }
         (1, 2) => {
@@ -1469,6 +1521,90 @@ mod tests {
             }
         }
         image
+    }
+
+    #[test]
+    fn stage160_standalone_compressed_romfs_native_extraction() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image = sample_image("hello.txt", None);
+        let data_offset = 0x200usize;
+        let index_offset = 0x200usize;
+        let index_at = data_offset + index_offset;
+        let section_len = index_at + 0x8000;
+        let mut section = vec![0u8; section_len];
+        section[data_offset..data_offset + 0x100].copy_from_slice(&image[..0x100]);
+        let mut encoded = vec![0xf0, 17];
+        encoded.extend_from_slice(&image[0x100..]);
+        section[data_offset + 0x100..data_offset + 0x100 + encoded.len()].copy_from_slice(&encoded);
+        section[index_at + 4..index_at + 8].copy_from_slice(&1u32.to_le_bytes());
+        section[index_at + 8..index_at + 16].copy_from_slice(&(image.len() as u64).to_le_bytes());
+        let leaf = index_at + 0x4000;
+        section[leaf + 4..leaf + 8].copy_from_slice(&2u32.to_le_bytes());
+        section[leaf + 8..leaf + 16].copy_from_slice(&(image.len() as u64).to_le_bytes());
+        let first = leaf + 0x10;
+        section[first + 20..first + 24].copy_from_slice(&(-1i32).to_le_bytes());
+        let second = first + 0x18;
+        section[second..second + 8].copy_from_slice(&0x100u64.to_le_bytes());
+        section[second + 8..second + 16].copy_from_slice(&0x100u64.to_le_bytes());
+        section[second + 16] = 3;
+        section[second + 20..second + 24].copy_from_slice(&(encoded.len() as i32).to_le_bytes());
+        let mut head = vec![0u8; NCA_XTS_HEADER_SIZE];
+        head[0x200..0x204].copy_from_slice(b"NCA3");
+        head[0x205] = 2;
+        head[0x240..0x244].copy_from_slice(&((NCA_XTS_HEADER_SIZE / 0x200) as u32).to_le_bytes());
+        head[0x244..0x248]
+            .copy_from_slice(&(((NCA_XTS_HEADER_SIZE + section_len) / 0x200) as u32).to_le_bytes());
+        let fs_header = &mut head[0x400..0x600];
+        fs_header[2..6].copy_from_slice(&[0, 3, 1, 0]);
+        fs_header[8..12].copy_from_slice(b"IVFC");
+        fs_header[0x14..0x18].copy_from_slice(&3u32.to_le_bytes());
+        fs_header[0x30..0x38].copy_from_slice(&(data_offset as u64).to_le_bytes());
+        fs_header[0x38..0x40].copy_from_slice(&((section_len - data_offset) as u64).to_le_bytes());
+        fs_header[0x178..0x180].copy_from_slice(&(index_offset as u64).to_le_bytes());
+        fs_header[0x180..0x188].copy_from_slice(&0x8000u64.to_le_bytes());
+        fs_header[0x188..0x18c].copy_from_slice(b"BKTR");
+        fs_header[0x18c..0x190].copy_from_slice(&1u32.to_le_bytes());
+        fs_header[0x190..0x194].copy_from_slice(&2u32.to_le_bytes());
+        let digest = Sha256::digest(fs_header);
+        head[0x280..0x2a0].copy_from_slice(&digest);
+        let mut keys = KeySet::default();
+        keys.prod.insert("header_key".into(), (0..32u8).collect());
+        let input = temp.path().join("standalone.nca");
+        let mut encrypted = head.clone();
+        crate::crypto::nca_xts_transform(
+            &mut encrypted,
+            keys.prod_key("header_key").unwrap(),
+            true,
+        )?;
+        encrypted.extend_from_slice(&section);
+        fs::write(&input, &encrypted)?;
+        let out = temp.path().join("output");
+        let stats = unpack_nca_selected(&input, &out, &keys, &AtomicBool::new(false), true, false)?;
+        assert_eq!(stats.romfs_files, 1);
+        assert_eq!(fs::read(out.join("romfs/hello.txt"))?, b"hello");
+        assert_eq!(fs::read(&input)?, encrypted);
+        // An unknown sparse extension must never enter the plain reader.
+        head[0x548] = 1;
+        let digest = Sha256::digest(&head[0x400..0x600]);
+        head[0x280..0x2a0].copy_from_slice(&digest);
+        crate::crypto::nca_xts_transform(&mut head, keys.prod_key("header_key").unwrap(), true)?;
+        head.extend_from_slice(&section);
+        let invalid = temp.path().join("unsupported.nca");
+        fs::write(&invalid, &head)?;
+        let rejected = temp.path().join("rejected");
+        assert!(
+            unpack_nca_selected(
+                &invalid,
+                &rejected,
+                &keys,
+                &AtomicBool::new(false),
+                true,
+                false
+            )
+            .is_err()
+        );
+        assert!(!rejected.exists());
+        Ok(())
     }
 
     #[test]

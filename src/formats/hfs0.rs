@@ -309,6 +309,45 @@ pub fn build_to_stream<W, F>(
     header_align: u64,
     data_align: u64,
     cancel: &AtomicBool,
+    write_entry: F,
+) -> Result<u64>
+where
+    W: Read + Write + Seek,
+    F: FnMut(usize, &mut W) -> Result<()>,
+{
+    build_to_stream_inner(
+        names,
+        out,
+        header_align,
+        data_align,
+        false,
+        cancel,
+        write_entry,
+    )
+}
+
+/// hacbuild XCI entries hash a whole 0x200-byte sector, including alignment
+/// zeros for short files. This is distinct from generic HFS0/NCZ output.
+pub(crate) fn build_xci_to_stream<W, F>(
+    names: &[String],
+    out: &mut W,
+    cancel: &AtomicBool,
+    write_entry: F,
+) -> Result<u64>
+where
+    W: Read + Write + Seek,
+    F: FnMut(usize, &mut W) -> Result<()>,
+{
+    build_to_stream_inner(names, out, 0x200, 0x200, true, cancel, write_entry)
+}
+
+fn build_to_stream_inner<W, F>(
+    names: &[String],
+    out: &mut W,
+    header_align: u64,
+    data_align: u64,
+    sector_hash: bool,
+    cancel: &AtomicBool,
     mut write_entry: F,
 ) -> Result<u64>
 where
@@ -390,10 +429,14 @@ where
         write_entry(index, out)?;
         let end = out.stream_position()?;
         let size = end.checked_sub(start).context("HFS0 기록 위치 역행")?;
-        let hash_size = size.min(0x200) as usize;
+        let read_size = size.min(0x200) as usize;
+        if sector_hash {
+            ensure!(size > 0, "Empty XCI payload has no hash sector");
+        }
+        let hash_size = if sector_hash { 0x200 } else { read_size };
         let mut head = [0u8; 0x200];
         out.seek(SeekFrom::Start(start))?;
-        out.read_exact(&mut head[..hash_size])?;
+        out.read_exact(&mut head[..read_size])?;
         hashes.push(Sha256::digest(&head[..hash_size]));
         out.seek(SeekFrom::Start(end))?;
         offsets.push(aligned);
