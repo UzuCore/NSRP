@@ -5,6 +5,8 @@
 //! HFS0 content index, and only then atomically replace the destination.
 //! Both NSP->XCI conversion and multi-title XCI merge share this one path.
 
+#[cfg(feature = "legacy-xci-builder")]
+use crate::process::run_tool;
 use crate::{
     disk_space::ensure_disk_space,
     formats::{
@@ -16,13 +18,13 @@ use crate::{
         native_xci,
         xcz::{XczOptions, compress_xci},
     },
-    process::run_tool,
 };
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "legacy-xci-builder")]
+use std::ffi::OsString;
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Write},
     path::Path,
@@ -172,6 +174,7 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum XciBuilder {
     NativeRust,
+    #[cfg(feature = "legacy-xci-builder")]
     HacbuildFallback,
 }
 
@@ -197,18 +200,24 @@ pub(crate) fn build_xci_native_sources_verified(
     // one destination XCI is needed. Reserve conservative index/alignment
     // headroom in addition to the actual content, keeping the old finished
     // output allocated until atomic commit.
-    let expected_bytes = sources
+    let entries = sources
         .iter()
-        .try_fold(0x10000u64, |total, source| total.checked_add(source.length))
-        .and_then(|sum| sum.checked_add((sources.len() as u64).saturating_mul(1024)))
-        .context("Native XCI 예상 출력 크기 오버플로")?;
+        .map(|source| (source.name.clone(), source.length))
+        .collect::<Vec<_>>();
+    let expected_bytes = native_xci::planned_default_layout_size(&entries, game_info)?
+        .context("Native XCI layout changed during planning")?;
     let parent = output.parent().context("XCI output has no parent")?;
     fs::create_dir_all(parent)?;
     ensure_disk_space(parent, expected_bytes)?;
     // Do NOT silently invoke the external builder on native I/O failures:
     // validation and transaction errors must be reported to the user.
     build_xci_verified(output, expected_ncas, cancel, |staged| {
-        native_xci::build_default_xci_from_sources(staged, sources, game_info, cancel)
+        native_xci::build_default_xci_from_sources(staged, sources, game_info, cancel)?;
+        ensure!(
+            fs::metadata(staged)?.len() == expected_bytes,
+            "Native XCI output differs from its planned size"
+        );
+        Ok(())
     })?;
     Ok(true)
 }
@@ -228,14 +237,9 @@ where
     F: FnMut(usize, &mut File, &Path) -> Result<()>,
 {
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    if !native_xci::supports_virtual_sources(sources, game_info)? {
+    let Some(estimated) = native_xci::planned_default_layout_size(sources, game_info)? else {
         return Ok(false);
-    }
-    let estimated = sources
-        .iter()
-        .try_fold(0x10000u64, |bytes, (_, len)| bytes.checked_add(*len))
-        .and_then(|bytes| bytes.checked_add((sources.len() as u64).saturating_mul(1024)))
-        .context("Direct NSZ→XCI expected size overflow")?;
+    };
     let parent = output.parent().context("XCI output has no parent")?;
     fs::create_dir_all(parent)?;
     ensure_disk_space(parent, estimated)?;
@@ -246,7 +250,12 @@ where
             game_info,
             cancel,
             |index, file| write_entry(index, file, staged),
-        )
+        )?;
+        ensure!(
+            fs::metadata(staged)?.len() == estimated,
+            "Native XCI output differs from its planned size"
+        );
+        Ok(())
     })?;
     Ok(true)
 }
@@ -275,30 +284,40 @@ pub(crate) fn build_xci_auto_verified(
         })?;
         return Ok(XciBuilder::NativeRust);
     }
-    // Unverified layouts retain the known external builder.
-    fs::write(work_root.join("game_info.ini"), game_info)?;
+    #[cfg(not(feature = "legacy-xci-builder"))]
+    {
+        let _ = (scratch_root, resource_dir, prod_keys);
+        bail!(
+            "지원하지 않는 XCI 프리셋 또는 카드 용량입니다. 네이티브 검증 범위 밖의 출력은 생성하지 않습니다."
+        );
+    }
+    #[cfg(feature = "legacy-xci-builder")]
+    {
+        // Unverified layouts retain the explicitly enabled compatibility builder.
+        fs::write(work_root.join("game_info.ini"), game_info)?;
 
-    let tool_dir = scratch_root.join("tools");
-    fs::create_dir_all(&tool_dir)?;
-    let hacbuild = tool_dir.join("hacbuild.exe");
-    fs::copy(resource_dir.join("bin").join("hacbuild.exe"), &hacbuild)
-        .context("hacbuild.exe 복사 실패")?;
-    fs::write(tool_dir.join("game_info_preset.ini"), game_info)?;
-    fs::copy(prod_keys, tool_dir.join("keys.txt"))?;
+        let tool_dir = scratch_root.join("tools");
+        fs::create_dir_all(&tool_dir)?;
+        let hacbuild = tool_dir.join("hacbuild.exe");
+        fs::copy(resource_dir.join("bin").join("hacbuild.exe"), &hacbuild)
+            .context("hacbuild.exe 복사 실패")?;
+        fs::write(tool_dir.join("game_info_preset.ini"), game_info)?;
+        fs::copy(prod_keys, tool_dir.join("keys.txt"))?;
 
-    build_xci_verified(output, expected_ncas, cancel, |staged| {
-        let args = vec![
-            OsString::from("xci_auto"),
-            work_root.as_os_str().to_owned(),
-            staged.as_os_str().to_owned(),
-        ];
-        let tool = run_tool(&hacbuild, args, Some(&tool_dir), cancel)?;
-        if !tool.success() || !staged.is_file() {
-            bail!("XCI 빌드 실패: {}", tool.combined());
-        }
-        Ok(())
-    })?;
-    Ok(XciBuilder::HacbuildFallback)
+        build_xci_verified(output, expected_ncas, cancel, |staged| {
+            let args = vec![
+                OsString::from("xci_auto"),
+                work_root.as_os_str().to_owned(),
+                staged.as_os_str().to_owned(),
+            ];
+            let tool = run_tool(&hacbuild, args, Some(&tool_dir), cancel)?;
+            if !tool.success() || !staged.is_file() {
+                bail!("XCI 빌드 실패: {}", tool.combined());
+            }
+            Ok(())
+        })?;
+        Ok(XciBuilder::HacbuildFallback)
+    }
 }
 
 /// Verify at least one identical physical NCA for every source NCA.

@@ -186,7 +186,7 @@ pub(crate) fn try_streamed_nsz_to_xci(
             is_ncz,
         });
     }
-    if entries.len() < 4 || decoded_total > MAX_CARD_SIZE - CARD_HEADROOM - 0xF000 {
+    if entries.is_empty() || decoded_total > MAX_CARD_SIZE - CARD_HEADROOM - 0xF000 {
         return Ok(false);
     }
     let virtual_sources = entries

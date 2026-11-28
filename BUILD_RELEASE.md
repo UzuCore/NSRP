@@ -29,6 +29,19 @@ does not require private keys or game samples.
 
 ## Local build
 
+### Native dependency profiles
+
+The default compatibility profile retains all three helpers until native
+equivalence for unusual layouts is independently verified. Standard XCI
+output uses the Rust writer and exact layout-size preflight. The explicit
+two-tool profile (`--no-default-features --features legacy-nca-tools`)
+excludes hacbuild and rejects unsupported capacity boundaries and custom
+presets before output publication. The
+`--no-default-features` profile excludes all three executable payloads and
+blocks external helper execution; use it for native-only regression testing,
+not as a claim of complete format coverage. Runtime resource directories are
+separated by profile; older caches are neither reused nor deleted.
+
 ```bat
 build.bat
 ```

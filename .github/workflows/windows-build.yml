@@ -48,6 +48,10 @@ jobs:
         shell: cmd
         run: cargo test --locked --lib
 
+      - name: Verify native-only library profile with no embedded helpers
+        shell: cmd
+        run: cargo test --locked --no-default-features --lib
+
       - name: Run Windows GUI unit tests
         shell: cmd
         run: cargo test --locked --bin nsrp

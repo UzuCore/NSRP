@@ -10,7 +10,10 @@
 //! Just like hacbuild, this creates a *non-retail-signed* card header. It
 //! does not forge a valid Nintendo RSA signature.
 
-use crate::formats::hfs0::{self, Hfs0Index};
+use crate::formats::{
+    hfs0::{self, Hfs0Index},
+    name::validate_container_filename,
+};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -66,6 +69,36 @@ fn verified_card_tier(logical_bytes: u64) -> Option<(u64, u8)> {
     }
 }
 
+// Account for the root table, empty partitions, secure index and every
+// alignment byte before accepting the default native layout.
+fn sector_aligned(bytes: u64) -> Result<u64> {
+    bytes
+        .checked_add(0x1ff)
+        .map(|n| n & !0x1ff)
+        .context("XCI alignment overflow")
+}
+
+fn default_layout_size<'a>(entries: impl IntoIterator<Item = (&'a str, u64)>) -> Result<u64> {
+    let mut header = 16u64;
+    let mut payload = 0u64;
+    for (name, size) in entries {
+        header = header
+            .checked_add(65)
+            .and_then(|v| v.checked_add(name.len() as u64))
+            .context("XCI secure index size overflow")?;
+        payload = sector_aligned(payload)?
+            .checked_add(size)
+            .context("XCI secure payload size overflow")?;
+    }
+    let header = sector_aligned(header)?;
+    let payload = sector_aligned(payload)?;
+    ROOT_OFFSET
+        .checked_add(0x600)
+        .and_then(|v| v.checked_add(header))
+        .and_then(|v| v.checked_add(payload))
+        .context("XCI image size overflow")
+}
+
 /// Source bytes may live inside an existing NSP or in a standalone file.
 /// Native output never materializes a second copy of these NCA bytes.
 #[derive(Debug, Clone)]
@@ -86,7 +119,6 @@ fn inspect_supported_sources(
     }
     let mut files = Vec::with_capacity(sources.len());
     let mut names = HashSet::new();
-    let mut bytes = ROOT_OFFSET;
     let mut nca_count = 0usize;
     for source in sources {
         let metadata = fs::symlink_metadata(&source.path)?;
@@ -94,14 +126,7 @@ fn inspect_supported_sources(
             return Ok(None);
         }
         let name = source.name.as_str();
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.contains('/')
-            || name.contains('\\')
-        {
-            return Ok(None);
-        }
+        validate_container_filename(name)?;
         let lower = name.to_ascii_lowercase();
         if !lower.ends_with(".nca") && !lower.ends_with(".tik") && !lower.ends_with(".cert") {
             return Ok(None);
@@ -121,9 +146,6 @@ fn inspect_supported_sources(
             end <= metadata.len(),
             "XCI 원본 영역이 파일 크기를 벗어났습니다: {name}"
         );
-        bytes = bytes
-            .checked_add(source.length)
-            .context("Native XCI file-size overflow")?;
         files.push(source.clone());
     }
     if nca_count == 0 {
@@ -131,14 +153,19 @@ fn inspect_supported_sources(
     }
     // Up to the independently observed 32 GiB tier is permitted only for
     // the verified default card layout.
-    if verified_card_tier(bytes).is_none() {
-        return Ok(None);
-    }
     files.sort_by(|a, b| {
         a.name
             .to_ascii_lowercase()
             .cmp(&b.name.to_ascii_lowercase())
     });
+    let bytes = default_layout_size(
+        files
+            .iter()
+            .map(|source| (source.name.as_str(), source.length)),
+    )?;
+    if verified_card_tier(bytes).is_none() {
+        return Ok(None);
+    }
     Ok(Some(files))
 }
 
@@ -194,19 +221,13 @@ fn inspect_virtual_sources(
     }
     let mut names = HashSet::new();
     let mut ncas = 0usize;
-    let mut total = ROOT_OFFSET;
-    for (name, size) in sources {
+    for (name, _) in sources {
         let lower = name.to_ascii_lowercase();
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.contains('/')
-            || name.contains('\\')
-            || !matches!(
-                lower.rsplit_once('.').map(|(_, extension)| extension),
-                Some("nca" | "tik" | "cert")
-            )
-        {
+        validate_container_filename(name)?;
+        if !matches!(
+            lower.rsplit_once('.').map(|(_, extension)| extension),
+            Some("nca" | "tik" | "cert")
+        ) {
             return Ok(None);
         }
         if !names.insert(lower) {
@@ -215,15 +236,16 @@ fn inspect_virtual_sources(
         if name.to_ascii_lowercase().ends_with(".nca") {
             ncas += 1;
         }
-        total = total
-            .checked_add(*size)
-            .context("Native XCI virtual decoded-size overflow")?;
     }
-    if ncas == 0 || verified_card_tier(total).is_none() {
+    if ncas == 0 {
         return Ok(None);
     }
     let mut order = (0..sources.len()).collect::<Vec<_>>();
     order.sort_by_key(|i| sources[*i].0.to_ascii_lowercase());
+    let total = default_layout_size(order.iter().map(|&i| (sources[i].0.as_str(), sources[i].1)))?;
+    if verified_card_tier(total).is_none() {
+        return Ok(None);
+    }
     Ok(Some(order))
 }
 
@@ -232,6 +254,19 @@ pub(crate) fn supports_virtual_sources(
     game_info: &[u8],
 ) -> Result<bool> {
     Ok(inspect_virtual_sources(sources, game_info)?.is_some())
+}
+
+/// Exact size estimate for the native writer's disk-space preflight.
+pub(crate) fn planned_default_layout_size(
+    sources: &[(String, u64)],
+    game_info: &[u8],
+) -> Result<Option<u64>> {
+    let Some(order) = inspect_virtual_sources(sources, game_info)? else {
+        return Ok(None);
+    };
+    Ok(Some(default_layout_size(
+        order.iter().map(|&i| (sources[i].0.as_str(), sources[i].1)),
+    )?))
 }
 
 fn write_empty_partition(file: &mut File) -> Result<()> {
@@ -476,6 +511,43 @@ where
 mod tests {
     use super::*;
     use std::io::BufReader;
+
+    #[test]
+    fn stage122_exact_layout_preflight_matches_unaligned_synthetic_images() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let entries = vec![
+            ("z.nca".to_owned(), 8193),
+            ("a.nca".to_owned(), 513),
+            ("b.cert".to_owned(), 37),
+        ];
+        let expected =
+            planned_default_layout_size(&entries, GAME_INFO_PRESET)?.context("layout rejected")?;
+        let out = dir.path().join("fixture.xci");
+        build_default_xci_from_virtual_sources(
+            &out,
+            &entries,
+            GAME_INFO_PRESET,
+            &AtomicBool::new(false),
+            |i, file| {
+                file.write_all(&vec![i as u8; entries[i].1 as usize])?;
+                Ok(())
+            },
+        )?;
+        assert_eq!(fs::metadata(&out)?.len(), expected);
+        let bytes = CARD_2GIB - CARD_HEADROOM - ROOT_OFFSET;
+        assert!(!supports_virtual_sources(
+            &[("a.nca".to_owned(), bytes)],
+            GAME_INFO_PRESET
+        )?);
+        assert!(supports_virtual_sources(
+            &[("a.nca".to_owned(), bytes - 0x800)],
+            GAME_INFO_PRESET
+        )?);
+        assert!(
+            supports_virtual_sources(&[("a.nca".to_owned(), u64::MAX)], GAME_INFO_PRESET).is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn stage44_card_capacity_boundaries_have_explicit_verified_tiers() {

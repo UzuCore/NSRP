@@ -3,7 +3,7 @@
 
 use anyhow::{Result, bail};
 
-pub(super) fn validate_container_filename(name: &str) -> Result<()> {
+pub(crate) fn validate_container_filename(name: &str) -> Result<()> {
     if name.is_empty()
         || name == "."
         || name == ".."

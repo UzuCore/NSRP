@@ -139,7 +139,7 @@ pub(crate) fn try_native_nsz_to_xci(
         });
     }
     // Do not expand files just to discover that the layout is unsupported.
-    if planned.len() < 4 || total_bytes > MAX_NATIVE_CAPACITY - NATIVE_HEADROOM - 0xF000 {
+    if planned.is_empty() || total_bytes > MAX_NATIVE_CAPACITY - NATIVE_HEADROOM - 0xF000 {
         log("NSZ→XCI: 미검증 파일 수 또는 카드 용량, 기존 경로로 처리".to_owned());
         return Ok(false);
     }

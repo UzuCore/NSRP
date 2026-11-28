@@ -72,6 +72,25 @@ where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
 {
+    // A native-only profile never launches legacy helper processes, even if
+    // an old runtime or a caller-supplied path still contains an executable.
+    let name = program
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if !cfg!(any(
+        feature = "legacy-nca-tools",
+        feature = "legacy-xci-builder"
+    )) {
+        bail!("Legacy helper disabled in this build profile: {name}");
+    }
+    if (!cfg!(feature = "legacy-nca-tools")
+        && (name.eq_ignore_ascii_case("hactool.exe")
+            || name.eq_ignore_ascii_case("hactoolnet.exe")))
+        || (!cfg!(feature = "legacy-xci-builder") && name.eq_ignore_ascii_case("hacbuild.exe"))
+    {
+        bail!("Legacy helper disabled in this build profile: {name}");
+    }
     if !program.is_file() {
         bail!("필수 도구가 없습니다: {}", program.display());
     }
@@ -174,5 +193,24 @@ mod tests {
         let missing = temp.path().join("not-a-tool.exe");
         assert!(run_tool(&missing, Vec::<OsString>::new(), None, &cancelled).is_err());
         assert!(require_tools(temp.path(), &["hactool.exe"]).is_err());
+    }
+
+    #[test]
+    fn stage121_disabled_helpers_are_rejected_before_launch() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for (name, enabled) in [
+            ("hacbuild.exe", cfg!(feature = "legacy-xci-builder")),
+            ("hactool.exe", cfg!(feature = "legacy-nca-tools")),
+            ("hactoolnet.exe", cfg!(feature = "legacy-nca-tools")),
+        ] {
+            if !enabled {
+                let path = temp.path().join(name);
+                std::fs::write(&path, b"not an executable")?;
+                let error = run_tool(&path, Vec::<OsString>::new(), None, &AtomicBool::new(false))
+                    .unwrap_err();
+                assert!(error.to_string().contains("Legacy helper disabled"));
+            }
+        }
+        Ok(())
     }
 }

@@ -44,10 +44,14 @@ history/QA in the parent workspace is **not** part of the GitHub source.
 | BKTR Program extraction | Native verified overlays, including ExeFS-only selection and supported compressed storage | LibHac for unsupported variants and the existing large uncompressed RomFS policy |
 | Control metadata and RomFS | Native NCA region reader | hactool / LibHac for unsupported sections |
 | CNMT payload edits | Existing title/patch path | hactool / LibHac plaintext extraction remains |
-| Default XCI packaging | Native direct or virtual streaming, including one to three secure NCAs | hacbuild for custom/unverified layout or capacity |
+| Default XCI packaging | Native direct or virtual streaming, including one to three secure NCAs; exact layout-size preflight | hacbuild only in profiles with legacy-xci-builder |
 
-The external tools are still embedded and licensed; native-first is not a
-claim of complete external-tool independence. Requested Program trees must
+The default compatibility build retains all three helpers. The two-tool QA
+profile (--no-default-features --features legacy-nca-tools) excludes hacbuild.
+The native-only QA profile (--no-default-features) excludes all three tools
+and refuses helper launches. The historical hacbuild binary remains a pinned
+source input for compatibility builds. Neither reduced profile is a claim
+of complete external-tool independence across all input formats. Requested Program trees must
 all contain verified regular files before publication. A failed external
 extract must never be treated as a successful partial extraction.
 

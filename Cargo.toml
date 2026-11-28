@@ -5,6 +5,14 @@ edition = "2024"
 rust-version = "1.93"
 build = "build.rs"
 
+[features]
+# Preserve the compatibility distribution until the remaining unusual
+# layouts have independent native equivalence coverage. QA can explicitly
+# build the two-tool native-XCI or zero-tool profile.
+default = ["legacy-nca-tools", "legacy-xci-builder"]
+legacy-nca-tools = []
+legacy-xci-builder = []
+
 [profile.release]
 opt-level = "z"
 lto = "thin"

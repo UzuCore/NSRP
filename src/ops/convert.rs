@@ -444,11 +444,8 @@ pub fn build_xci_from_nsp(
         .iter()
         .filter(|e| e.name.to_ascii_lowercase().ends_with(".nca"))
         .collect();
-    if ncas.len() < 4 {
-        bail!(
-            "XCI 변환에는 최소 4개의 NCA가 필요합니다 (현재 {})",
-            ncas.len()
-        );
+    if ncas.is_empty() {
+        bail!("XCI 변환에 필요한 NCA가 없습니다");
     }
     let expected_ncas = ncas
         .iter()
@@ -481,6 +478,9 @@ pub fn build_xci_from_nsp(
         log(format!("XCI 생성 완료: {}", output.display()));
         return Ok(());
     }
+    if !cfg!(feature = "legacy-xci-builder") {
+        bail!("지원하지 않는 XCI 프리셋 또는 카드 용량입니다. 기존 출력은 유지됩니다.");
+    }
     // Unsupported card layouts retain Stage32's byte-verified hacbuild
     // fallback and are materialized only after the native gate rejects them.
     let temp = crate::workspace::temp_workspace("nsrp_hacbuild_")?;
@@ -512,6 +512,7 @@ pub fn build_xci_from_nsp(
     )?;
     log(match engine {
         XciBuilder::NativeRust => "XCI: Rust 네이티브 빌더 사용".to_owned(),
+        #[cfg(feature = "legacy-xci-builder")]
         XciBuilder::HacbuildFallback => "XCI: 미검증 레이아웃, hacbuild 폴백".to_owned(),
     });
     log(format!("XCI 생성 완료: {}", output.display()));
@@ -663,6 +664,46 @@ mod tests {
         assert!(text.contains("[XCI_Header]"));
         assert!(text.contains("PackageID=10492310773436918493"));
         assert!(text.contains("[GameCard_Info]"));
+        Ok(())
+    }
+
+    #[test]
+    fn stage122_small_nsp_converts_natively_without_tools() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        for count in 1..=3 {
+            let paths = (0..count)
+                .map(|i| {
+                    let path = dir.path().join(format!("fixture-{count}-{i}.bin"));
+                    fs::write(&path, vec![i as u8 + 1; 8193 + i])?;
+                    Ok((format!("{i:032x}.nca"), path))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let input = dir.path().join(format!("input-{count}.nsp"));
+            crate::formats::pfs0::build_from_paths(&paths, &input)?;
+            let out = dir.path().join(format!("output-{count}.xci"));
+            build_xci_from_nsp(
+                &input,
+                &out,
+                &dir.path().join("no-tools"),
+                &dir.path().join("unused"),
+                &cancel,
+                &mut |_| {},
+            )?;
+            let entries = hfs0::collect_leaf_entries(&out, false)?;
+            assert_eq!(entries.len(), count);
+            let mut file = File::open(&out)?;
+            for (name, offset, size) in entries {
+                let original = paths
+                    .iter()
+                    .find(|(n, _)| n == &name)
+                    .context("unexpected entry")?;
+                let mut bytes = vec![0u8; size as usize];
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(&mut bytes)?;
+                assert_eq!(bytes, fs::read(&original.1)?);
+            }
+        }
         Ok(())
     }
 

@@ -2,7 +2,10 @@
 
 NSRP is built from its own Rust sources. Some legacy compatibility paths
 invoke separate external executables, embedded as byte-identical data in the
-Windows binary and extracted to a private per-user runtime directory. These
+Windows binary and extracted to a private per-user runtime directory. The
+default compatibility profile embeds all three helpers; the two-tool QA
+profile excludes hacbuild. The native-only QA profile
+embeds none. Historical source inputs and notices remain pinned. These
 tools are **not** original Rust implementations by NSRP's authors.
 
 | Component | Source reference | License notice |

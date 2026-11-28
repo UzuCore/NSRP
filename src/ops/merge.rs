@@ -1041,6 +1041,9 @@ fn build_merged_xci(
             return Ok(());
         }
     }
+    if !cfg!(feature = "legacy-xci-builder") {
+        bail!("지원하지 않는 XCI 프리셋 또는 카드 용량입니다. 기존 출력은 유지됩니다.");
+    }
     // Preserve Stage32's hacbuild fallback for unknown partition layouts.
     // The copy/hardlink workspace is only built when it is actually needed.
     let temp = crate::workspace::temp_workspace("nsrp_merge_xci_")?;
@@ -1066,6 +1069,7 @@ fn build_merged_xci(
     )?;
     log(match engine {
         XciBuilder::NativeRust => "XCI 병합: Rust 네이티브 빌더 사용".to_owned(),
+        #[cfg(feature = "legacy-xci-builder")]
         XciBuilder::HacbuildFallback => "XCI 병합: hacbuild 폴백".to_owned(),
     });
     log(format!("XCI 생성 완료: {}", output.display()));
