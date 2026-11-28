@@ -1374,7 +1374,7 @@ mod tests {
         );
         let prod_keys =
             PathBuf::from(std::env::var_os("NSRP_MERGE_QA_KEYS").context("Missing QA keys path")?);
-        let hactool = resource_dir.join("bin").join("hactool.exe");
+        let hactool = resource_dir.join("bin").join("hactoolnet.exe");
         let mode = std::env::var("NSRP_MERGE_QA_MODE").context("Missing QA mode")?;
         ensure!(
             matches!(mode.as_str(), "xci" | "xcz2" | "xcz" | "nsz" | "nsp"),

@@ -109,6 +109,73 @@ fn stage130_standard_metadata_edit_and_integrity_without_helpers() -> Result<()>
 }
 
 #[test]
+#[ignore = "independent Stage334 plain/CTR/XTS/managed CTR metadata references"]
+fn stage335_metadata_edit_matches_independent_reference_matrix() -> Result<()> {
+    let root = std::env::current_dir()?.join("_qa/stage334_metadata_edit_reference");
+    let rows: serde_json::Value = serde_json::from_slice(&fs::read(root.join("manifest.json"))?)?;
+    let keys = KeySet::load(&root.join("synthetic.keys"), Some(&root.join("title.keys")))?;
+    let old = fs::read(root.join("old.cnmt"))?;
+    let requested = fs::read(root.join("requested.cnmt"))?;
+    let expected = fs::read(root.join("expected.cnmt"))?;
+    let temp = tempfile::tempdir()?;
+    let cancel = AtomicBool::new(false);
+    for row in rows.as_array().context("Metadata reference missing")? {
+        let case = row["case"].as_str().context("Metadata case missing")?;
+        let source = root.join(format!("{case}.nca"));
+        let original = fs::read(&source)?;
+        assert_eq!(
+            hex::encode(Sha256::digest(&original)),
+            row["original_sha256"].as_str().unwrap()
+        );
+        let output = temp.path().join(format!("{case}.nca"));
+        assert!(crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+            &source, &old, &requested, &output, &keys, &cancel
+        )?);
+        let actual = fs::read(&output)?;
+        assert_eq!(
+            hex::encode(Sha256::digest(&actual)),
+            row["expected_sha256"].as_str().unwrap()
+        );
+        assert_eq!(actual, fs::read(root.join(format!("{case}.expected.nca")))?);
+        assert_eq!(
+            crate::ops::native_meta::read_cnmt_from_nca_bytes(&actual, &keys)?,
+            expected
+        );
+        assert_eq!(fs::read(&source)?, original);
+        let mut corrupt = original.clone();
+        corrupt[0x4000] ^= 1;
+        let corrupt_path = temp.path().join(format!("{case}-bad.nca"));
+        fs::write(&corrupt_path, &corrupt)?;
+        let rejected = temp.path().join(format!("{case}-rejected.nca"));
+        assert!(
+            crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                &corrupt_path,
+                &old,
+                &requested,
+                &rejected,
+                &keys,
+                &cancel
+            )
+            .is_err()
+        );
+        assert!(!rejected.exists());
+        if case == "managed_ctr" {
+            let mut absent = keys.clone();
+            absent.title.clear();
+            assert!(
+                crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                    &source, &old, &requested, &rejected, &absent, &cancel
+                )
+                .is_err()
+            );
+            assert!(!rejected.exists());
+        }
+        println!("STAGE335_METADATA_EDIT {case} exact=true corrupt_rejected=true");
+    }
+    Ok(())
+}
+
+#[test]
 fn stage165_multi_section_metadata_preserves_unselected_storage() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut sections = Vec::new();

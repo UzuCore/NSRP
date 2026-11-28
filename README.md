@@ -54,7 +54,7 @@ NSRP/
 
 로컬 개발 환경에는 개인 키, 테스트 게임, 출력물, QA 로그가 별도로 존재할 수 있지만 **공개 Git 저장소에는 등록하지 않습니다**. 공개 소스만으로 빌드할 수 있으며 상위 폴더의 `bin` 또는 `assets`를 요구하지 않습니다.
 
-일반 Program/Control 추출, CNMT 검사, 기본 XCI 스트리밍 생성에는 Rust 네이티브 경로를 우선 사용합니다. 선택한 RomFS·ExeFS만 추출하며, 기본 XCI의 소규모 secure 파티션도 지원합니다. 특수 저장 구조, 일부 CNMT 수정 및 검증되지 않은 XCI 레이아웃에는 호환성 도구 3종을 유지합니다. Program/Control NCA 재패키징은 기존 GPL 패커 없이 네이티브 코드로 처리합니다. 각 구성 요소의 라이선스는 [외부 라이선스 고지](THIRD_PARTY_NOTICES.md)를 참고하세요.
+일반 Program/Control 추출, CNMT 검사·편집, XCI 스트리밍 생성은 Rust 네이티브 경로를 우선 사용합니다. hactool은 실행 및 내장 입력에서 제거했습니다. 기본 빌드는 특수 NCA 구조에 대한 hactoolnet 호환 경로만 유지하며, 사용자 지정 XCI 프리셋 및 미검증 레이아웃은 명시적 호환 빌드에서 hacbuild를 사용할 수 있습니다. Program/Control NCA 재패키징은 기존 GPL 패커 없이 처리합니다. 각 구성 요소의 라이선스는 [외부 라이선스 고지](THIRD_PARTY_NOTICES.md)를 참고하세요.
 
 ## 소스에서 빌드
 
@@ -64,7 +64,7 @@ NSRP/
 build.bat
 ```
 
-스크립트는 내장 입력 7개의 SHA-256을 검증하고, 고정된 의존성으로 Release를 빌드한 뒤 허용된 파일만 `dist/nsrp-win64.zip`으로 패키징합니다.
+스크립트는 내장 입력 6개의 SHA-256을 검증하고, 고정된 의존성으로 Release를 빌드한 뒤 허용된 파일만 `dist/nsrp-win64.zip`으로 패키징합니다.
 
 개별 검수 명령:
 
@@ -94,11 +94,11 @@ Slint/Winit은 프로세스당 GUI 이벤트 루프 하나만 지원하므로, �
 
 ## 지원 범위와 안전성
 
-일반 XCI 생성은 Rust 네이티브 빌더를 우선하며, 기본 프리셋의 검증된 카드 용량·구조와 1~3개 NCA 구성도 처리합니다. `cargo build --release --locked --no-default-features --features legacy-nca-tools`는 hacbuild를 제외하는 검증용 프로필입니다. 검증되지 않은 카드 용량 경계 및 사용자 지정 프리셋은 이 프로필에서 명시적으로 거부합니다. 기존 호환성 배포는 특수 레이아웃의 동등성이 확인될 때까지 세 도구를 유지합니다.
+기본 XCI 프리셋은 실제 마지막 섹터 기반 카드 용량 판정으로 32GiB+512바이트까지 네이티브 생성합니다. 특수 프리셋·미검증 레이아웃이 필요한 경우 `cargo build --release --locked --all-features`로 명시적 호환 빌드를 사용할 수 있습니다.
 
-`cargo test --locked --no-default-features --lib`는 세 외부 도구를 모두 제외한 네이티브 전용 검증 프로필입니다. 이는 특수 NCA 구조와 메타데이터 수정까지 모두 네이티브화되었다는 의미는 아닙니다.
+`cargo test --locked --no-default-features --lib`는 외부 실행 파일을 전혀 포함하지 않는 검증 프로필입니다. 기본 빌드에는 hactoolnet만 포함하며, 아직 모든 특수 NCA 구조를 대체했다는 의미는 아닙니다.
 
-표준 SHA-256 PartitionFS 메타데이터의 동일 길이 수정은 원본 계층 해시 및 CNMT 일치 여부를 검증한 뒤 Rust로 처리합니다. 권리 관리·특수 저장 방식 등 미검증 구조는 호환 경로를 유지합니다. 수정된 데이터의 내부 해시가 일치해도 Nintendo의 원래 서명 유효성을 보장하지 않습니다. hactool과 hactoolnet은 개별 기능 플래그(`legacy-hactool`, `legacy-hactoolnet`)로 각각 제외하여 검증할 수 있습니다.
+표준 SHA-256 PartitionFS 메타데이터의 동일 길이 수정은 원본 계층 해시 및 CNMT 일치를 검증한 뒤 Rust로 처리합니다. 평문·CTR·XTS 및 검증된 권리 관리 CTR을 지원하며, 미검증 구조는 호환 경로를 유지합니다. 수정 데이터의 내부 해시가 일치해도 Nintendo의 원래 서명 유효성을 보장하지 않습니다.
 
 Program NCA 패치와 Control NCA의 제목·아이콘 변경은 지원하는 IVFC/PFS0 구조를 네이티브 코드로 재생성합니다. 크기 변경과 검증된 BKTR 평탄화도 처리하지만, 알 수 없는 희소·압축·특수 저장 구조는 **안전하게 실패**하도록 설계했습니다. 모든 NCA 구조를 지원한다는 뜻은 아닙니다.
 

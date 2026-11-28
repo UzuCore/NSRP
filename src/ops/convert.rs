@@ -162,7 +162,7 @@ pub fn convert(
                 decompress_nsz_repaired(
                     input,
                     &intermediate,
-                    &resource_dir.join("bin").join("hactool.exe"),
+                    &resource_dir.join("bin").join("hactoolnet.exe"),
                     prod_keys,
                     cancel,
                     &mut |p| progress(p * 0.75),
@@ -172,7 +172,7 @@ pub fn convert(
                 container_to_nsp(
                     input,
                     &intermediate,
-                    &resource_dir.join("bin").join("hactool.exe"),
+                    &resource_dir.join("bin").join("hactoolnet.exe"),
                     prod_keys,
                     cancel,
                     &mut |p| progress(p * 0.75),
@@ -190,7 +190,7 @@ pub fn convert(
                 decompress_xcz_repaired(
                     input,
                     &intermediate,
-                    &resource_dir.join("bin").join("hactool.exe"),
+                    &resource_dir.join("bin").join("hactoolnet.exe"),
                     prod_keys,
                     cancel,
                     &mut |p| progress(p * 0.75),
@@ -242,7 +242,7 @@ pub fn convert(
                         decompress_nsz_repaired(
                             input,
                             &temp_nsp,
-                            &resource_dir.join("bin").join("hactool.exe"),
+                            &resource_dir.join("bin").join("hactoolnet.exe"),
                             prod_keys,
                             cancel,
                             &mut |p| progress(p * 0.35),

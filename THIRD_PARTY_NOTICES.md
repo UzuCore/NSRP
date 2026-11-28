@@ -3,9 +3,11 @@
 NSRP is built from its own Rust sources. Some legacy compatibility paths
 invoke separate external executables, embedded as byte-identical data in the
 Windows binary and extracted to a private per-user runtime directory. The
-default compatibility profile embeds all three helpers; the two-tool QA
-profile excludes hacbuild. The native-only QA profile
-embeds none. Historical source inputs and notices remain pinned. These
+default build embeds only hactoolnet; the explicit all-features build
+also includes hacbuild for historical compatibility. The native-only
+profile embeds none. hactool was retired from current source build inputs
+and runtime execution; its historical license notices remain for prior
+distributions and independent reference tests. These
 tools are **not** original Rust implementations by NSRP's authors.
 
 | Component | Source reference | License notice |
@@ -17,7 +19,7 @@ tools are **not** original Rust implementations by NSRP's authors.
 | Slint 1.17.1 (UI framework) | <https://github.com/slint-ui/slint> | `licenses/Slint-Royalty-free-2.0.md` (Slint Royalty-free Desktop, Mobile, and Web Applications License, v2.0) |
 | sevenz-rust2 0.25.0 (7z decoding and AES-256, native Rust) | <https://github.com/hasenbanck/sevenz-rust2> | `licenses/sevenz-rust2-Apache-2.0.txt` (Apache-2.0) |
 
-The build source includes the original helper binaries, a fixed-size gamecard
+The build source includes the two remaining optional helper binaries, a fixed-size gamecard
 preset and an icon for *byte-identical* local reproduction. Every input is
 protected by `scripts/embedded_files.sha256`. No console keys, copyrighted
 game images, game content or user configuration are part of these inputs.
@@ -34,7 +36,7 @@ silently calling the removed external builder.
 upstream is MIT. `hactoolnet.exe` records a LibHac source revision in
 `bin/hactoolnet_BUILD_INFO.txt`. The embedded EXEs are SHA-256 pinned, and
 their copyright/license notices are included. The exact corresponding
-upstream release/build artifacts for the three existing binaries have **not**
+upstream release/build artifacts for the historical helper binaries have **not**
 all been independently matched by checksum or fully reproduced from source.
 Do not describe this as a comprehensive independent supply-chain audit.
 The `hactool` source tree also carries Mbed TLS cryptography, whose upstream

@@ -1109,11 +1109,6 @@ fn extract_program_staged(
     keys: &KeySet,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let hactoolnet = hactool
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("hactoolnet.exe");
-
     // Native first for all sizes. The legacy reader is a layout fallback,
     // not a mandatory dependency based solely on a file-size threshold.
     let native_error = {
@@ -1188,94 +1183,17 @@ fn extract_program_staged(
         native_error
     };
 
-    // An unsupported BKTR layout must fail closed if the verified LibHac
-    // fallback is unavailable. Generic hactool cannot safely overlay BKTR.
-    let net_available = cfg!(feature = "legacy-hactoolnet") && hactoolnet.is_file();
-    if base_nca.is_some() && !net_available {
-        return Err(native_error).context("BKTR native extraction is unsupported or failed; LibHac (hactoolnet.exe) fallback is unavailable");
-    }
-    if !cfg!(any(
-        feature = "legacy-hactool",
-        feature = "legacy-hactoolnet"
-    )) {
-        return Err(native_error)
-            .context("Native Program extraction failed; legacy helpers disabled");
-    }
-
-    // Special storage still uses LibHac, never hactool for BKTR overlays.
-    if net_available
-        && (base_nca.is_some() || !cfg!(feature = "legacy-hactool") || !hactool.is_file())
-    {
-        for path in [romfs, exefs].into_iter().flatten() {
-            let _ = fs::remove_dir_all(path);
-            fs::create_dir_all(path)?;
+    let helper = match crate::process::nca_compatibility_tool(hactool) {
+        Ok(helper) => helper,
+        Err(_) => {
+            return Err(native_error)
+                .context("Native Program extraction failed; LibHac fallback unavailable");
         }
-        return extract_program_with_hactoolnet(
-            nca,
-            base_nca,
-            romfs,
-            exefs,
-            &hactoolnet,
-            prod_keys,
-            cancel,
-        );
-    }
-
-    let mut args = vec![
-        OsString::from("-k"),
-        prod_keys.as_os_str().to_owned(),
-        OsString::from("-t"),
-        OsString::from("nca"),
-        OsString::from("--disablekeywarns"),
-    ];
-    if let Some(key) = title_key_for_nca(nca, keys)? {
-        args.push(OsString::from(format!("--titlekey={}", hex::encode(key))));
-    }
-    if let Some(base) = base_nca {
-        args.extend([OsString::from("--basenca"), base.as_os_str().to_owned()]);
-    }
-    if let Some(path) = romfs {
-        fs::create_dir_all(path)?;
-        args.extend([OsString::from("--romfsdir"), path.as_os_str().to_owned()]);
-    }
-    if let Some(path) = exefs {
-        fs::create_dir_all(path)?;
-        args.extend([OsString::from("--exefsdir"), path.as_os_str().to_owned()]);
-    }
-    args.push(nca.as_os_str().to_owned());
-    let tool = run_tool(hactool, args, nca.parent(), cancel);
-    let has_files = requested_program_outputs_complete(romfs, exefs, cancel);
-    if tool.as_ref().is_ok_and(|out| out.success()) && has_files {
-        return Ok(());
-    }
-
-    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-
-    if net_available {
-        for path in [romfs, exefs].into_iter().flatten() {
-            let _ = fs::remove_dir_all(path);
-            fs::create_dir_all(path)?;
-        }
-        if extract_program_with_hactoolnet(
-            nca,
-            base_nca,
-            romfs,
-            exefs,
-            &hactoolnet,
-            prod_keys,
-            cancel,
-        )
-        .is_ok()
-        {
-            return Ok(());
-        }
-    }
-
-    let detail = match tool {
-        Ok(out) => out.combined(),
-        Err(error) => format!("{error:#}"),
     };
-    Err(native_error).context(format!("NCA extraction failed or incomplete: {detail}"))
+    extract_program_with_hactoolnet(
+        nca, base_nca, romfs, exefs, &helper, prod_keys, keys, cancel,
+    )
+    .with_context(|| format!("Native Program extraction: {native_error:#}"))
 }
 
 fn extract_program_with_hactoolnet(
@@ -1285,6 +1203,7 @@ fn extract_program_with_hactoolnet(
     exefs: Option<&Path>,
     hactoolnet: &Path,
     prod_keys: &Path,
+    keys: &KeySet,
     cancel: &AtomicBool,
 ) -> Result<()> {
     let mut args = vec![
@@ -1306,6 +1225,14 @@ fn extract_program_with_hactoolnet(
         fs::copy(&title_keys, &staged)?;
         sanitize_title_keys_file(&staged)?;
         args.extend([OsString::from("--titlekeys"), staged.as_os_str().to_owned()]);
+    }
+    // Preserve the prior hactool path's explicit title key when the
+    // caller has already resolved one, including package-local tickets.
+    if let Ok(Some(key)) = title_key_for_nca(nca, keys) {
+        args.extend([
+            OsString::from("--titlekey"),
+            OsString::from(hex::encode(key)),
+        ]);
     }
     if let Some(base) = base_nca {
         args.extend([OsString::from("--basenca"), base.as_os_str().to_owned()]);

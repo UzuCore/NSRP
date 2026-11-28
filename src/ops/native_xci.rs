@@ -34,7 +34,6 @@ const CARD_4GIB: u64 = 4 * 1024 * 1024 * 1024;
 const CARD_8GIB: u64 = 8 * 1024 * 1024 * 1024;
 const CARD_16GIB: u64 = 16 * 1024 * 1024 * 1024;
 const CARD_32GIB: u64 = 32 * 1024 * 1024 * 1024;
-const CARD_HEADROOM: u64 = 8 * 1024 * 1024;
 const SYSTEM_FILL_START: u64 = 0x7000;
 const SYSTEM_FILL_BYTES: usize = 0x8000;
 const GAMECARD_DEFAULT_INFO: &[u8; 0x70] = include_bytes!("default_xci_gamecard_info.bin");
@@ -104,39 +103,26 @@ const INITIAL_DATA_HASH: [u8; 32] = [
     0xc6, 0x19, 0x18, 0x4a, 0xc4, 0xce, 0x48, 0x8d, 0x6f, 0x07, 0xab, 0xbb, 0xae, 0x53, 0xb9, 0x59,
 ];
 
-/// The card-size codes are checked against independently built hacbuild
-/// reference output. Stage40 verified 4 GiB (0xF0); Stage42 independently
-/// observed 8 GiB (0xE0) on a 4,362,139,648-byte synthetic XCI. Stage43
-/// independently observed 16 GiB (0xE1) on an 8,724,215,808-byte XCI.
-/// Stage44 independently observed 32 GiB (0xE2) on a
-/// 17,448,368,128-byte synthetic XCI.
-/// Keep 8 MiB of headroom on both sides of an unverified capacity
-/// transition. In Stage205 hacbuild emitted F8 for a 2 GiB + 512-byte
-/// image, despite that size already exceeding the nominal 2 GiB tier.
-/// Stage222 observed F0 with a larger payload just above that transition.
-/// Do not assume the output-length boundary alone selects the next tier.
+/// Match the upstream hacbuild v1.1 card-size selection: the header's
+/// last valid sector, not the total file size, selects the nominal tier.
+/// Source: julesontheroad/hacbuild 6a37f1190da31af5314461a83f4b3ebf330e478b,
+/// XCIManager.cs:288-306. Independently observed references on both sides
+/// of the 2/4/8/16/32 GiB transitions agree with the last-sector rule.
+/// Do not assign a 32 GiB card code to an unqualified larger image.
 fn verified_card_tier(logical_bytes: u64) -> Option<(u64, u8)> {
-    if logical_bytes <= CARD_2GIB - CARD_HEADROOM {
-        Some((CARD_2GIB, 0xf8))
-    } else if logical_bytes > CARD_2GIB + CARD_HEADROOM
-        && logical_bytes <= CARD_4GIB - CARD_HEADROOM
-    {
-        Some((CARD_4GIB, 0xf0))
-    } else if logical_bytes > CARD_4GIB + CARD_HEADROOM
-        && logical_bytes <= CARD_8GIB - CARD_HEADROOM
-    {
-        Some((CARD_8GIB, 0xe0))
-    } else if logical_bytes > CARD_8GIB + CARD_HEADROOM
-        && logical_bytes <= CARD_16GIB - CARD_HEADROOM
-    {
-        Some((CARD_16GIB, 0xe1))
-    } else if logical_bytes > CARD_16GIB + CARD_HEADROOM
-        && logical_bytes <= CARD_32GIB - CARD_HEADROOM
-    {
-        Some((CARD_32GIB, 0xe2))
-    } else {
-        None
+    if logical_bytes <= ROOT_OFFSET || !logical_bytes.is_multiple_of(0x200) {
+        return None;
     }
+    let last_sector_byte = logical_bytes.checked_sub(0x200)?;
+    [
+        (CARD_2GIB, 0xf8),
+        (CARD_4GIB, 0xf0),
+        (CARD_8GIB, 0xe0),
+        (CARD_16GIB, 0xe1),
+        (CARD_32GIB, 0xe2),
+    ]
+    .into_iter()
+    .find(|(capacity, _)| last_sector_byte <= *capacity)
 }
 
 #[derive(Clone, Copy)]
@@ -789,10 +775,10 @@ where
     })?;
     let end = output.stream_position()?;
     let secure_start = secure_start.context("XCI secure-partition start missing")?;
-    let (capacity, card_size_code) = verified_card_tier(end)
-        .context("Unverified XCI card capacity or insufficient capacity headroom")?;
+    let (capacity, card_size_code) =
+        verified_card_tier(end).context("Unverified XCI card capacity")?;
     ensure!(
-        end > ROOT_OFFSET && end <= capacity,
+        end > ROOT_OFFSET && end.checked_sub(0x200).is_some_and(|last| last <= capacity),
         "Unverified XCI card capacity"
     );
     ensure!(
@@ -954,19 +940,29 @@ mod tests {
     }
 
     #[test]
-    fn stage290_all_capacity_transitions_keep_conservative_guard() -> Result<()> {
-        for capacity in [CARD_2GIB, CARD_4GIB, CARD_8GIB, CARD_16GIB, CARD_32GIB] {
-            let lower = capacity - CARD_HEADROOM + 1;
-            let upper = capacity + CARD_HEADROOM;
-            for end in [lower, capacity - 512, capacity, capacity + 512, upper] {
-                assert_eq!(verified_card_tier(end), None);
-            }
+    fn stage327_capacity_matches_all_historical_boundary_observations() -> Result<()> {
+        for (bytes, code) in [
+            (2147483136, 0xf8),
+            (2147483648, 0xf8),
+            (2147484160, 0xf8),
+            (2147546624, 0xf0),
+            (2147547136, 0xf0),
+            (2147547648, 0xf0),
+            (4295030784, 0xe0),
+            (4295031296, 0xe0),
+            (8589935104, 0xe0),
+            (8589998080, 0xe1),
+            (17179869696, 0xe1),
+            (17179932672, 0xe2),
+            (34359737856, 0xe2),
+            (34359738880, 0xe2),
+        ] {
+            assert_eq!(
+                verified_card_tier(bytes).map(|(_, code)| code),
+                Some(code),
+                "size {bytes}"
+            );
         }
-        // Two verified external outputs exceed 16 GiB, yet have different
-        // card codes. Do not infer a new threshold from total length alone.
-        assert_eq!(verified_card_tier(17179869696), None);
-        assert_eq!(verified_card_tier(17179932672), None);
-        assert_eq!(verified_card_tier(34359738880), None);
         Ok(())
     }
 
@@ -1621,15 +1617,17 @@ mod tests {
             },
         )?;
         assert_eq!(fs::metadata(&out)?.len(), expected);
-        let bytes = CARD_2GIB - CARD_HEADROOM - ROOT_OFFSET;
-        assert!(!supports_virtual_sources(
-            &[("a.nca".to_owned(), bytes)],
-            GAME_INFO_PRESET
-        )?);
-        assert!(supports_virtual_sources(
-            &[("a.nca".to_owned(), bytes - 0x800)],
-            GAME_INFO_PRESET
-        )?);
+        let boundary_payload = CARD_2GIB + 0x200 - 0xf800;
+        for bytes in [
+            boundary_payload - 512,
+            boundary_payload,
+            boundary_payload + 512,
+        ] {
+            assert!(supports_virtual_sources(
+                &[("a.nca".to_owned(), bytes)],
+                GAME_INFO_PRESET
+            )?);
+        }
         assert!(
             supports_virtual_sources(&[("a.nca".to_owned(), u64::MAX)], GAME_INFO_PRESET).is_err()
         );
@@ -1637,61 +1635,25 @@ mod tests {
     }
 
     #[test]
-    fn stage44_card_capacity_boundaries_have_explicit_verified_tiers() {
-        assert_eq!(
-            verified_card_tier(CARD_2GIB - CARD_HEADROOM),
-            Some((CARD_2GIB, 0xf8))
-        );
-        assert_eq!(verified_card_tier(CARD_2GIB - CARD_HEADROOM + 1), None);
-        assert_eq!(verified_card_tier(CARD_2GIB), None);
-        assert_eq!(verified_card_tier(CARD_2GIB + 512), None);
-        assert_eq!(verified_card_tier(CARD_2GIB + CARD_HEADROOM), None);
-        assert_eq!(
-            verified_card_tier(CARD_2GIB + CARD_HEADROOM + 1),
-            Some((CARD_4GIB, 0xf0))
-        );
-        assert_eq!(
-            verified_card_tier(CARD_4GIB - CARD_HEADROOM),
-            Some((CARD_4GIB, 0xf0))
-        );
-        assert_eq!(verified_card_tier(CARD_4GIB - CARD_HEADROOM + 1), None);
-        assert_eq!(verified_card_tier(CARD_4GIB), None);
-        assert_eq!(verified_card_tier(CARD_4GIB + 1), None);
-        assert_eq!(verified_card_tier(CARD_4GIB + CARD_HEADROOM), None);
-        assert_eq!(
-            verified_card_tier(CARD_4GIB + CARD_HEADROOM + 1),
-            Some((CARD_8GIB, 0xe0))
-        );
-        assert_eq!(
-            verified_card_tier(CARD_8GIB - CARD_HEADROOM),
-            Some((CARD_8GIB, 0xe0))
-        );
-        assert_eq!(verified_card_tier(CARD_8GIB - CARD_HEADROOM + 1), None);
-        assert_eq!(verified_card_tier(CARD_8GIB), None);
-        assert_eq!(verified_card_tier(CARD_8GIB + 1), None);
-        assert_eq!(verified_card_tier(CARD_8GIB + CARD_HEADROOM), None);
-        assert_eq!(
-            verified_card_tier(CARD_8GIB + CARD_HEADROOM + 1),
-            Some((CARD_16GIB, 0xe1))
-        );
-        assert_eq!(
-            verified_card_tier(CARD_16GIB - CARD_HEADROOM),
-            Some((CARD_16GIB, 0xe1))
-        );
-        assert_eq!(verified_card_tier(CARD_16GIB - CARD_HEADROOM + 1), None);
-        assert_eq!(verified_card_tier(CARD_16GIB), None);
-        assert_eq!(verified_card_tier(CARD_16GIB + 1), None);
-        assert_eq!(verified_card_tier(CARD_16GIB + CARD_HEADROOM), None);
-        assert_eq!(
-            verified_card_tier(CARD_16GIB + CARD_HEADROOM + 1),
-            Some((CARD_32GIB, 0xe2))
-        );
-        assert_eq!(
-            verified_card_tier(CARD_32GIB - CARD_HEADROOM),
-            Some((CARD_32GIB, 0xe2))
-        );
-        assert_eq!(verified_card_tier(CARD_32GIB - CARD_HEADROOM + 1), None);
-        assert_eq!(verified_card_tier(CARD_32GIB), None);
+    fn stage328_card_capacity_last_sector_transitions() {
+        let tiers = [
+            (CARD_2GIB, 0xf8),
+            (CARD_4GIB, 0xf0),
+            (CARD_8GIB, 0xe0),
+            (CARD_16GIB, 0xe1),
+            (CARD_32GIB, 0xe2),
+        ];
+        for (i, (capacity, code)) in tiers.iter().copied().enumerate() {
+            for end in [capacity - 512, capacity, capacity + 512] {
+                assert_eq!(verified_card_tier(end), Some((capacity, code)));
+            }
+            assert_eq!(
+                verified_card_tier(capacity + 1024),
+                tiers.get(i + 1).copied()
+            );
+            assert_eq!(verified_card_tier(capacity + 1), None);
+        }
+        assert_eq!(verified_card_tier(0), None);
         assert_eq!(verified_card_tier(u64::MAX), None);
     }
 

@@ -52,6 +52,10 @@ jobs:
         shell: cmd
         run: cargo test --locked --no-default-features --lib
 
+      - name: Verify explicit historical XCI compatibility profile
+        shell: cmd
+        run: cargo test --locked --all-features --lib
+
       - name: Run Windows GUI unit tests
         shell: cmd
         run: cargo test --locked --bin nsrp
@@ -78,7 +82,7 @@ jobs:
 
       - name: Check Rust lints
         shell: cmd
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --all-features --all-targets -- -D warnings
 
       - name: Build and package allowlisted Windows distribution
         shell: cmd

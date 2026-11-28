@@ -6,12 +6,11 @@ rust-version = "1.93"
 build = "build.rs"
 
 [features]
-# Preserve the compatibility distribution until the remaining unusual
-# layouts have independent native equivalence coverage. QA can explicitly
-# build the two-tool native-XCI or zero-tool profile.
-default = ["legacy-nca-tools", "legacy-xci-builder"]
-legacy-nca-tools = ["legacy-hactool", "legacy-hactoolnet"]
-legacy-hactool = []
+# Stage 350: hactool is retired. Standard XCI capacity selection and
+# layout are native; opt in to hacbuild only for unqualified custom presets
+# or historical layouts. LibHac remains the sole default NCA fallback.
+default = ["legacy-hactoolnet"]
+legacy-nca-tools = ["legacy-hactoolnet"]
 legacy-hactoolnet = []
 legacy-xci-builder = []
 

@@ -39,21 +39,19 @@ history/QA in the parent workspace is **not** part of the GitHub source.
 
 | Operation | Native path | Compatibility path retained |
 | --- | --- | --- |
-| CNMT inspection | Bounded NCA/NCZ region reader, declared PartitionFS data-layer bounds; rights-free NCA3 XTS two-layer SHA256 PartitionFS with full digest verification | hactool / LibHac for unsupported metadata storage |
-| Ordinary Program extraction | Selective RomFS/ExeFS reader in `native_fs.rs`; bounded standalone CompressionStorage with matching FS header digest; verified XTS PartitionFS reads | hactool / LibHac for unsupported sparse, indirect, crypto and metadata storage |
+| CNMT inspection | Bounded NCA/NCZ region reader, declared PartitionFS data-layer bounds; rights-free NCA3 XTS two-layer SHA256 PartitionFS with full digest verification | LibHac for unsupported metadata storage |
+| Ordinary Program extraction | Selective RomFS/ExeFS reader in `native_fs.rs`; bounded standalone CompressionStorage with matching FS header digest; verified XTS PartitionFS reads | LibHac for unsupported sparse, indirect, crypto and metadata storage |
 | BKTR Program extraction | Native-first at every base size; ExeFS-only skips unrelated base RomFS; verified overlays and supported compressed storage; per-reader mapping and physical-cursor hints; exact leaf counts and contiguous relocation bounds | LibHac for unsupported variants, including unverified compressed-base composition; large-ROM performance equivalence pending |
-| Control metadata and RomFS | Native NCA region reader | hactool / LibHac for unsupported sections |
-| CNMT payload edits | Standard SHA256 PartitionFS in native_cnmt_edit.rs; select unique CNMT across standard sections, verify selected hierarchy and exact payload, preserve other sections byte-identically | hactool / LibHac for unrecognized layouts, not for a failed integrity check on a supported layout |
-| Default XCI packaging | Native direct or virtual streaming; verified nonempty .bin/.dat auxiliary files including secure with an NCA, system .tik/.cert/.bin/.dat; empty logo, verified public `PackageID` and `InitialDataHash` overrides, physical leaf-sector and complete child-index hash readback; exact preflight | hacbuild for unverified presets and capacity boundaries, only in profiles with legacy-xci-builder |
+| Control metadata and RomFS | Native NCA region reader | LibHac for unsupported sections |
+| CNMT payload edits | Standard SHA256 PartitionFS in native_cnmt_edit.rs; select unique CNMT across standard sections, verify selected hierarchy and exact payload, preserve other sections byte-identically | LibHac for unrecognized layouts, not for a failed integrity check on a supported layout |
+| Default XCI packaging | Native direct or virtual streaming; verified nonempty .bin/.dat auxiliary files including secure with an NCA, system .tik/.cert/.bin/.dat; empty logo, verified public `PackageID` and `InitialDataHash` overrides, physical leaf-sector and complete child-index hash readback; exact preflight | hacbuild for unverified presets and historical layouts, only in explicit legacy-xci-builder profiles |
 
-The default compatibility build retains all three helpers. The two-tool QA
-profile (--no-default-features --features legacy-nca-tools) excludes hacbuild.
-The native-only QA profile (--no-default-features) excludes all three tools
-and refuses helper launches. The historical hacbuild binary remains a pinned
-source input for compatibility builds. Neither reduced profile is a claim
-of complete external-tool independence across all input formats. Requested Program trees must
-all contain verified regular files before publication. A failed external
-extract must never be treated as a successful partial extraction.
+Stage 350 retires hactool from all build profiles and runtime launches.
+The default embeds LibHac only; the all-features compatibility build retains
+hacbuild for unqualified layouts. The native-only profile refuses all helper
+launches. These are dependency profiles, not an assertion of complete
+native NCA support. Requested Program trees must contain verified regular
+files before publication; partial failures are not successful extraction.
 
 The PFS0 index validates the full table size against its bounded container
 before allocating entry and string tables. Sparse QA files exercise 64-bit
@@ -219,3 +217,19 @@ No XTS repack, compressed IVFC chain, Sparse or additional Indirect decoding
 is claimed. The default compatibility profile and the capacity/preset guards
 remain unchanged. The source-lock, raw digest and IVFC changes use only
 synthetic fixtures for qualification.
+
+
+## Stage 321-350: external-helper retirement
+
+The hactool launch sites were removed rather than hidden behind default
+feature flags. The pinned old binary remains in local QA only; historical
+license notices remain. LibHac preserves the observed old-helper results.
+The hacbuild last-sector capacity formula is grounded in the public upstream
+source revision 6a37f1190da31af5314461a83f4b3ebf330e478b and independent
+historical reference outputs. Full 32 GiB + 512 B native output matches
+the previously verified hacbuild reference except the unsigned filler.
+The default now excludes hacbuild; explicit compatibility remains for
+unqualified custom presets. Standard CNMT edit accepts independently
+verified plain, CTR, XTS and rights-managed CTR layouts, preserving the
+original rights and storage geometry. No arbitrary Sparse/Indirect or
+skip-layer-hash support is claimed without matching reference outputs.

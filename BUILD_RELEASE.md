@@ -31,24 +31,18 @@ does not require private keys or game samples.
 
 ### Native dependency profiles
 
-The default compatibility profile retains all three helpers until native
-equivalence for unusual layouts is independently verified. Standard XCI
-output uses the Rust writer and exact layout-size preflight. The explicit
-two-tool profile (`--no-default-features --features legacy-nca-tools`)
-excludes hacbuild and rejects unsupported capacity boundaries and custom
-presets before output publication. The
-`--no-default-features` profile excludes all three executable payloads and
-blocks external helper execution; use it for native-only regression testing,
-not as a claim of complete format coverage. Runtime resource directories are
-separated by profile; older caches are neither reused nor deleted.
-
-The NCA compatibility pair is independently selectable: `legacy-hactool`
-and `legacy-hactoolnet`. `legacy-nca-tools` remains their compatibility
-alias. Test each with `cargo test --locked --no-default-features --features
-legacy-hactool --lib` (or `legacy-hactoolnet`). Ordinary BKTR Program
-extraction is now native-first rather than selected by base file size.
-This prioritizes independence; large real-ROM throughput equivalence
-still needs measurements before a native-only production release.
+The default build embeds only the LibHac NCA fallback (hactoolnet).
+hactool has been retired from runtime, source build inputs and the helper
+launch allowlist. Standard XCI builds use the Rust writer, including the
+source-verified last-sector capacity transitions through 32 GiB + 512 B.
+The explicit all-features compatibility build retains hacbuild only for
+unqualified custom presets and historical layouts. Use
+`cargo build --release --locked --all-features` when those layouts are
+required. `--no-default-features` embeds no executables and blocks every
+helper launch. This does not claim complete native support for all unusual
+NCA storage. Runtime resource directories remain separated by profile;
+older caches are neither reused nor deleted. The former legacy-nca-tools
+alias selects only legacy-hactoolnet.
 
 Stage 151-180 expands the default-preset native XCI builder to populated
 update/normal partitions and a nonempty logo partition. Independently
@@ -170,7 +164,7 @@ being falsely claimed as exercised.
 - `git push` never bundles personal keys, settings, game images or historical
   QA/handoff files; review the Git staged path allowlist before pushing.
 - Native Program/Control repacking no longer includes or invokes `hacpack.exe`.
-  The three remaining external helper tools have separate attribution and
+  The remaining default and optional external helper tools have separate attribution and
   license notices (including hactool's Mbed TLS Apache-2.0): see
   `THIRD_PARTY_NOTICES.md`. Slint's desktop
   royalty-free license is explicitly elected and its `AboutSlint` badge is

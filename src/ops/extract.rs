@@ -375,41 +375,10 @@ pub fn extract(
             }
             let _ = fs::remove_dir_all(&unpack_dir);
             fs::create_dir_all(&unpack_dir)?;
-            let args = vec![
-                OsString::from("-k"),
-                prod_keys.as_os_str().to_owned(),
-                OsString::from("-t"),
-                OsString::from("nca"),
-                OsString::from("--disablekeywarns"),
-                OsString::from(format!("--romfsdir={}", unpack_dir.join("romfs").display())),
-                OsString::from(format!("--exefsdir={}", unpack_dir.join("exefs").display())),
-                OsString::from(format!(
-                    "--section0dir={}",
-                    unpack_dir.join("section0").display()
-                )),
-                output_path.as_os_str().to_owned(),
-            ];
-            let tool = run_tool(hactool, args, Some(workspace), cancel);
-            // An external tool can fail after producing some files. Never
-            // publish those files as a successfully extracted NCA.
-            let mut has_output =
-                tool.as_ref().is_ok_and(|out| out.success()) && unpack_has_output(&unpack_dir);
-            let mut detail = match tool {
-                Ok(out) => out.combined(),
-                Err(error) => format!("{error:#}"),
-            };
-            if cancel.load(Ordering::Relaxed) {
-                bail!("작업이 중단되었습니다");
-            }
-
-            if !has_output
-                && cfg!(feature = "legacy-hactoolnet")
-                && let Some(parent) = hactool.parent()
-                && parent.join("hactoolnet.exe").is_file()
-            {
-                let _ = fs::remove_dir_all(&unpack_dir);
-                fs::create_dir_all(&unpack_dir)?;
-                let hactoolnet = parent.join("hactoolnet.exe");
+            let mut has_output = false;
+            let mut detail =
+                "Native NCA extraction failed; LibHac compatibility backend unavailable".to_owned();
+            if let Ok(hactoolnet) = crate::process::nca_compatibility_tool(hactool) {
                 let mut net_args = vec![
                     OsString::from("-k"),
                     prod_keys.as_os_str().to_owned(),
@@ -442,12 +411,17 @@ pub fn extract(
                     unpack_dir.join("section0").as_os_str().to_owned(),
                     output_path.as_os_str().to_owned(),
                 ]);
-                let net_tool = run_tool(&hactoolnet, net_args, Some(workspace), cancel)?;
-                has_output = net_tool.success() && unpack_has_output(&unpack_dir);
-                if !has_output {
-                    detail = net_tool.combined();
+                match run_tool(&hactoolnet, net_args, Some(workspace), cancel) {
+                    Ok(net) => {
+                        has_output = net.success() && unpack_has_output(&unpack_dir);
+                        if !has_output {
+                            detail = net.combined();
+                        }
+                    }
+                    Err(err) => detail = format!("{err:#}"),
                 }
             }
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
 
             if has_output {
                 publish_unpacked_tree(&unpack_dir, &output_path, cancel)?;

@@ -6,13 +6,15 @@
 use crate::{
     crypto::{nca_ctr_xcrypt_range, nca_xts_transform},
     formats::{
-        nca::{NCA_XTS_HEADER_SIZE, decrypt_header, derive_section_key},
+        nca::{NCA_XTS_HEADER_SIZE, decrypt_header, derive_section_key, derive_xts_section_key},
         pfs0::Pfs0Index,
     },
     keys::KeySet,
     ops::{
         cnmt::parse_cnmt,
-        native_meta::{SectionReader, read_cnmt_from_nca_bytes},
+        native_meta::{
+            SectionReader, read_cnmt_from_nca_bytes_with_cancel, supports_xts_partition,
+        },
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -44,7 +46,7 @@ fn check(cancel: &AtomicBool) -> Result<()> {
 
 fn is_standard_partition(fs: &[u8], encryption: u8) -> bool {
     (fs[2], fs[3]) == (1, 2)
-        && matches!(fs[4], 1 | 3)
+        && matches!(fs[4], 1..=3)
         && fs[4] == encryption
         && fs[5] == 0
         && fs[0x100..0x140].iter().all(|b| *b == 0)
@@ -83,7 +85,6 @@ pub(crate) fn try_repack_standard_cnmt(
     if info.content_type != 1
         || &info.decrypted_header[0x200..0x204] != b"NCA3"
         || info.sections.is_empty()
-        || info.rights_id.iter().any(|b| *b != 0)
     {
         return Ok(false);
     }
@@ -107,7 +108,9 @@ pub(crate) fn try_repack_standard_cnmt(
         previous_end = end;
         let fs_at = 0x400 + section.index * 0x200;
         let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
-        if !is_standard_partition(fs, section.encryption_type) {
+        if !is_standard_partition(fs, section.encryption_type)
+            || (section.encryption_type == 2 && !supports_xts_partition(fs, section))
+        {
             return Ok(false);
         }
         let hash_at = 0x280 + section.index * 32;
@@ -120,7 +123,18 @@ pub(crate) fn try_repack_standard_cnmt(
             .then(|| derive_section_key(&info, keys))
             .transpose()?;
         let mut cursor = Cursor::new(&bytes);
-        let mut reader = SectionReader::new(&mut cursor, 0, section, key);
+        let mut reader = if section.encryption_type == 2 {
+            SectionReader::new_verified_xts_partition(
+                &mut cursor,
+                0,
+                section,
+                &info,
+                keys,
+                Some(cancel),
+            )?
+        } else {
+            SectionReader::new(&mut cursor, 0, section, key)
+        };
         let index = Pfs0Index::parse_reader(&mut reader, pfs.start as u64, pfs.len() as u64)?;
         let count = index
             .entries
@@ -182,8 +196,13 @@ pub(crate) fn try_repack_standard_cnmt(
     let key = (section.encryption_type == 3)
         .then(|| derive_section_key(&info, keys))
         .transpose()?;
+    let xts_key = (section.encryption_type == 2)
+        .then(|| derive_xts_section_key(&info, keys))
+        .transpose()?;
     let plain = &mut bytes[start..end];
-    if let Some(key) = key.as_ref() {
+    if let Some(key) = xts_key.as_ref() {
+        nca_xts_transform(plain, key, false)?;
+    } else if let Some(key) = key.as_ref() {
         nca_ctr_xcrypt_range(plain, key, &section.counter, section.offset)?;
     }
     ensure!(
@@ -264,7 +283,9 @@ pub(crate) fn try_repack_standard_cnmt(
         plain[target..target + 32].copy_from_slice(&digest);
     }
     fs[0x08..0x28].copy_from_slice(&Sha256::digest(&plain[hashes]));
-    if let Some(key) = key.as_ref() {
+    if let Some(key) = xts_key.as_ref() {
+        nca_xts_transform(plain, key, true)?;
+    } else if let Some(key) = key.as_ref() {
         nca_ctr_xcrypt_range(plain, key, &section.counter, section.offset)?;
     }
     let mut header = info.decrypted_header;
@@ -278,7 +299,7 @@ pub(crate) fn try_repack_standard_cnmt(
     )?;
     bytes[..NCA_XTS_HEADER_SIZE].copy_from_slice(&header);
     ensure!(
-        read_cnmt_from_nca_bytes(&bytes, keys)? == replacement,
+        read_cnmt_from_nca_bytes_with_cancel(&bytes, keys, Some(cancel))? == replacement,
         "Native metadata readback mismatch"
     );
     check(cancel)?;

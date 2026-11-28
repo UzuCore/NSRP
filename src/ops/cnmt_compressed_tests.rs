@@ -86,6 +86,332 @@ fn stage89_native_metadata_real_package_matrix() -> Result<()> {
     Ok(())
 }
 
+/// Read-only qualification of the user's project sample directory. Keys
+/// remain local and no modified game image is produced. Only aggregate
+/// counts are emitted; all temporary metadata/Control files are private.
+#[test]
+#[ignore = "requires user-authorized sample directory and local runtime keys"]
+fn stage341_real_sample_native_metadata_control_and_edit_matrix() -> Result<()> {
+    let root =
+        PathBuf::from(std::env::var_os("NSRP_STAGE89_SAMPLE_ROOT").context("Missing sample root")?);
+    let prod = PathBuf::from(
+        std::env::var_os("NSRP_STAGE89_PROD_KEYS").context("Missing local key path")?,
+    );
+    let keys = KeySet::load_with_local_title_keys(&prod)?;
+    let cancel = AtomicBool::new(false);
+    let mut packages = 0usize;
+    let mut metadata = 0usize;
+    let mut edits = 0usize;
+    let mut controls = 0usize;
+    let mut edit_unsupported = 0usize;
+    let mut control_failures = 0usize;
+    let mut metadata_failures = 0usize;
+    for item in walkdir::WalkDir::new(&root).follow_links(false) {
+        let item = item?;
+        if !item.file_type().is_file()
+            || !item
+                .path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "nsp" | "nsz" | "xci" | "xcz"
+                    )
+                })
+        {
+            continue;
+        }
+        let path = item.path();
+        let guard = crate::atomic_file::open_stable_input(path)?;
+        let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+        let entries = crate::ops::container::list_entries(path, true)?;
+        let mut infos = Vec::new();
+        for entry in entries.iter().filter(|e| is_cnmt_container_entry(&e.name)) {
+            let info = match read_cnmt_from_container_entry(path, entry, &keys, &cancel) {
+                Ok(info) => info,
+                Err(_) => {
+                    metadata_failures += 1;
+                    continue;
+                }
+            };
+            metadata += 1;
+            let temp = tempfile::tempdir()?;
+            let source = temp.path().join("meta.nca");
+            let output = temp.path().join("same.nca");
+            if extract_metadata_nca(path, entry, &source, &cancel).is_ok() {
+                match crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                    &source, &info.raw, &info.raw, &output, &keys, &cancel,
+                ) {
+                    Ok(true) => {
+                        assert_eq!(fs::read(source)?, fs::read(output)?);
+                        edits += 1;
+                    }
+                    _ => edit_unsupported += 1,
+                }
+            } else {
+                edit_unsupported += 1;
+            }
+            infos.push(info);
+        }
+        let expected = crate::ops::ncz_integrity::expected_ncas(&infos)?;
+        let mut seen = std::collections::HashSet::new();
+        for info in &infos {
+            let Some(name) = info.control_nca_name() else {
+                continue;
+            };
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let Some(entry) = resolve_content_entry(&entries, &name) else {
+                control_failures += 1;
+                continue;
+            };
+            let temp = tempfile::tempdir()?;
+            let control = temp.path().join("control.nca");
+            let out = temp.path().join("control");
+            let result = (|| -> Result<()> {
+                ensure!(
+                    entry.size <= 64 * 1024 * 1024,
+                    "Control sample exceeds bounded test"
+                );
+                crate::ops::ncz_integrity::materialize_entry_verified(
+                    path,
+                    entry,
+                    &control,
+                    expected.get(&name.to_ascii_lowercase()),
+                    Some(&keys),
+                    &cancel,
+                )?;
+                ensure!(
+                    fs::metadata(&control)?.len() <= 64 * 1024 * 1024,
+                    "Control decoded sample exceeds bound"
+                );
+                let stats = crate::ops::native_fs::unpack_nca_selected(
+                    &control, &out, &keys, &cancel, true, false,
+                )?;
+                ensure!(
+                    stats.romfs_files > 0 && out.join("romfs/control.nacp").is_file(),
+                    "Control output incomplete"
+                );
+                Ok(())
+            })();
+            if result.is_ok() {
+                controls += 1;
+            } else {
+                control_failures += 1;
+            }
+        }
+        crate::atomic_file::check_stable_input(path, &guard, &stamp)?;
+        packages += 1;
+    }
+    ensure!(packages > 0 && metadata > 0, "No readable sample metadata");
+    println!(
+        "STAGE341_SAMPLE_MATRIX packages={packages} metadata={metadata} metadata_failures={metadata_failures} unchanged_edits={edits} edit_unsupported={edit_unsupported} control_ok={controls} control_failures={control_failures}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires authorized local samples; outputs remain private and temporary"]
+fn stage343_real_native_small_package_workflows() -> Result<()> {
+    use crate::ops::{
+        compress::CompressOptions,
+        convert::{ConvertOptions, TargetFormat, convert},
+    };
+    let root =
+        PathBuf::from(std::env::var_os("NSRP_STAGE89_SAMPLE_ROOT").context("Missing sample root")?);
+    let prod = PathBuf::from(
+        std::env::var_os("NSRP_STAGE89_PROD_KEYS").context("Missing local key path")?,
+    );
+    let mut candidates = Vec::new();
+    for item in walkdir::WalkDir::new(root).follow_links(false) {
+        let item = item?;
+        if item.file_type().is_file()
+            && item
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("nsz"))
+        {
+            let size = item.metadata()?.len();
+            if size < 512 * 1024 * 1024 {
+                candidates.push((size, item.path().to_path_buf()));
+            }
+        }
+    }
+    candidates.sort_by_key(|x| x.0);
+    ensure!(!candidates.is_empty(), "No bounded real NSZ sample");
+    let mut converted_nsp = 0;
+    let mut converted_xci = 0;
+    let mut splits = 0;
+    let mut program_checked = 0;
+    let mut program_failed = 0;
+    let mut failures = 0;
+    let cancel = AtomicBool::new(false);
+    for (size, input) in candidates.into_iter().take(2) {
+        let guard = crate::atomic_file::open_stable_input(&input)?;
+        let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+        let temp = tempfile::tempdir()?;
+        let resources = temp.path().join("no-external-tools");
+        fs::create_dir_all(&resources)?;
+        let mut keys = KeySet::load_with_local_title_keys(&prod)?;
+        let entries = crate::ops::container::list_entries(&input, true)?;
+        let infos = entries
+            .iter()
+            .filter(|e| is_cnmt_container_entry(&e.name))
+            .map(|e| read_cnmt_from_container_entry(&input, e, &keys, &cancel))
+            .collect::<Result<Vec<_>>>()?;
+        let expected_names = infos
+            .iter()
+            .map(|i| i.cnmt_nca_name.to_ascii_lowercase())
+            .collect::<std::collections::HashSet<_>>();
+        let mut decoded_sum = 0u64;
+        let mut src = std::io::BufReader::new(File::open(&input)?);
+        for e in &entries {
+            let len = if e.name.to_ascii_lowercase().ends_with(".ncz") {
+                crate::formats::ncz_stream::reconstructed_nca_size(&mut src, e.offset, e.size)?
+            } else {
+                e.size
+            };
+            decoded_sum = decoded_sum
+                .checked_add(len)
+                .context("Decoded sample size overflow")?;
+        }
+        if decoded_sum > 1024 * 1024 * 1024 {
+            println!(
+                "STAGE343_SAMPLE_SKIP bytes={size} decoded={decoded_sum} reason=bounded_space"
+            );
+            continue;
+        }
+        for target in [TargetFormat::Nsp, TargetFormat::Xci] {
+            let out = temp.path().join(if target == TargetFormat::Nsp {
+                "nsp"
+            } else {
+                "xci"
+            });
+            let result = convert(
+                &input,
+                &out,
+                &resources,
+                &prod,
+                &mut keys,
+                &ConvertOptions {
+                    target,
+                    compress_after: false,
+                    compression: CompressOptions::default(),
+                },
+                &cancel,
+                &mut |_| {},
+                &mut |_| {},
+            );
+            match result {
+                Ok(output) => {
+                    let actual = crate::ops::container::list_entries(&output, true)?;
+                    let names = actual
+                        .iter()
+                        .filter(|e| is_cnmt_container_entry(&e.name))
+                        .map(|e| e.name.to_ascii_lowercase())
+                        .collect::<std::collections::HashSet<_>>();
+                    ensure!(
+                        expected_names == names,
+                        "Real conversion metadata set differs"
+                    );
+                    if target == TargetFormat::Nsp {
+                        converted_nsp += 1;
+                        let split_dir = temp.path().join("split");
+                        match crate::ops::split::split_package(
+                            &output,
+                            &split_dir,
+                            &resources.join("missing/hactoolnet.exe"),
+                            &prod,
+                            false,
+                            &cancel,
+                            &mut |_| {},
+                            &mut |_| {},
+                        ) {
+                            Ok(paths) => {
+                                ensure!(!paths.is_empty(), "Empty real split");
+                                splits += 1;
+                            }
+                            Err(_) => failures += 1,
+                        }
+                        if program_checked + program_failed == 0 {
+                            for info in &infos {
+                                let Some(c) = info.contents.iter().find(|c| {
+                                    c.content_type == 1 && c.size > 0 && c.size <= 512 * 1024 * 1024
+                                }) else {
+                                    continue;
+                                };
+                                let name = format!("{}.nca", c.nca_id);
+                                let Some(e) = resolve_content_entry(&actual, &name) else {
+                                    continue;
+                                };
+                                let dir = temp.path().join("program");
+                                match crate::ops::native_fs::unpack_nca_region(
+                                    &output, e.offset, e.size, &dir, &keys, &cancel,
+                                ) {
+                                    Ok(stats) if stats.total() > 0 => program_checked += 1,
+                                    _ => program_failed += 1,
+                                }
+                                break;
+                            }
+                        }
+                    } else {
+                        converted_xci += 1;
+                    }
+                    println!(
+                        "STAGE343_CONVERT target={target:?} input_bytes={size} output_bytes={} cnmt={}",
+                        fs::metadata(&output)?.len(),
+                        names.len()
+                    );
+                }
+                Err(_) => {
+                    failures += 1;
+                    println!("STAGE343_CONVERT target={target:?} input_bytes={size} failed=true");
+                }
+            }
+        }
+        crate::atomic_file::check_stable_input(&input, &guard, &stamp)?;
+    }
+    println!(
+        "STAGE343_WORKFLOW_MATRIX nsp={converted_nsp} xci={converted_xci} splits={splits} program_ok={program_checked} program_failed={program_failed} failures={failures}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated dummy-key fixture and pinned LibHac compatibility helper"]
+fn stage324_retired_hactool_locator_uses_only_libhac() -> Result<()> {
+    let root = std::env::current_dir()?;
+    let reference = root.join("_qa/stage334_metadata_edit_reference");
+    let source = reference.join("plain_clear_header.nca");
+    let prod = reference.join("synthetic.keys");
+    let temp = tempfile::tempdir()?;
+    let tools = temp.path().join("tools");
+    fs::create_dir_all(&tools)?;
+    let retired = tools.join("hactool.exe");
+    fs::write(&retired, b"retired helper must never execute")?;
+    fs::copy(
+        root.join("bin/hactoolnet.exe"),
+        tools.join("hactoolnet.exe"),
+    )?;
+    let cancel = AtomicBool::new(false);
+    let out = temp.path().join("meta");
+    let result = parse_cnmt_nca_file(&source, "fixture.cnmt.nca", &out, &retired, &prod, &cancel);
+    if cfg!(feature = "legacy-hactoolnet") {
+        assert_eq!(result?.raw, fs::read(reference.join("old.cnmt"))?);
+    } else {
+        assert!(result.is_err());
+    }
+    assert_eq!(fs::read(retired)?, b"retired helper must never execute");
+    println!(
+        "STAGE324_HELPER_LOCATOR libhac_enabled={} retired_unchanged=true",
+        cfg!(feature = "legacy-hactoolnet")
+    );
+    Ok(())
+}
+
 pub(crate) struct Fixture {
     pub keys: KeySet,
     pub nca: Vec<u8>,

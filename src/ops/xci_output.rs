@@ -711,14 +711,9 @@ mod tests {
 
     #[test]
     #[ignore = "requires independent sparse Stage286/306 capacity references"]
-    fn stage309_sparse_boundary_fallback_preserves_previous_output() -> Result<()> {
+    fn stage329_sparse_boundary_preflight_selects_native_without_writing() -> Result<()> {
         let root = std::env::current_dir()?.join("_qa");
-        let temp = tempfile::tempdir()?;
-        let output = temp.path().join("previous.xci");
-        let old = b"previous verified output";
-        fs::write(&output, old)?;
         let preset = include_bytes!("../../bin/game_info_preset.ini");
-        let cancel = AtomicBool::new(false);
         for (folder, case, image_len) in [
             (
                 "stage286_manual_xci",
@@ -740,19 +735,46 @@ mod tests {
                 offset: 0x800,
                 length: image_len - 0xf800,
             };
-            let sources = [source];
-            let expected = [(sources[0].name.clone(), sources[0].length)];
-            assert!(!native_xci::supports_sources(&sources, preset)?);
-            assert!(!build_xci_native_sources_verified(
-                &output, &expected, &sources, preset, &cancel
-            )?);
-            assert_eq!(fs::read(&output)?, old);
-            assert_eq!(fs::read_dir(temp.path())?.count(), 1);
-            assert_eq!(fs::metadata(&sources[0].path)?.len(), physical_len);
-            println!(
-                "STAGE309_BOUNDARY {case} image_bytes={image_len} fallback=true previous_preserved=true"
+            let entries = [(source.name.clone(), source.length)];
+            assert!(native_xci::supports_sources(&[source], preset)?);
+            assert_eq!(
+                native_xci::planned_default_layout_size(&entries, preset)?,
+                Some(image_len)
             );
+            println!("STAGE329_BOUNDARY {case} image_bytes={image_len} native=true");
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "large isolated synthetic reference; explicit output directory required"]
+    fn stage330_full_native_capacity_reference() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa");
+        let output_root = root.join("stage330_native_boundary");
+        let output = output_root.join("native.xci");
+        ensure!(
+            output_root.is_dir() && !output.exists(),
+            "Use fresh isolated Stage330 output"
+        );
+        let source_path = root.join("stage286_manual_xci/32gib_total_plus512/root.hfs0");
+        let image_len = (32u64 << 30) + 512;
+        let sources = [native_xci::XciSource {
+            name: "00000000000000000000000000000001.nca".into(),
+            path: source_path,
+            offset: 0x800,
+            length: image_len - 0xf800,
+        }];
+        let expected = [(sources[0].name.clone(), sources[0].length)];
+        let preset = include_bytes!("../../bin/game_info_preset.ini");
+        assert!(build_xci_native_sources_verified(
+            &output,
+            &expected,
+            &sources,
+            preset,
+            &AtomicBool::new(false)
+        )?);
+        assert_eq!(fs::metadata(&output)?.len(), image_len);
+        println!("STAGE330_NATIVE_BOUNDARY bytes={image_len}");
         Ok(())
     }
 

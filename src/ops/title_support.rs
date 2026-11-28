@@ -247,14 +247,8 @@ pub(crate) fn patch_cnmt_nca(
     )? {
         return Ok(output);
     }
-    if !cfg!(any(
-        feature = "legacy-hactool",
-        feature = "legacy-hactoolnet"
-    )) {
-        bail!("Unsupported native metadata edit layout; legacy helpers are disabled");
-    }
-    // Each external attempt writes into a private, initially empty folder.
-    // Stale files or a failed helper's partial output are never accepted.
+    let helper = crate::process::nca_compatibility_tool(hactool)
+        .context("Unsupported native metadata edit layout; LibHac fallback unavailable")?;
     let helper_stage = tempfile::Builder::new()
         .prefix("nsrp_meta_tool_")
         .tempdir_in(temp_dir)?;
@@ -263,52 +257,21 @@ pub(crate) fn patch_cnmt_nca(
         OsString::from("-k"),
         prod_keys.as_os_str().to_owned(),
         OsString::from("--disablekeywarns"),
-        OsString::from(format!("--plaintext={}", plain_path.display())),
+        OsString::from("-t"),
+        OsString::from("nca"),
+        OsString::from("--plaintext"),
+        plain_path.as_os_str().to_owned(),
     ];
     if let Some(key) = title_key {
-        args.push(OsString::from(format!("--titlekey={}", hex::encode(key))));
+        args.extend([
+            OsString::from("--titlekey"),
+            OsString::from(hex::encode(key)),
+        ]);
     }
     args.push(encrypted_path.as_os_str().to_owned());
-    let tool = run_tool(hactool, args, Some(helper_stage.path()), cancel);
-    let mut succeeded = tool.as_ref().is_ok_and(|out| out.success()) && plain_path.is_file();
-    if !succeeded {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("operation cancelled");
-        }
-        let mut detail = match tool {
-            Ok(out) => out.combined(),
-            Err(error) => format!("{error:#}"),
-        };
-        if let Some(parent) = hactool.parent() {
-            let hactoolnet = parent.join("hactoolnet.exe");
-            if cfg!(feature = "legacy-hactoolnet") && hactoolnet.is_file() {
-                if plain_path.exists() {
-                    fs::remove_file(&plain_path)?;
-                }
-                let mut args = vec![
-                    OsString::from("-k"),
-                    prod_keys.as_os_str().to_owned(),
-                    OsString::from("--disablekeywarns"),
-                    OsString::from("--plaintext"),
-                    plain_path.as_os_str().to_owned(),
-                ];
-                if let Some(key) = title_key {
-                    args.extend([
-                        OsString::from("--titlekey"),
-                        OsString::from(hex::encode(key)),
-                    ]);
-                }
-                args.push(encrypted_path.as_os_str().to_owned());
-                let net = run_tool(&hactoolnet, args, Some(helper_stage.path()), cancel)?;
-                succeeded = net.success() && plain_path.is_file();
-                if !succeeded {
-                    detail = net.combined();
-                }
-            }
-        }
-        if !succeeded {
-            bail!("failed to extract CNMT plaintext: {detail}");
-        }
+    let net = run_tool(&helper, args, Some(helper_stage.path()), cancel)?;
+    if !net.success() || !plain_path.is_file() {
+        bail!("LibHac failed to extract CNMT plaintext");
     }
     // Metadata NCAs are small. A malformed helper output must not allocate
     // arbitrary memory or be confused with the selected source metadata.

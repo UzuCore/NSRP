@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::OsString,
     io::Read,
@@ -70,6 +70,21 @@ impl ToolOutput {
     }
 }
 
+/// Resolve the only supported NCA fallback. Older library callers may still
+/// supply a sibling hactool.exe locator; that executable is never launched.
+pub(crate) fn nca_compatibility_tool(locator: &Path) -> Result<PathBuf> {
+    ensure!(
+        cfg!(feature = "legacy-hactoolnet"),
+        "LibHac fallback disabled"
+    );
+    let tool = locator
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("hactoolnet.exe");
+    ensure!(tool.is_file(), "LibHac compatibility helper missing");
+    Ok(tool)
+}
+
 pub fn run_tool<I, S>(
     program: &Path,
     args: I,
@@ -86,17 +101,10 @@ where
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    if !cfg!(any(
-        feature = "legacy-hactool",
-        feature = "legacy-hactoolnet",
-        feature = "legacy-xci-builder"
-    )) {
-        bail!("Legacy helper disabled in this build profile: {name}");
-    }
-    if (!cfg!(feature = "legacy-hactool") && name.eq_ignore_ascii_case("hactool.exe"))
-        || (!cfg!(feature = "legacy-hactoolnet") && name.eq_ignore_ascii_case("hactoolnet.exe"))
-        || (!cfg!(feature = "legacy-xci-builder") && name.eq_ignore_ascii_case("hacbuild.exe"))
-    {
+    let enabled = (cfg!(feature = "legacy-hactoolnet")
+        && name.eq_ignore_ascii_case("hactoolnet.exe"))
+        || (cfg!(feature = "legacy-xci-builder") && name.eq_ignore_ascii_case("hacbuild.exe"));
+    if !enabled {
         bail!("Legacy helper disabled in this build profile: {name}");
     }
     if !program.is_file() {
@@ -226,7 +234,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         for (name, enabled) in [
             ("hacbuild.exe", cfg!(feature = "legacy-xci-builder")),
-            ("hactool.exe", cfg!(feature = "legacy-hactool")),
+            ("hactool.exe", false),
             ("hactoolnet.exe", cfg!(feature = "legacy-hactoolnet")),
         ] {
             if !enabled {

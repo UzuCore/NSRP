@@ -1004,7 +1004,7 @@ fn wire_patch_analyzer(window: &AppWindow, paths: AppPaths) {
                 patcher::analyze_packages_metadata(
                     &inputs,
                     &workspace,
-                    &paths_thread.tool("hactool.exe"),
+                    &paths_thread.tool("hactoolnet.exe"),
                     &paths_thread.key("prod.keys"),
                     &local_cancel,
                     &mut sink,
@@ -1216,7 +1216,7 @@ fn wire_extract_analyzer(window: &AppWindow) {
                 extract::list_display_entries(
                     &input,
                     &workspace,
-                    &paths.tool("hactool.exe"),
+                    &paths.tool("hactoolnet.exe"),
                     &paths.key("prod.keys"),
                 )
             })();
@@ -1409,7 +1409,7 @@ fn wire_analyze_package(window: &AppWindow, paths: AppPaths) {
                 analyze::analyze_metadata(
                     &input,
                     &workspace,
-                    &paths_thread.tool("hactool.exe"),
+                    &paths_thread.tool("hactoolnet.exe"),
                     &paths_thread.key("prod.keys"),
                     cancel_thread.as_ref(),
                     &mut |progress| set_progress(&weak_progress, progress),
@@ -1595,7 +1595,7 @@ fn wire_title_analyzer(window: &AppWindow, paths: AppPaths) {
                 title::analyze_title(
                     &input,
                     &workspace,
-                    &paths_thread.tool("hactool.exe"),
+                    &paths_thread.tool("hactoolnet.exe"),
                     &paths_thread.key("prod.keys"),
                     &local_cancel,
                 )
@@ -1818,7 +1818,7 @@ fn run_operation(
         &prod_keys,
         title_keys.is_file().then_some(title_keys.as_path()),
     )?;
-    let hactool = paths.tool("hactool.exe");
+    let hactool = paths.tool("hactoolnet.exe");
     let global_compression = global_compression_options(paths);
     let mut progress = |p: f32| set_progress(weak, p.clamp(0.0, 1.0));
     let mut log = |line: String| append_log(weak, line);

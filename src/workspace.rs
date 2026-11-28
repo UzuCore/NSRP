@@ -5,8 +5,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg(feature = "legacy-hactool")]
-const HACTOOL_EXE: &[u8] = include_bytes!("../bin/hactool.exe");
 #[cfg(feature = "legacy-hactoolnet")]
 const HACTOOLNET_EXE: &[u8] = include_bytes!("../bin/hactoolnet.exe");
 #[cfg(feature = "legacy-xci-builder")]
@@ -142,7 +140,7 @@ fn prepare_embedded_runtime(workspace_root: &Path) -> Result<PathBuf> {
     let root = workspace_root.join(format!(
         "runtime-{}-ht{}-hn{}-xci{}",
         env!("CARGO_PKG_VERSION"),
-        u8::from(cfg!(feature = "legacy-hactool")),
+        0u8,
         u8::from(cfg!(feature = "legacy-hactoolnet")),
         u8::from(cfg!(feature = "legacy-xci-builder")),
     ));
@@ -153,8 +151,6 @@ fn prepare_embedded_runtime(workspace_root: &Path) -> Result<PathBuf> {
     fs::create_dir_all(&assets)
         .with_context(|| format!("내장 리소스 폴더 생성 실패: {}", assets.display()))?;
 
-    #[cfg(feature = "legacy-hactool")]
-    ensure_embedded_file(&bin.join("hactool.exe"), HACTOOL_EXE)?;
     #[cfg(feature = "legacy-hactoolnet")]
     ensure_embedded_file(&bin.join("hactoolnet.exe"), HACTOOLNET_EXE)?;
     #[cfg(feature = "legacy-xci-builder")]
@@ -270,7 +266,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
         let expected = [
             ("hacbuild.exe", cfg!(feature = "legacy-xci-builder")),
-            ("hactool.exe", cfg!(feature = "legacy-hactool")),
+            ("hactool.exe", false),
             ("hactoolnet.exe", cfg!(feature = "legacy-hactoolnet")),
         ]
         .into_iter()

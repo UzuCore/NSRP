@@ -602,10 +602,7 @@ pub fn parse_cnmt_nca_file(
         Err(error) => error,
     };
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    if !cfg!(any(
-        feature = "legacy-hactool",
-        feature = "legacy-hactoolnet"
-    )) {
+    if !cfg!(feature = "legacy-hactoolnet") {
         return Err(native_error)
             .context("Native metadata read failed; compatibility helpers disabled");
     }
@@ -648,51 +645,29 @@ fn extract_cnmt_payload(
     prod_keys: &Path,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
-    let _ = fs::remove_dir_all(out_dir);
+    let helper = crate::process::nca_compatibility_tool(hactool)?;
     fs::create_dir_all(out_dir)?;
     let args = vec![
         OsString::from("-k"),
         prod_keys.as_os_str().to_owned(),
         OsString::from("--disablekeywarns"),
-        OsString::from(format!("--section0dir={}", out_dir.display())),
+        OsString::from("-t"),
+        OsString::from("nca"),
+        OsString::from("--section0dir"),
+        out_dir.as_os_str().to_owned(),
         nca_path.as_os_str().to_owned(),
     ];
-    let tool = run_tool(hactool, args, out_dir.parent(), cancel);
-    if tool.as_ref().is_ok_and(|output| output.success())
+    let output = run_tool(&helper, args, out_dir.parent(), cancel)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    if output.success()
         && let Some(path) = find_cnmt_payload(out_dir)
     {
         return Ok(path);
     }
-    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    let mut detail = match tool {
-        Ok(output) => output.combined(),
-        Err(error) => format!("{error:#}"),
-    };
-
-    if let Some(parent) = hactool.parent() {
-        let hactoolnet = parent.join("hactoolnet.exe");
-        if cfg!(feature = "legacy-hactoolnet") && hactoolnet.is_file() {
-            let _ = fs::remove_dir_all(out_dir);
-            fs::create_dir_all(out_dir)?;
-            let args = vec![
-                OsString::from("-k"),
-                prod_keys.as_os_str().to_owned(),
-                OsString::from("--disablekeywarns"),
-                OsString::from("--section0dir"),
-                out_dir.as_os_str().to_owned(),
-                nca_path.as_os_str().to_owned(),
-            ];
-            let net = run_tool(&hactoolnet, args, out_dir.parent(), cancel)?;
-            if net.success()
-                && let Some(path) = find_cnmt_payload(out_dir)
-            {
-                return Ok(path);
-            }
-            detail = net.combined();
-        }
-    }
-
-    bail!("CNMT NCA 복호화 실패({nca_name}): {}", first_line(&detail))
+    bail!(
+        "CNMT NCA extraction failed ({nca_name}): {}",
+        first_line(&output.combined())
+    )
 }
 
 fn find_cnmt_payload(out_dir: &Path) -> Option<PathBuf> {
@@ -829,72 +804,44 @@ fn extract_control_romfs_staged(
         }
     }
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    if !cfg!(any(
-        feature = "legacy-hactool",
-        feature = "legacy-hactoolnet"
-    )) {
+    if !cfg!(feature = "legacy-hactoolnet") {
         bail!("Native Control extraction failed; legacy helpers disabled");
     }
-    // BKTR and unsupported layouts continue through hactool/LibHac.
-    let args = vec![
+    // LibHac is the only remaining NCA compatibility backend.
+    let helper = crate::process::nca_compatibility_tool(hactool)?;
+    let mut args = vec![
         OsString::from("-k"),
         prod_keys.as_os_str().to_owned(),
+        OsString::from("--disablekeywarns"),
         OsString::from("-t"),
         OsString::from("nca"),
-        OsString::from("--disablekeywarns"),
-        OsString::from(format!("--romfsdir={}", romfs.display())),
-        control_nca.as_os_str().to_owned(),
     ];
-    let tool = run_tool(hactool, args, control_nca.parent(), cancel);
-    if tool.as_ref().is_ok_and(|out| out.success()) && contains_control_nacp(romfs) {
+    let title_keys = prod_keys
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("title.keys");
+    let key_stage = tempfile::Builder::new()
+        .prefix("nsrp_external_title_keys_")
+        .tempdir_in(romfs.parent().unwrap_or_else(|| Path::new(".")))?;
+    if title_keys.is_file() {
+        let staged = key_stage.path().join("title.keys");
+        fs::copy(&title_keys, &staged)?;
+        sanitize_title_keys_file(&staged)?;
+        args.extend([OsString::from("--titlekeys"), staged.as_os_str().to_owned()]);
+    }
+    args.extend([
+        OsString::from("--romfsdir"),
+        romfs.as_os_str().to_owned(),
+        control_nca.as_os_str().to_owned(),
+    ]);
+    let net = run_tool(&helper, args, control_nca.parent(), cancel)?;
+    if net.success() && contains_control_nacp(romfs) {
         return Ok(());
     }
-    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    let mut detail = match tool {
-        Ok(out) => out.combined(),
-        Err(error) => format!("{error:#}"),
-    };
-
-    if let Some(parent) = hactool.parent() {
-        let hactoolnet = parent.join("hactoolnet.exe");
-        if cfg!(feature = "legacy-hactoolnet") && hactoolnet.is_file() {
-            let _ = fs::remove_dir_all(romfs);
-            fs::create_dir_all(romfs)?;
-            let mut args = vec![
-                OsString::from("-k"),
-                prod_keys.as_os_str().to_owned(),
-                OsString::from("--disablekeywarns"),
-                OsString::from("-t"),
-                OsString::from("nca"),
-            ];
-            let title_keys = prod_keys
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("title.keys");
-            // External helpers require normalized title-key syntax. Never
-            // rewrite the user's database just to read a Control NCA.
-            let key_stage = tempfile::Builder::new()
-                .prefix("nsrp_external_title_keys_")
-                .tempdir_in(romfs.parent().unwrap_or_else(|| Path::new(".")))?;
-            if title_keys.is_file() {
-                let staged = key_stage.path().join("title.keys");
-                fs::copy(&title_keys, &staged)?;
-                sanitize_title_keys_file(&staged)?;
-                args.extend([OsString::from("--titlekeys"), staged.as_os_str().to_owned()]);
-            }
-            args.extend([
-                OsString::from("--romfsdir"),
-                romfs.as_os_str().to_owned(),
-                control_nca.as_os_str().to_owned(),
-            ]);
-            let net = run_tool(&hactoolnet, args, control_nca.parent(), cancel)?;
-            if net.success() && contains_control_nacp(romfs) {
-                return Ok(());
-            }
-            detail = net.combined();
-        }
-    }
-    bail!("Control RomFS 추출 실패: {}", first_line(&detail))
+    bail!(
+        "Control RomFS extraction failed: {}",
+        first_line(&net.combined())
+    )
 }
 
 fn contains_control_nacp(romfs: &Path) -> bool {
