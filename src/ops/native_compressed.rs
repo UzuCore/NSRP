@@ -43,6 +43,7 @@ pub(crate) struct CompressedBktrReader<R> {
     source: R,
     data_offset: u64,
     logical_size: u64,
+    physical_virtual_size: u64,
     entries: Arc<[Entry]>,
     position: u64,
     mapping_hint: usize,
@@ -226,6 +227,7 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
             source,
             data_offset: index.data_offset,
             logical_size: index.logical_size,
+            physical_virtual_size: index.physical_virtual_size,
             entries: Arc::clone(&index.entries),
             position: 0,
             mapping_hint: 0,
@@ -402,11 +404,11 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
         self.logical_size
     }
 
-    pub(crate) fn shared_index(&self, physical_virtual_size: u64) -> CompressedBktrIndex {
+    pub(crate) fn shared_index(&self) -> CompressedBktrIndex {
         CompressedBktrIndex {
             data_offset: self.data_offset,
             logical_size: self.logical_size,
-            physical_virtual_size,
+            physical_virtual_size: self.physical_virtual_size,
             entries: Arc::clone(&self.entries),
         }
     }
@@ -822,6 +824,77 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires independent synthetic Stage235 Python LZ4 reference"]
+    fn stage235_independent_multileaf_compressed_reference() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let root = std::env::current_dir()?.join("_qa/stage235_compressed_reference");
+        let header = std::fs::read(root.join("header.bin"))?;
+        let raw: Arc<[u8]> = Arc::from(std::fs::read(root.join("storage.bin"))?);
+        let expected: Arc<[u8]> = Arc::from(std::fs::read(root.join("decoded.bin"))?);
+        assert_eq!(
+            hex::encode(Sha256::digest(&header)),
+            "23af1f8e1a90abf84bb1683fd76fd6a5dffdcd9175f807c610e4fe99f6d46e90"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(&raw)),
+            "61929b0bc869b154e1be183a7bf83e381389f59be18fde98acf8b02015149de0"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(&expected)),
+            "a49177a4bdaf1ae0c8b8b465e622a69f7242a8c54fcc8dce344d079e721e8008"
+        );
+        let physical = raw.len() as u64;
+        let start = Instant::now();
+        let mut reader = CompressedBktrReader::open(Cursor::new(raw.clone()), &header, physical)?;
+        let index = reader.shared_index();
+        let mut decoded = Vec::new();
+        reader.read_to_end(&mut decoded)?;
+        assert_eq!(&decoded[..], &expected[..]);
+        let serial = start.elapsed();
+        let start = Instant::now();
+        std::thread::scope(|scope| -> Result<()> {
+            let mut threads = Vec::new();
+            for worker in 0..4 {
+                let index = index.clone();
+                let raw = raw.clone();
+                let expected = expected.clone();
+                threads.push(scope.spawn(move || -> Result<()> {
+                    let mut reader =
+                        CompressedBktrReader::open_shared(Cursor::new(raw), &index, physical)?;
+                    let from = expected.len() * worker / 4;
+                    let to = expected.len() * (worker + 1) / 4;
+                    reader.seek(SeekFrom::Start(from as u64))?;
+                    let mut bytes = vec![0; to - from];
+                    reader.read_exact(&mut bytes)?;
+                    assert_eq!(&bytes, &expected[from..to]);
+                    for i in 0..100usize {
+                        let from = (i * 7919 + worker * 167) % (expected.len() - 4096);
+                        reader.seek(SeekFrom::Start(from as u64))?;
+                        let mut sample = [0u8; 4096];
+                        reader.read_exact(&mut sample)?;
+                        assert_eq!(&sample[..], &expected[from..from + sample.len()]);
+                    }
+                    Ok(())
+                }));
+            }
+            for worker in threads {
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Synthetic reader worker panicked"))??;
+            }
+            Ok(())
+        })?;
+        assert!(CompressedBktrReader::open_shared(Cursor::new(raw), &index, physical - 1).is_err());
+        eprintln!(
+            "STAGE235_REFERENCE bytes={} mappings=900 leaves=2 serial_us={} four_workers_plus_400_random_reads_us={}",
+            expected.len(),
+            serial.as_micros(),
+            start.elapsed().as_micros()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn stage212_compressed_cursor_reuses_seeks_and_recovers_after_io_error() -> Result<()> {
         struct Counting {
             inner: Cursor<Vec<u8>>,
@@ -904,7 +977,7 @@ mod tests {
     fn shared_compressed_bktr_index_preserves_plain_lz4_and_random_access() -> Result<()> {
         let (fs, data) = synthetic();
         let original = CompressedBktrReader::open(Cursor::new(data.clone()), &fs, 0xa000)?;
-        let index = original.shared_index(0xa000);
+        let index = original.shared_index();
         let mut worker =
             CompressedBktrReader::open_shared(Cursor::new(data.clone()), &index, 0xa000)?;
         assert!(Arc::ptr_eq(&index.entries, &worker.entries));
@@ -946,7 +1019,7 @@ mod tests {
         }
         let (fs, data) = synthetic();
         let primary = CompressedBktrReader::open(Cursor::new(data), &fs, 0xa000)?;
-        let index = primary.shared_index(0xa000);
+        let index = primary.shared_index();
         let worker = CompressedBktrReader::open_shared(NoRead, &index, 0xa000)?;
         assert!(Arc::ptr_eq(&worker.entries, &index.entries));
         Ok(())

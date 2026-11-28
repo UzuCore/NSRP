@@ -38,6 +38,8 @@ use std::{
 
 const MAX_TREE_ENTRIES: usize = 200_000;
 const MAX_NAME_BYTES: u32 = 1024;
+const MAX_PLAN_PATH_BYTES: usize = 128 * 1024 * 1024;
+const MAX_RELATIVE_PATH_BYTES: usize = 32 * 1024;
 const MAX_TABLE_SIZE: u64 = 256 * 1024 * 1024;
 // Bound cache memory, but avoid one virtual BKTR seek per metadata field.
 const MAX_PREFETCH_METADATA: u64 = 32 * 1024 * 1024;
@@ -392,7 +394,7 @@ pub fn unpack_patched_nca(
                 let mut compressed =
                     CompressedBktrReader::open_from_verified_bktr(reader, fs, virtual_size)?;
                 let logical = compressed.logical_size();
-                let compressed_index = compressed.shared_index(virtual_size);
+                let compressed_index = compressed.shared_index();
                 stats.romfs_files += extract_romfs_parallel(
                     &mut compressed,
                     0,
@@ -788,6 +790,7 @@ pub(crate) fn romfs_file_index(
         &mut std::io::Cursor::new(decrypted_section),
         romfs_offset,
         romfs_size,
+        &AtomicBool::new(false),
     )?;
     plan.files
         .into_iter()
@@ -835,7 +838,10 @@ fn extract_pfs0<R: Read + Seek>(
                 .checked_add(entry.offset)
                 .context("PFS0 file offset overflow")?,
         ))?;
-        let mut file = File::create(dest.join(&entry.name))?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest.join(&entry.name))?;
         copy_exact(reader, &mut file, entry.size, cancel)?;
     }
     Ok(index.entries.len())
@@ -884,7 +890,7 @@ fn copy_romfs_entry<R: Read + Seek>(
         .checked_add(entry.offset)
         .context("RomFS file absolute offset overflow")?;
     reader.seek(SeekFrom::Start(absolute))?;
-    let mut file = File::create(path)?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     copy_exact(reader, &mut file, entry.size, cancel)
 }
 
@@ -897,7 +903,7 @@ fn extract_romfs<R: Read + Seek>(
 ) -> Result<usize> {
     // Scan the complete directory/file tree before writing; malformed names,
     // cycles and out-of-bounds entries must not leave partial files behind.
-    let plan = scan_romfs(reader, base, size)?;
+    let plan = scan_romfs(reader, base, size, cancel)?;
     fs::create_dir_all(output)?;
     let total_bytes = plan
         .files
@@ -947,19 +953,9 @@ where
     F: Fn() -> Result<R> + Sync + Send,
 {
     let plan_start = Instant::now();
-    let plan = scan_romfs(scanner, base, size)?;
+    let plan = scan_romfs(scanner, base, size, cancel)?;
     let scan_ms = plan_start.elapsed().as_millis();
     let extract_start = Instant::now();
-    // Distinct Switch RomFS names can alias on a case-insensitive Windows
-    // filesystem. Reject them before parallel writes to prevent tasks from
-    // accidentally targeting the same output file.
-    let mut seen = HashSet::with_capacity(plan.files.len());
-    for entry in &plan.files {
-        ensure!(
-            seen.insert(entry.relative.to_string_lossy().to_lowercase()),
-            "BKTR RomFS has conflicting Windows output paths"
-        );
-    }
     fs::create_dir_all(output)?;
     for dir in &plan.dirs {
         ensure_not_cancelled(cancel)?;
@@ -1021,7 +1017,11 @@ where
             let path = output.join(&entry.relative);
             // Parent directories were already created from the validated
             // RomFS plan, just as for the whole-file worker strategy.
-            File::create(&path)?.set_len(entry.size)?;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?
+                .set_len(entry.size)?;
             let mut start = 0u64;
             while start < entry.size {
                 ensure!(
@@ -1085,7 +1085,13 @@ where
     Ok(plan.files.len())
 }
 
-fn scan_romfs<R: Read + Seek>(reader: &mut R, base: u64, size: u64) -> Result<RomfsPlan> {
+fn scan_romfs<R: Read + Seek>(
+    reader: &mut R,
+    base: u64,
+    size: u64,
+    cancel: &AtomicBool,
+) -> Result<RomfsPlan> {
+    ensure_not_cancelled(cancel)?;
     let head = read_bounded(reader, base, size, 0, 0x50)?;
     ensure!(read_u64(&head, 0)? == 0x50, "RomFS header size is not 0x50");
     let h = RomfsHeader {
@@ -1139,10 +1145,13 @@ fn scan_romfs<R: Read + Seek>(reader: &mut R, base: u64, size: u64) -> Result<Ro
     let mut dir_queue = vec![(0u32, PathBuf::new())];
     let mut dirs = Vec::new();
     let mut files = Vec::new();
+    let mut path_bytes = 0usize;
 
     while let Some((entry_offset, parent)) = dir_queue.pop() {
+        ensure_not_cancelled(cancel)?;
         ensure!(
-            seen_dirs.insert(entry_offset) && seen_dirs.len() <= MAX_TREE_ENTRIES,
+            seen_dirs.insert(entry_offset)
+                && seen_dirs.len() + seen_files.len() <= MAX_TREE_ENTRIES,
             "RomFS directory cycle or excessive entry count"
         );
         let at = u64::from(entry_offset);
@@ -1178,6 +1187,7 @@ fn scan_romfs<R: Read + Seek>(reader: &mut R, base: u64, size: u64) -> Result<Ro
                 read_name(reader, base, size, h.dir_table + at + 0x18, name_size)?
             };
             let relative = parent.join(name);
+            charge_romfs_path(&relative, &mut path_bytes)?;
             let folded = relative.to_string_lossy().to_lowercase();
             ensure!(seen_paths.insert(folded), "RomFS duplicate path");
             dirs.push(relative.clone());
@@ -1191,6 +1201,7 @@ fn scan_romfs<R: Read + Seek>(reader: &mut R, base: u64, size: u64) -> Result<Ro
         }
         let mut current = child_file;
         while current != EMPTY_NODE {
+            ensure_not_cancelled(cancel)?;
             ensure!(
                 seen_files.insert(current)
                     && seen_files.len() + seen_dirs.len() <= MAX_TREE_ENTRIES,
@@ -1231,6 +1242,7 @@ fn scan_romfs<R: Read + Seek>(reader: &mut R, base: u64, size: u64) -> Result<Ro
                 )?
             };
             let path = relative.join(name);
+            charge_romfs_path(&path, &mut path_bytes)?;
             ensure!(
                 seen_paths.insert(path.to_string_lossy().to_lowercase()),
                 "RomFS duplicate output name"
@@ -1252,6 +1264,22 @@ fn scan_romfs<R: Read + Seek>(reader: &mut R, base: u64, size: u64) -> Result<Ro
     Ok(RomfsPlan { dirs, files })
 }
 
+fn charge_romfs_path(path: &Path, total: &mut usize) -> Result<()> {
+    let bytes = path.as_os_str().len();
+    ensure!(
+        bytes <= MAX_RELATIVE_PATH_BYTES,
+        "RomFS relative path exceeds native limit"
+    );
+    *total = total
+        .checked_add(bytes)
+        .context("RomFS path budget overflow")?;
+    ensure!(
+        *total <= MAX_PLAN_PATH_BYTES,
+        "RomFS path plan exceeds memory limit"
+    );
+    Ok(())
+}
+
 fn read_name<R: Read + Seek>(
     reader: &mut R,
     base: u64,
@@ -1270,40 +1298,7 @@ fn decode_name(bytes: &[u8]) -> Result<String> {
 }
 
 fn safe_name(name: &str) -> Result<()> {
-    let invalid = name.is_empty()
-        || matches!(name, "." | "..")
-        || name.ends_with([' ', '.'])
-        || name.chars().any(|c| {
-            c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-        });
-    ensure!(!invalid, "unsafe filesystem entry name");
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    ensure!(
-        !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            && !matches!(
-                stem.as_str(),
-                "COM1"
-                    | "COM2"
-                    | "COM3"
-                    | "COM4"
-                    | "COM5"
-                    | "COM6"
-                    | "COM7"
-                    | "COM8"
-                    | "COM9"
-                    | "LPT1"
-                    | "LPT2"
-                    | "LPT3"
-                    | "LPT4"
-                    | "LPT5"
-                    | "LPT6"
-                    | "LPT7"
-                    | "LPT8"
-                    | "LPT9"
-            ),
-        "Windows-reserved filesystem entry name"
-    );
-    Ok(())
+    crate::formats::name::validate_container_filename(name)
 }
 
 fn read_bounded<R: Read + Seek>(
@@ -1703,7 +1698,12 @@ mod tests {
     fn many_independent_romfs_files_roundtrip_and_auto_select() -> Result<()> {
         let shared: Arc<[u8]> = Arc::from(many_file_image(40));
         let mut scanner = Cursor::new(shared.clone());
-        let plan = scan_romfs(&mut scanner, 0, shared.len() as u64)?;
+        let plan = scan_romfs(
+            &mut scanner,
+            0,
+            shared.len() as u64,
+            &AtomicBool::new(false),
+        )?;
         assert_eq!(plan.files.len(), 40);
         assert!(prefer_whole_file_tasks(&plan.files, 40 * 1024, 4));
         let temp = tempfile::tempdir()?;
@@ -1772,6 +1772,117 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires independent synthetic Stage232 plaintext RomFS reference"]
+    fn stage232_independent_plain_romfs_reference() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage232_plain_romfs_reference");
+        let bytes = fs::read(root.join("fixture.romfs"))?;
+        assert_eq!(
+            hex::encode(Sha256::digest(&bytes)),
+            "2011ecabf898855610eceb695a5de2c42e09b59f77d14cf4d1a7828b09c57022"
+        );
+        let output = tempfile::tempdir()?;
+        assert_eq!(
+            extract_romfs(
+                &mut Cursor::new(&bytes),
+                0,
+                bytes.len() as u64,
+                output.path(),
+                &AtomicBool::new(false)
+            )?,
+            4
+        );
+        for name in ["a.txt", "empty.bin", "nested/b.bin", "nested/short.txt"] {
+            let actual = fs::read(output.path().join(name))?;
+            for reference in ["expected", "hactool_isolated", "hactoolnet_isolated"] {
+                assert_eq!(
+                    actual,
+                    fs::read(root.join(reference).join(name))?,
+                    "{reference}/{name}"
+                );
+            }
+        }
+        assert!(output.path().join("emptydir").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn stage233_romfs_scan_cancellation_and_windows_reserved_names() -> Result<()> {
+        for name in [
+            "NUL .txt", "CONIN$", "CONOUT$", "LPT1.bin", "COM1.txt", "a:stream",
+        ] {
+            let image = sample_image(name, None);
+            let temp = tempfile::tempdir()?;
+            assert!(
+                extract_romfs(
+                    &mut Cursor::new(&image),
+                    0,
+                    image.len() as u64,
+                    temp.path(),
+                    &AtomicBool::new(false)
+                )
+                .is_err(),
+                "{name}"
+            );
+            assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+        }
+        assert!(safe_name(&"a".repeat(256)).is_err());
+        assert!(safe_name("ordinary.bin").is_ok());
+        let mut path_bytes = MAX_PLAN_PATH_BYTES - 1;
+        assert!(charge_romfs_path(Path::new("two"), &mut path_bytes).is_err());
+        struct CancelOnRead<'a> {
+            source: Cursor<Vec<u8>>,
+            cancel: &'a AtomicBool,
+            reads: usize,
+        }
+        impl Read for CancelOnRead<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                if self.reads >= 2 {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                self.source.read(out)
+            }
+        }
+        impl Seek for CancelOnRead<'_> {
+            fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+                self.source.seek(from)
+            }
+        }
+        let image = many_file_image(40);
+        let length = image.len() as u64;
+        let cancel = AtomicBool::new(false);
+        let mut reader = CancelOnRead {
+            source: Cursor::new(image),
+            cancel: &cancel,
+            reads: 0,
+        };
+        let temp = tempfile::tempdir()?;
+        assert!(extract_romfs(&mut reader, 0, length, temp.path(), &cancel).is_err());
+        assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn stage234_native_romfs_collision_does_not_truncate_existing_file() -> Result<()> {
+        let image = sample_image("hello.txt", None);
+        let temp = tempfile::tempdir()?;
+        let output = temp.path().join("hello.txt");
+        fs::write(&output, b"previous complete file")?;
+        assert!(
+            extract_romfs(
+                &mut Cursor::new(&image),
+                0,
+                image.len() as u64,
+                temp.path(),
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(output)?, b"previous complete file");
         Ok(())
     }
 

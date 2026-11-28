@@ -49,7 +49,15 @@ pub struct ToolOutput {
 
 impl ToolOutput {
     pub fn success(&self) -> bool {
+        // Pinned hactool has been observed to print this fatal diagnostic
+        // and then "Done!" with exit status zero on a synthetic input.
+        // Never publish an incomplete result on that false-success status.
         self.code == 0
+            && !self
+                .stdout
+                .lines()
+                .chain(self.stderr.lines())
+                .any(|line| line.trim() == "Invalid NCA header! Are keys correct?")
     }
 
     pub fn combined(&self) -> String {
@@ -160,6 +168,24 @@ pub fn require_tools(base: &Path, names: &[&str]) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage226_explicit_hactool_header_failure_is_not_success() {
+        let observed = ToolOutput {
+            code: 0,
+            stdout: "Done!\r\n".into(),
+            stderr: "Invalid NCA header! Are keys correct?\r\n".into(),
+        };
+        assert!(!observed.success());
+        let normal = ToolOutput {
+            code: 0,
+            stdout: "Done!\n".into(),
+            stderr: String::new(),
+        };
+        assert!(normal.success());
+        let failed = ToolOutput { code: 1, ..normal };
+        assert!(!failed.success());
+    }
 
     #[test]
     fn tool_output_capture_keeps_tail_with_bounded_memory() {

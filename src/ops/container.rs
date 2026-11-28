@@ -1,7 +1,8 @@
 use crate::formats::{hfs0, pfs0::Pfs0Index};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
-    fs::File,
+    collections::HashSet,
+    fs::{self, File},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -69,31 +70,138 @@ pub fn list_entries_with_metadata_fallback(path: &Path) -> Result<(Vec<Container
     Ok((entries, false))
 }
 
+/// Check every requested extent and destination before extraction writes
+/// anything. Multiple source records must not alias the same Windows name.
+pub(crate) fn validate_extraction_plan(
+    container: &Path,
+    entries: &[ContainerEntry],
+    out_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<u64> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
+    let source_size = fs::metadata(container)?.len();
+    let mut names = HashSet::with_capacity(entries.len());
+    let mut total = 0u64;
+    for entry in entries {
+        ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
+        crate::formats::name::validate_container_filename(&entry.name)?;
+        ensure!(
+            names.insert(entry.name.to_lowercase()),
+            "Duplicate extraction destination: {}",
+            entry.name
+        );
+        check_extent(entry, source_size)?;
+        let target = out_dir.join(&entry.name);
+        ensure!(
+            !crate::atomic_file::same_file(container, &target)?,
+            "Extraction output aliases input container"
+        );
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            ensure!(
+                meta.is_file() && !meta.file_type().is_symlink(),
+                "Extraction destination is not a regular file"
+            );
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(
+                    meta.file_attributes() & 0x400 == 0,
+                    "Extraction destination is a reparse point"
+                );
+            }
+        }
+        total = total
+            .checked_add(entry.size)
+            .context("Extraction total size overflow")?;
+    }
+    Ok(total)
+}
+
+fn check_extent(entry: &ContainerEntry, source_size: u64) -> Result<()> {
+    ensure!(
+        entry
+            .offset
+            .checked_add(entry.size)
+            .is_some_and(|end| end <= source_size),
+        "Container entry exceeds input bounds: {}",
+        entry.name
+    );
+    Ok(())
+}
+
+/// Publish a complete individual file on the destination volume. A short
+/// read, failed write or cancellation cannot truncate a prior result.
+pub(crate) fn copy_region_atomic<R: Read + Seek>(
+    source: &mut R,
+    offset: u64,
+    size: u64,
+    destination: &Path,
+    scratch: &mut [u8],
+    cancel: &AtomicBool,
+) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
+    ensure!(!scratch.is_empty(), "Extraction buffer is empty");
+    offset
+        .checked_add(size)
+        .context("Extraction extent overflow")?;
+    source.seek(SeekFrom::Start(offset))?;
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    crate::disk_space::ensure_disk_space(parent, size)?;
+    let mut stage = tempfile::Builder::new()
+        .prefix("nsrp_extract_entry_")
+        .tempfile_in(parent)?;
+    {
+        let mut out = BufWriter::with_capacity(scratch.len(), stage.as_file_mut());
+        let mut left = size;
+        while left > 0 {
+            ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
+            let count = left.min(scratch.len() as u64) as usize;
+            source.read_exact(&mut scratch[..count])?;
+            out.write_all(&scratch[..count])?;
+            left -= count as u64;
+        }
+        out.flush()?;
+    }
+    ensure!(
+        stage.as_file().metadata()?.len() == size,
+        "Extracted file length mismatch"
+    );
+    stage.as_file().sync_all()?;
+    ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
+    stage
+        .persist(destination)
+        .map_err(|err| err.error)
+        .context("Extraction atomic publication failed")?;
+    Ok(())
+}
+
 pub fn extract_entry(
     container: &Path,
     entry: &ContainerEntry,
     out_path: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut input = BufReader::with_capacity(8 * 1024 * 1024, File::open(container)?);
-    input.seek(SeekFrom::Start(entry.offset))?;
-    let mut output = BufWriter::with_capacity(8 * 1024 * 1024, File::create(out_path)?);
-    let mut remaining = entry.size;
-    let mut buffer = vec![0u8; 8 * 1024 * 1024];
-    while remaining > 0 {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("작업이 중단되었습니다");
-        }
-        let take = remaining.min(buffer.len() as u64) as usize;
-        input.read_exact(&mut buffer[..take])?;
-        output.write_all(&buffer[..take])?;
-        remaining -= take as u64;
-    }
-    output.flush()?;
-    Ok(())
+    ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
+    ensure!(
+        !crate::atomic_file::same_file(container, out_path)?,
+        "Extraction output aliases input container"
+    );
+    let file = File::open(container)?;
+    check_extent(entry, file.metadata()?.len())?;
+    let mut source = BufReader::with_capacity(2 * 1024 * 1024, file);
+    let mut scratch = vec![0u8; 2 * 1024 * 1024];
+    copy_region_atomic(
+        &mut source,
+        entry.offset,
+        entry.size,
+        out_path,
+        &mut scratch,
+        cancel,
+    )
 }
 
 pub fn extract_entries(
@@ -103,31 +211,21 @@ pub fn extract_entries(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32),
 ) -> Result<()> {
-    std::fs::create_dir_all(out_dir)?;
-    let total = entries.iter().map(|e| e.size).sum::<u64>().max(1);
+    let total = validate_extraction_plan(container, entries, out_dir, cancel)?.max(1);
+    fs::create_dir_all(out_dir)?;
     let mut done = 0u64;
-    // Reuse one package handle and one 2 MiB buffer instead of reopening
-    // every entry and allocating three 8 MiB buffers for each extraction.
+    // Reuse one package handle and bounded I/O buffers for all entries.
     let mut source = BufReader::with_capacity(2 * 1024 * 1024, File::open(container)?);
     let mut scratch = vec![0u8; 2 * 1024 * 1024];
     for entry in entries {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("작업이 중단되었습니다");
-        }
-        source.seek(SeekFrom::Start(entry.offset))?;
-        let mut output =
-            BufWriter::with_capacity(2 * 1024 * 1024, File::create(out_dir.join(&entry.name))?);
-        let mut left = entry.size;
-        while left > 0 {
-            if cancel.load(Ordering::Relaxed) {
-                bail!("작업이 중단되었습니다");
-            }
-            let take = left.min(scratch.len() as u64) as usize;
-            source.read_exact(&mut scratch[..take])?;
-            output.write_all(&scratch[..take])?;
-            left -= take as u64;
-        }
-        output.flush()?;
+        copy_region_atomic(
+            &mut source,
+            entry.offset,
+            entry.size,
+            &out_dir.join(&entry.name),
+            &mut scratch,
+            cancel,
+        )?;
         done += entry.size;
         progress(done as f32 / total as f32);
     }
@@ -138,6 +236,105 @@ pub fn extract_entries(
 mod tests {
     use super::*;
     use crate::formats::pfs0::build_from_paths;
+
+    #[test]
+    fn stage227_extract_preflight_rejects_aliases_duplicates_and_late_bad_extent() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let src = temp.path().join("fixture.nsp");
+        fs::write(&src, b"0123456789")?;
+        let dest = temp.path().join("output");
+        fs::create_dir_all(&dest)?;
+        let first = dest.join("a.bin");
+        fs::write(&first, b"previous")?;
+        let make = |name: &str, offset, size| ContainerEntry {
+            name: name.to_owned(),
+            offset,
+            size,
+        };
+        for bad in [
+            make("A.BIN", 2, 2),
+            make("bad.bin", 9, 2),
+            make("../outside", 0, 1),
+            make("NUL .bin", 0, 1),
+            make("overflow.bin", u64::MAX, 2),
+        ] {
+            let entries = [make("a.bin", 0, 4), bad];
+            assert!(
+                extract_entries(&src, &entries, &dest, &AtomicBool::new(false), &mut |_| {})
+                    .is_err()
+            );
+            assert_eq!(fs::read(&first)?, b"previous");
+            assert_eq!(fs::read_dir(&dest)?.count(), 1);
+        }
+        let alias = dest.join("alias.bin");
+        fs::hard_link(&src, &alias)?;
+        assert!(
+            extract_entries(
+                &src,
+                &[make("alias.bin", 0, 4)],
+                &dest,
+                &AtomicBool::new(false),
+                &mut |_| {}
+            )
+            .is_err()
+        );
+        assert!(
+            extract_entry(
+                &src,
+                &make("direct.bin", 0, 4),
+                &src,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(src)?, b"0123456789");
+        assert_eq!(fs::read(alias)?, b"0123456789");
+        Ok(())
+    }
+
+    #[test]
+    fn stage228_atomic_region_copy_preserves_previous_file_on_io_and_cancel() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dest = temp.path().join("output.bin");
+        fs::write(&dest, b"previous complete output")?;
+        let mut scratch = [0u8; 4];
+        let mut source = std::io::Cursor::new(b"short");
+        assert!(
+            copy_region_atomic(
+                &mut source,
+                0,
+                9,
+                &dest,
+                &mut scratch,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&dest)?, b"previous complete output");
+        assert!(
+            copy_region_atomic(
+                &mut source,
+                0,
+                0,
+                &dest,
+                &mut scratch,
+                &AtomicBool::new(true)
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&dest)?, b"previous complete output");
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+        copy_region_atomic(
+            &mut source,
+            1,
+            3,
+            &dest,
+            &mut scratch,
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(fs::read(&dest)?, b"hor");
+        Ok(())
+    }
 
     #[test]
     fn batched_extraction_matches_package_and_handles_cancellation() -> Result<()> {

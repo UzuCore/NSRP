@@ -44,7 +44,7 @@ history/QA in the parent workspace is **not** part of the GitHub source.
 | BKTR Program extraction | Native-first at every base size; ExeFS-only skips unrelated base RomFS; verified overlays and supported compressed storage; per-reader mapping and physical-cursor hints; exact leaf counts and contiguous relocation bounds | LibHac for unsupported variants, including unverified compressed-base composition; large-ROM performance equivalence pending |
 | Control metadata and RomFS | Native NCA region reader | hactool / LibHac for unsupported sections |
 | CNMT payload edits | Standard SHA256 PartitionFS in native_cnmt_edit.rs; select unique CNMT across standard sections, verify selected hierarchy and exact payload, preserve other sections byte-identically | hactool / LibHac for unrecognized layouts, not for a failed integrity check on a supported layout |
-| Default XCI packaging | Native direct or virtual streaming; update/normal/logo also accept independently compared nonempty opaque .tik/.cert/.bin files; empty logo, verified public `PackageID` and `InitialDataHash` overrides, physical leaf-sector and complete child-index hash readback; exact preflight | hacbuild for unverified presets and capacity boundaries, only in profiles with legacy-xci-builder |
+| Default XCI packaging | Native direct or virtual streaming; verified nonempty .bin/.dat auxiliary files including secure with an NCA, system .tik/.cert/.bin/.dat; empty logo, verified public `PackageID` and `InitialDataHash` overrides, physical leaf-sector and complete child-index hash readback; exact preflight | hacbuild for unverified presets and capacity boundaries, only in profiles with legacy-xci-builder |
 
 The default compatibility build retains all three helpers. The two-tool QA
 profile (--no-default-features --features legacy-nca-tools) excludes hacbuild.
@@ -69,6 +69,24 @@ external extraction results. Legacy hacbuild selected F8 for synthetic
 images just below, exactly at, and 512 bytes above 2 GiB. This observation
 does not establish arbitrary capacity-boundary compatibility; retain the
 existing conservative native capacity policy and compatibility profiles.
+
+Stage 221-240: independent synthetic hacbuild references cover sector-edge
+payload lengths, mixed ASCII case order, and additional opaque auxiliary
+entries. Capacity probes at the 2/4 GiB payload boundaries confirm that
+the full output length alone does not establish the legacy tier transition.
+Keep an 8 MiB conservative exclusion on both sides of unverified transitions.
+The shared container extractor checks all extents, normalized destination
+names and source aliases before writes; each raw file is staged on the
+destination volume and published after size validation and sync. Unpacked
+directory publication preserves the raw file until the new tree is ready,
+rolls back on publication failure, and retains a recovery copy if rollback
+is blocked. RomFS scanning shares the container path validator, checks
+cancellation while walking metadata, bounds retained path memory and refuses
+to truncate an existing file. Compressed worker indexes retain their actual
+validated physical size. A pinned hactool fatal header diagnostic is treated
+as failure even with exit status zero. Independent plaintext RomFS and
+synthetic multi-leaf compression references are not real-game or arbitrary
+encrypted storage compatibility evidence; retain the legacy profiles.
 
 Stage 96-120 hardening: PFS0 readers reject overlapping nonempty payloads;
 writers bound their name tables, honor early cancellation, and sync staged

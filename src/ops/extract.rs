@@ -4,12 +4,12 @@ use crate::{
     keys::{KeySet, parse_key_file, sanitize_title_keys_file},
     ops::{
         cnmt::{discover_game_metadata, extract_and_parse_cnmts},
-        container::{ContainerEntry, list_entries},
+        container::{ContainerEntry, copy_region_atomic, list_entries, validate_extraction_plan},
         native_fs,
     },
     process::run_tool,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::OsString,
@@ -85,6 +85,9 @@ pub fn extract(
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<Vec<PathBuf>> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Extraction cancelled");
+    }
     fs::create_dir_all(workspace)?;
     let ext = input
         .extension()
@@ -113,17 +116,6 @@ pub fn extract(
                 (list_entries(input, skip_system_partitions)?, None)
             }
         };
-    if options.unpack_nca {
-        let title_keys = prod_keys
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("title.keys");
-        match merge_ticket_title_keys(input, &entries, &title_keys, cancel) {
-            Ok(count) if count > 0 => log(format!("키 데이터베이스 갱신: {count}개 추가")),
-            Ok(_) => {}
-            Err(err) => log(format!("키 데이터베이스 갱신 경고: {err:#}")),
-        }
-    }
     let selected: Vec<&ContainerEntry> = if options.selected_names.is_empty() {
         entries.iter().collect()
     } else {
@@ -144,6 +136,30 @@ pub fn extract(
     };
     if selected.is_empty() {
         bail!("추출 대상 파일이 없습니다");
+    }
+    let output_plan = selected
+        .iter()
+        .map(|entry| ContainerEntry {
+            name: if entry.name.to_ascii_lowercase().ends_with(".ncz") {
+                replace_extension(&entry.name, "nca")
+            } else {
+                entry.name.clone()
+            },
+            offset: entry.offset,
+            size: entry.size,
+        })
+        .collect::<Vec<_>>();
+    let total = validate_extraction_plan(input, &output_plan, output_dir, cancel)?.max(1);
+    if options.unpack_nca {
+        let title_keys = prod_keys
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("title.keys");
+        match merge_ticket_title_keys(input, &entries, &title_keys, cancel) {
+            Ok(count) if count > 0 => log(format!("키 데이터베이스 갱신: {count}개 추가")),
+            Ok(_) => {}
+            Err(err) => log(format!("키 데이터베이스 갱신 경고: {err:#}")),
+        }
     }
     fs::create_dir_all(output_dir)?;
 
@@ -206,10 +222,10 @@ pub fn extract(
     } else {
         None
     };
-    let total = selected.iter().map(|e| e.size).sum::<u64>().max(1);
     let mut done = 0u64;
     let mut outputs = Vec::new();
-    let mut input_file = BufReader::with_capacity(8 * 1024 * 1024, File::open(input)?);
+    let mut input_file = BufReader::with_capacity(2 * 1024 * 1024, File::open(input)?);
+    let mut scratch = vec![0u8; 2 * 1024 * 1024];
 
     for (index, entry) in selected.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -253,13 +269,16 @@ pub fn extract(
                 )?;
                 out.flush()?;
             }
+            staged.as_file().sync_all()?;
+            ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
             staged.persist(&output_path)?;
         } else {
-            copy_region(
+            copy_region_atomic(
                 &mut input_file,
                 entry.offset,
                 entry.size,
                 &output_path,
+                &mut scratch,
                 cancel,
             )?;
         }
@@ -329,8 +348,7 @@ pub fn extract(
                 && stats.total() > 0
                 && unpack_has_output(&unpack_dir)
             {
-                fs::remove_file(&output_path)?;
-                move_dir(&unpack_dir, &output_path)?;
+                publish_unpacked_tree(&unpack_dir, &output_path, cancel)?;
                 outputs.pop();
                 outputs.push(output_path.clone());
                 if let Some(base) = manual_base {
@@ -429,8 +447,7 @@ pub fn extract(
             }
 
             if has_output {
-                fs::remove_file(&output_path)?;
-                move_dir(&unpack_dir, &output_path)?;
+                publish_unpacked_tree(&unpack_dir, &output_path, cancel)?;
                 outputs.pop();
                 outputs.push(output_path.clone());
                 log(format!("NCA 내부 추출 완료: {output_name}"));
@@ -469,9 +486,11 @@ fn unpack_has_output(unpack_dir: &Path) -> bool {
         .map(|name| unpack_dir.join(name))
         .any(|path| {
             path.is_dir()
-                && fs::read_dir(&path)
-                    .ok()
-                    .is_some_and(|mut entries| entries.next().is_some())
+                && walkdir::WalkDir::new(path)
+                    .follow_links(false)
+                    .into_iter()
+                    .filter_map(|entry| entry.ok())
+                    .any(|entry| entry.file_type().is_file())
         })
 }
 
@@ -541,6 +560,7 @@ fn merge_ticket_title_keys(
     Ok(added)
 }
 
+#[cfg(test)]
 fn copy_region<R: Read + Seek>(
     reader: &mut R,
     offset: u64,
@@ -548,66 +568,120 @@ fn copy_region<R: Read + Seek>(
     output: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    reader.seek(SeekFrom::Start(offset))?;
-    let parent = output
-        .parent()
-        .context("추출 파일의 상위 폴더가 없습니다")?;
-    fs::create_dir_all(parent)?;
-    let mut staged = tempfile::Builder::new()
-        .prefix("nsrp_extract_file_")
-        .tempfile_in(parent)?;
-    let mut out = BufWriter::with_capacity(8 * 1024 * 1024, staged.as_file_mut());
-    let mut left = size;
-    let mut buf = vec![0u8; 8 * 1024 * 1024];
-    while left > 0 {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("작업이 중단되었습니다");
-        }
-        let take = left.min(buf.len() as u64) as usize;
-        reader.read_exact(&mut buf[..take])?;
-        out.write_all(&buf[..take])?;
-        left -= take as u64;
-    }
-    out.flush()?;
-    drop(out);
-    if cancel.load(Ordering::Relaxed) {
-        bail!("작업이 중단되었습니다");
-    }
-    if staged.as_file().metadata()?.len() != size {
-        bail!("추출된 파일 크기가 예상과 다릅니다");
-    }
-    staged
-        .persist(output)
-        .map_err(|err| err.error)
-        .with_context(|| format!("추출 파일 확정 실패: {}", output.display()))?;
-    Ok(())
+    let mut scratch = vec![0u8; 2 * 1024 * 1024];
+    copy_region_atomic(reader, offset, size, output, &mut scratch, cancel)
 }
 
-fn move_dir(src: &Path, dst: &Path) -> Result<()> {
-    match fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            fs::create_dir_all(dst)?;
-            for entry in walkdir::WalkDir::new(src) {
-                let entry = entry?;
-                let rel = entry.path().strip_prefix(src)?;
-                if rel.as_os_str().is_empty() {
-                    continue;
-                }
-                let target = dst.join(rel);
-                if entry.file_type().is_dir() {
-                    fs::create_dir_all(&target)?;
-                } else if entry.file_type().is_file() {
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::copy(entry.path(), &target)?;
-                }
+/// Convert the complete raw extraction into a directory without deleting
+/// that raw file before the replacement tree is ready on the same volume.
+fn publish_unpacked_tree(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<()> {
+    publish_unpacked_tree_with(src, dst, cancel, |tree, target| fs::rename(tree, target))
+}
+
+fn publish_unpacked_tree_with<F>(
+    src: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+    publish: F,
+) -> Result<()>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
+    let parent = dst.parent().context("Unpacked output parent missing")?;
+    let old_meta = fs::symlink_metadata(dst)?;
+    ensure!(
+        old_meta.is_file() && !old_meta.file_type().is_symlink(),
+        "Raw extraction output is not a regular file"
+    );
+
+    let mut entries = Vec::new();
+    let mut files = 0usize;
+    let mut total = 0u64;
+    for entry in walkdir::WalkDir::new(src).follow_links(false) {
+        ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        ensure!(
+            !meta.file_type().is_symlink() && (meta.is_file() || meta.is_dir()),
+            "Unsupported unpacked tree entry"
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(
+                meta.file_attributes() & 0x400 == 0,
+                "Unpacked tree contains a reparse point"
+            );
+        }
+        let relative = entry.path().strip_prefix(src)?.to_path_buf();
+        if relative.as_os_str().is_empty() {
+            ensure!(meta.is_dir(), "Unpacked tree root is not a directory");
+            continue;
+        }
+        let name = entry
+            .file_name()
+            .to_str()
+            .context("Unpacked name is not UTF-8")?;
+        crate::formats::name::validate_container_filename(name)?;
+        if meta.is_file() {
+            files += 1;
+            total = total
+                .checked_add(meta.len())
+                .context("Unpacked tree size overflow")?;
+        }
+        ensure!(
+            entries.len() < 200_000,
+            "Unpacked tree entry limit exceeded"
+        );
+        entries.push((relative, meta.is_dir(), meta.len()));
+    }
+    ensure!(files > 0, "Unpacked tree has no regular files");
+
+    let stage = tempfile::Builder::new()
+        .prefix("nsrp_unpack_publish_")
+        .tempdir_in(parent)?;
+    let tree = stage.path().join("tree");
+    // The usual same-volume path is one rename, not a second full copy.
+    if fs::rename(src, &tree).is_err() {
+        crate::disk_space::ensure_disk_space(parent, total)?;
+        fs::create_dir(&tree)?;
+        let mut scratch = vec![0u8; 2 * 1024 * 1024];
+        for (relative, directory, size) in &entries {
+            ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
+            let target = tree.join(relative);
+            if *directory {
+                fs::create_dir(&target)?;
+            } else {
+                let mut input = File::open(src.join(relative))?;
+                ensure!(
+                    input.metadata()?.len() == *size,
+                    "Unpacked source changed before copy"
+                );
+                copy_region_atomic(&mut input, 0, *size, &target, &mut scratch, cancel)?;
+                ensure!(
+                    input.metadata()?.len() == *size,
+                    "Unpacked source changed during copy"
+                );
             }
-            fs::remove_dir_all(src)?;
-            Ok(())
         }
     }
+    ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
+    let backup = stage.path().join("previous.nca");
+    fs::rename(dst, &backup).context("Cannot preserve raw extraction before publication")?;
+    if let Err(error) = publish(&tree, dst) {
+        // Never discard the only preserved raw file even if another writer
+        // has occupied the destination and prevents rollback.
+        if !dst.exists() && fs::rename(&backup, dst).is_ok() {
+            return Err(error).context("Unpacked tree publication failed; raw extraction restored");
+        }
+        let kept = stage.keep();
+        bail!(
+            "Unpacked tree publication failed: {error}; raw extraction preserved at {}",
+            kept.join("previous.nca").display()
+        );
+    }
+    Ok(())
 }
 
 fn stem(name: &str) -> &str {
@@ -621,6 +695,65 @@ fn replace_extension(name: &str, ext: &str) -> String {
 mod tests {
     use super::*;
     use crate::formats::pfs0::build_from_paths;
+
+    #[test]
+    fn stage229_unpacked_tree_preserves_raw_output_on_publication_failure() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let raw = temp.path().join("fixture.nca");
+        let unpack = temp.path().join("unpacked");
+        fs::write(&raw, b"complete raw extraction")?;
+        fs::create_dir_all(unpack.join("romfs/nested"))?;
+        assert!(!unpack_has_output(&unpack));
+        fs::write(unpack.join("romfs/nested/hello.txt"), b"hello")?;
+        assert!(unpack_has_output(&unpack));
+        let cancel = AtomicBool::new(false);
+        let err = publish_unpacked_tree_with(&unpack, &raw, &cancel, |_, _| {
+            Err(std::io::Error::other("injected publish failure"))
+        });
+        assert!(err.is_err());
+        assert_eq!(fs::read(&raw)?, b"complete raw extraction");
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+        fs::create_dir_all(unpack.join("exefs"))?;
+        fs::write(unpack.join("exefs/main"), b"synthetic")?;
+        publish_unpacked_tree(&unpack, &raw, &cancel)?;
+        assert_eq!(fs::read(raw.join("exefs/main"))?, b"synthetic");
+        assert!(!unpack.exists());
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn stage229_unpacked_tree_retains_backup_if_rollback_is_blocked() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let raw = temp.path().join("fixture.nca");
+        let unpack = temp.path().join("unpacked");
+        fs::write(&raw, b"original")?;
+        fs::create_dir_all(unpack.join("romfs"))?;
+        fs::write(unpack.join("romfs/file"), b"complete tree")?;
+        assert!(
+            publish_unpacked_tree_with(&unpack, &raw, &AtomicBool::new(false), |_, target| {
+                fs::write(target, b"other writer")?;
+                Err(std::io::Error::other("injected collision"))
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&raw)?, b"other writer");
+        let recovery = fs::read_dir(temp.path())?
+            .filter_map(|entry| entry.ok())
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("nsrp_unpack_publish_")
+            })
+            .context("Missing retained rollback directory")?;
+        assert_eq!(fs::read(recovery.path().join("previous.nca"))?, b"original");
+        assert_eq!(
+            fs::read(recovery.path().join("tree/romfs/file"))?,
+            b"complete tree"
+        );
+        Ok(())
+    }
 
     #[test]
     fn stage73_truncated_extract_preserves_completed_destination() -> Result<()> {

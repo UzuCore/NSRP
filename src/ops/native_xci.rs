@@ -99,17 +99,29 @@ const INITIAL_DATA_HASH: [u8; 32] = [
 /// independently observed 16 GiB (0xE1) on an 8,724,215,808-byte XCI.
 /// Stage44 independently observed 32 GiB (0xE2) on a
 /// 17,448,368,128-byte synthetic XCI.
-/// Keep 8 MiB of headroom and fail closed in unverified capacity boundaries.
+/// Keep 8 MiB of headroom on both sides of an unverified capacity
+/// transition. In Stage205 hacbuild emitted F8 for a 2 GiB + 512-byte
+/// image, despite that size already exceeding the nominal 2 GiB tier.
+/// Stage222 observed F0 with a larger payload just above that transition.
+/// Do not assume the output-length boundary alone selects the next tier.
 fn verified_card_tier(logical_bytes: u64) -> Option<(u64, u8)> {
     if logical_bytes <= CARD_2GIB - CARD_HEADROOM {
         Some((CARD_2GIB, 0xf8))
-    } else if logical_bytes > CARD_2GIB && logical_bytes <= CARD_4GIB - CARD_HEADROOM {
+    } else if logical_bytes > CARD_2GIB + CARD_HEADROOM
+        && logical_bytes <= CARD_4GIB - CARD_HEADROOM
+    {
         Some((CARD_4GIB, 0xf0))
-    } else if logical_bytes > CARD_4GIB && logical_bytes <= CARD_8GIB - CARD_HEADROOM {
+    } else if logical_bytes > CARD_4GIB + CARD_HEADROOM
+        && logical_bytes <= CARD_8GIB - CARD_HEADROOM
+    {
         Some((CARD_8GIB, 0xe0))
-    } else if logical_bytes > CARD_8GIB && logical_bytes <= CARD_16GIB - CARD_HEADROOM {
+    } else if logical_bytes > CARD_8GIB + CARD_HEADROOM
+        && logical_bytes <= CARD_16GIB - CARD_HEADROOM
+    {
         Some((CARD_16GIB, 0xe1))
-    } else if logical_bytes > CARD_16GIB && logical_bytes <= CARD_32GIB - CARD_HEADROOM {
+    } else if logical_bytes > CARD_16GIB + CARD_HEADROOM
+        && logical_bytes <= CARD_32GIB - CARD_HEADROOM
+    {
         Some((CARD_32GIB, 0xe2))
     } else {
         None
@@ -253,13 +265,13 @@ fn inspect_partition_sources(
         let name = source.name.as_str();
         validate_container_filename(name)?;
         let lower = name.to_ascii_lowercase();
-        // The Stage203 independent hacbuild matrix covers nonempty .tik,
-        // .cert and opaque .bin files in update/normal/logo. Keep secure
-        // restricted to the established content types.
+        // Stage225 additionally compared opaque .bin/.dat files in secure
+        // and .dat files in system partitions. Secure still requires an NCA.
         if !lower.ends_with(".nca")
             && !lower.ends_with(".tik")
             && !lower.ends_with(".cert")
-            && (require_nca || !lower.ends_with(".bin"))
+            && !lower.ends_with(".bin")
+            && !lower.ends_with(".dat")
         {
             return Ok(None);
         }
@@ -410,7 +422,7 @@ fn inspect_virtual_sources(
         validate_container_filename(name)?;
         if !matches!(
             lower.rsplit_once('.').map(|(_, extension)| extension),
-            Some("nca" | "tik" | "cert")
+            Some("nca" | "tik" | "cert" | "bin" | "dat")
         ) {
             return Ok(None);
         }
@@ -877,6 +889,225 @@ mod tests {
     use std::io::BufReader;
 
     #[test]
+    fn stage225_verified_opaque_auxiliary_files_match_hacbuild() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let main = (0..=255u8).chain(0..=255u8).chain([1]).collect::<Vec<_>>();
+        let aux = (0..37u8).collect::<Vec<_>>();
+        let cases = [
+            (
+                "secure",
+                "bin",
+                "adad658ab32557d5097d9b9e50649ec8c71767afeae436b59d1a9ef9c858f150",
+            ),
+            (
+                "secure",
+                "dat",
+                "2229c5f63afefe55e942e1f1a7ed7d1d6f1a288fdbc3c423afebff646d0475b9",
+            ),
+            (
+                "update",
+                "dat",
+                "3fb0c43f90e2512b67a187c4df59342476084e3ee0f9e48c295414026e0a8a4f",
+            ),
+            (
+                "normal",
+                "dat",
+                "3822c361ddbb2d31220966c3d5f9b2f85af73b0859377b75a3a9278da03bdb8a",
+            ),
+            (
+                "logo",
+                "dat",
+                "74c7279b5b233f4b91941e00bae50653b06c9962c2abae7d4bd2f548994d74c0",
+            ),
+        ];
+        for (part, ext, expected) in cases {
+            let work = temp.path().join(format!("{part}-{ext}"));
+            for p in ["update", "normal", "secure", part] {
+                fs::create_dir_all(work.join(p))?;
+            }
+            let main_path = work.join("secure/fixture.nca");
+            let aux_name = format!("opaque.{ext}");
+            let aux_path = work.join(part).join(&aux_name);
+            fs::write(&main_path, &main)?;
+            fs::write(&aux_path, &aux)?;
+            let output = temp.path().join(format!("{part}-{ext}.xci"));
+            build_default_xci(&output, &work, &cancel)?;
+            assert_eq!(
+                hex::encode(Sha256::digest(&fs::read(output)?[0x100..])),
+                expected
+            );
+            if part == "secure" {
+                let sources = vec![
+                    XciSource {
+                        name: "fixture.nca".into(),
+                        path: main_path.clone(),
+                        offset: 0,
+                        length: main.len() as u64,
+                    },
+                    XciSource {
+                        name: aux_name.clone(),
+                        path: aux_path.clone(),
+                        offset: 0,
+                        length: aux.len() as u64,
+                    },
+                ];
+                let direct = temp.path().join(format!("{part}-{ext}-direct.xci"));
+                build_default_xci_from_sources(&direct, &sources, GAME_INFO_PRESET, &cancel)?;
+                assert_eq!(
+                    hex::encode(Sha256::digest(&fs::read(direct)?[0x100..])),
+                    expected
+                );
+                let virtual_entries = sources
+                    .iter()
+                    .map(|s| (s.name.clone(), s.length))
+                    .collect::<Vec<_>>();
+                let virtual_path = temp.path().join(format!("{part}-{ext}-virtual.xci"));
+                build_default_xci_from_virtual_sources(
+                    &virtual_path,
+                    &virtual_entries,
+                    GAME_INFO_PRESET,
+                    &cancel,
+                    |i, out| {
+                        out.write_all(if i == 0 { &main } else { &aux })?;
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(
+                    hex::encode(Sha256::digest(&fs::read(virtual_path)?[0x100..])),
+                    expected
+                );
+            }
+            assert_eq!(fs::read(main_path)?, main);
+            assert_eq!(fs::read(aux_path)?, aux);
+        }
+        assert!(!supports_virtual_sources(
+            &[("opaque.dat".into(), 37)],
+            GAME_INFO_PRESET
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn stage224_sector_boundaries_and_case_order_match_independent_hacbuild() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let single = "00000000000000000000000000000001.nca";
+        type GeometryCase<'a> = (&'a str, &'a [(&'a str, usize)], &'a str);
+        let cases: &[GeometryCase<'_>] = &[
+            (
+                "single_1",
+                &[(single, 1)],
+                "3e03fb7047986c8d9767d08055736e95fc1f6a9356c4487d937becf8675d51ae",
+            ),
+            (
+                "single_511",
+                &[(single, 511)],
+                "ba1eccf1620e8b9c8b3600c2adac7148934f3a4d40d93f62e43e97968ea030b0",
+            ),
+            (
+                "single_512",
+                &[(single, 512)],
+                "e9d1f5fd9fb98ca6fd0a9136d7dc0b6d8f0ba2ea7be3a30c9604790fc375fcc4",
+            ),
+            (
+                "single_513",
+                &[(single, 513)],
+                "ee8db364e3ea2f53e210dc150a7697758f2791df09edb4b4625876fad6e66e2f",
+            ),
+            (
+                "mixed_uppercase",
+                &[
+                    ("F0.NCA", 513),
+                    ("a0.nca", 511),
+                    ("0F.nca", 512),
+                    ("b0.NCA", 1),
+                ],
+                "120bc722059084a46132a6a57ed05b925bc0ab0db9ea2e32bbe2914a73d4db6e",
+            ),
+            (
+                "mixed_aux",
+                &[
+                    ("a.nca", 513),
+                    ("B.cert", 33),
+                    ("c.tik", 99),
+                    ("d.nca", 512),
+                ],
+                "250227e4630645e727e13912e47c757019e441c85572fa833b07a097b4889784",
+            ),
+            (
+                "logo_aux",
+                &[(single, 513)],
+                "de5506837f75d9246a93102017b32fe191a24e7a146ea290ac5939a579fe542d",
+            ),
+        ];
+        for (case, entries, expected) in cases {
+            let work = temp.path().join(case);
+            for part in ["update", "normal", "secure"] {
+                fs::create_dir_all(work.join(part))?;
+            }
+            let mut sources = Vec::new();
+            let mut virtual_entries = Vec::new();
+            let mut payloads = Vec::new();
+            for (i, (name, size)) in entries.iter().enumerate() {
+                let data = (0..*size)
+                    .map(|j| ((i * 13 + j) % 251) as u8)
+                    .collect::<Vec<_>>();
+                let path = work.join("secure").join(name);
+                fs::write(&path, &data)?;
+                sources.push(XciSource {
+                    name: (*name).to_owned(),
+                    path,
+                    offset: 0,
+                    length: *size as u64,
+                });
+                virtual_entries.push(((*name).to_owned(), *size as u64));
+                payloads.push(data);
+            }
+            if *case == "logo_aux" {
+                fs::create_dir(work.join("logo"))?;
+                fs::write(work.join("logo/logo.bin"), (0..32u8).collect::<Vec<_>>())?;
+            }
+            let staged = temp.path().join(format!("{case}.xci"));
+            build_default_xci(&staged, &work, &cancel)?;
+            assert_eq!(
+                hex::encode(Sha256::digest(&fs::read(staged)?[0x100..])),
+                *expected,
+                "{case} staged"
+            );
+            if *case != "logo_aux" {
+                let direct = temp.path().join(format!("{case}-direct.xci"));
+                build_default_xci_from_sources(&direct, &sources, GAME_INFO_PRESET, &cancel)?;
+                assert_eq!(
+                    hex::encode(Sha256::digest(&fs::read(direct)?[0x100..])),
+                    *expected,
+                    "{case} direct"
+                );
+                let virtual_path = temp.path().join(format!("{case}-virtual.xci"));
+                build_default_xci_from_virtual_sources(
+                    &virtual_path,
+                    &virtual_entries,
+                    GAME_INFO_PRESET,
+                    &cancel,
+                    |i, out| {
+                        out.write_all(&payloads[i])?;
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(
+                    hex::encode(Sha256::digest(&fs::read(virtual_path)?[0x100..])),
+                    *expected,
+                    "{case} virtual"
+                );
+            }
+            for (source, payload) in sources.iter().zip(payloads) {
+                assert_eq!(fs::read(&source.path)?, payload);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn stage204_system_partition_opaque_files_match_hacbuild_matrix() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let data: Vec<u8> = (0..=255u8).chain(0..=255u8).chain([1]).collect();
@@ -1181,28 +1412,48 @@ mod tests {
         );
         assert_eq!(verified_card_tier(CARD_2GIB - CARD_HEADROOM + 1), None);
         assert_eq!(verified_card_tier(CARD_2GIB), None);
-        assert_eq!(verified_card_tier(CARD_2GIB + 1), Some((CARD_4GIB, 0xf0)));
+        assert_eq!(verified_card_tier(CARD_2GIB + 512), None);
+        assert_eq!(verified_card_tier(CARD_2GIB + CARD_HEADROOM), None);
+        assert_eq!(
+            verified_card_tier(CARD_2GIB + CARD_HEADROOM + 1),
+            Some((CARD_4GIB, 0xf0))
+        );
         assert_eq!(
             verified_card_tier(CARD_4GIB - CARD_HEADROOM),
             Some((CARD_4GIB, 0xf0))
         );
         assert_eq!(verified_card_tier(CARD_4GIB - CARD_HEADROOM + 1), None);
         assert_eq!(verified_card_tier(CARD_4GIB), None);
-        assert_eq!(verified_card_tier(CARD_4GIB + 1), Some((CARD_8GIB, 0xe0)));
+        assert_eq!(verified_card_tier(CARD_4GIB + 1), None);
+        assert_eq!(verified_card_tier(CARD_4GIB + CARD_HEADROOM), None);
+        assert_eq!(
+            verified_card_tier(CARD_4GIB + CARD_HEADROOM + 1),
+            Some((CARD_8GIB, 0xe0))
+        );
         assert_eq!(
             verified_card_tier(CARD_8GIB - CARD_HEADROOM),
             Some((CARD_8GIB, 0xe0))
         );
         assert_eq!(verified_card_tier(CARD_8GIB - CARD_HEADROOM + 1), None);
         assert_eq!(verified_card_tier(CARD_8GIB), None);
-        assert_eq!(verified_card_tier(CARD_8GIB + 1), Some((CARD_16GIB, 0xe1)));
+        assert_eq!(verified_card_tier(CARD_8GIB + 1), None);
+        assert_eq!(verified_card_tier(CARD_8GIB + CARD_HEADROOM), None);
+        assert_eq!(
+            verified_card_tier(CARD_8GIB + CARD_HEADROOM + 1),
+            Some((CARD_16GIB, 0xe1))
+        );
         assert_eq!(
             verified_card_tier(CARD_16GIB - CARD_HEADROOM),
             Some((CARD_16GIB, 0xe1))
         );
         assert_eq!(verified_card_tier(CARD_16GIB - CARD_HEADROOM + 1), None);
         assert_eq!(verified_card_tier(CARD_16GIB), None);
-        assert_eq!(verified_card_tier(CARD_16GIB + 1), Some((CARD_32GIB, 0xe2)));
+        assert_eq!(verified_card_tier(CARD_16GIB + 1), None);
+        assert_eq!(verified_card_tier(CARD_16GIB + CARD_HEADROOM), None);
+        assert_eq!(
+            verified_card_tier(CARD_16GIB + CARD_HEADROOM + 1),
+            Some((CARD_32GIB, 0xe2))
+        );
         assert_eq!(
             verified_card_tier(CARD_32GIB - CARD_HEADROOM),
             Some((CARD_32GIB, 0xe2))
@@ -1483,11 +1734,11 @@ mod tests {
         let work = temp.path().join("work");
         synthetic_work(&work, 32)?;
         assert!(!supports_layout(&work, b"[XCI_Header]\r\ncustom")?);
-        fs::write(work.join("normal").join("content.dat"), b"not empty")?;
+        fs::write(work.join("normal").join("content.txt"), b"not empty")?;
         assert!(!supports_layout(&work, GAME_INFO_PRESET)?);
-        fs::remove_file(work.join("normal").join("content.dat"))?;
+        fs::remove_file(work.join("normal").join("content.txt"))?;
         fs::write(
-            work.join("secure").join("unexpected.dat"),
+            work.join("secure").join("unexpected.txt"),
             b"not part of XCI",
         )?;
         assert!(!supports_layout(&work, GAME_INFO_PRESET)?);
