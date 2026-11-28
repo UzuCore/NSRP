@@ -45,7 +45,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn same_file(source: &Path, destination: &Path) -> Result<bool> {
+pub(crate) fn same_file(source: &Path, destination: &Path) -> Result<bool> {
     if source == destination {
         return Ok(true);
     }
@@ -53,6 +53,13 @@ fn same_file(source: &Path, destination: &Path) -> Result<bool> {
         && left == right
     {
         return Ok(true);
+    }
+    #[cfg(unix)]
+    if let (Ok(left), Ok(right)) = (fs::metadata(source), fs::metadata(destination)) {
+        use std::os::unix::fs::MetadataExt;
+        if left.dev() == right.dev() && left.ino() == right.ino() {
+            return Ok(true);
+        }
     }
     #[cfg(windows)]
     if let (Ok(src), Ok(dst)) = (File::open(source), File::open(destination)) {

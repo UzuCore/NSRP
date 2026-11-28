@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -469,74 +469,112 @@ pub fn build_from_paths_layout(
     header_align: u64,
     data_align: u64,
 ) -> Result<()> {
-    if entries.is_empty() {
-        bail!("HFS0 빌드 대상이 비어 있습니다");
-    }
+    ensure!(
+        !entries.is_empty() && entries.len() <= 16_384,
+        "Invalid HFS0 entry count"
+    );
     let header_align = header_align.max(1);
     let data_align = data_align.max(1);
-    let mut strings = Vec::new();
-    let mut string_offsets = Vec::new();
-    let mut sizes = Vec::new();
-    let mut hashes = Vec::new();
+    let align = |n: u64, a: u64| -> Result<u64> {
+        n.checked_add(a - 1)
+            .map(|v| (v / a) * a)
+            .context("HFS0 alignment overflow")
+    };
+    let mut names = Vec::with_capacity(entries.len());
+    let mut sizes = Vec::with_capacity(entries.len());
+    let mut seen = HashSet::new();
+    let mut raw_header = 16 + entries.len() as u64 * 64;
+    let mut data_size = 0u64;
     for (name, path) in entries {
         validate_name(name)?;
-        string_offsets.push(strings.len() as u32);
-        strings.extend_from_slice(name.as_bytes());
-        strings.push(0);
-        let size = fs::metadata(path)?.len();
-        sizes.push(size);
-        let target = size.min(0x200) as usize;
-        let mut f = File::open(path)?;
-        let mut data = vec![0u8; target];
-        f.read_exact(&mut data)?;
-        hashes.push(Sha256::digest(&data));
+        ensure!(
+            seen.insert(name.to_lowercase()),
+            "Duplicate HFS0 name: {name}"
+        );
+        ensure!(
+            !crate::atomic_file::same_file(path, out_path)?,
+            "HFS0 output aliases input"
+        );
+        let meta = fs::metadata(path)?;
+        ensure!(meta.is_file(), "HFS0 input is not a regular file");
+        names.push(name.clone());
+        sizes.push(meta.len());
+        raw_header = raw_header
+            .checked_add(name.len() as u64 + 1)
+            .context("HFS0 header overflow")?;
+        data_size = align(data_size, data_align)?
+            .checked_add(meta.len())
+            .context("HFS0 size overflow")?;
     }
-    let raw_header = 16u64 + entries.len() as u64 * 64 + strings.len() as u64;
-    let header_size = align_up(raw_header, header_align);
-    strings.resize(strings.len() + (header_size - raw_header) as usize, 0);
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut out = BufWriter::new(File::create(out_path)?);
-    out.write_all(b"HFS0")?;
-    out.write_u32::<LittleEndian>(entries.len() as u32)?;
-    out.write_u32::<LittleEndian>(strings.len() as u32)?;
-    out.write_u32::<LittleEndian>(0)?;
-    let mut rel = 0u64;
-    for i in 0..entries.len() {
-        out.write_u64::<LittleEndian>(rel)?;
-        out.write_u64::<LittleEndian>(sizes[i])?;
-        out.write_u32::<LittleEndian>(string_offsets[i])?;
-        out.write_u32::<LittleEndian>(sizes[i].min(0x200) as u32)?;
-        out.write_u64::<LittleEndian>(0)?;
-        out.write_all(&hashes[i])?;
-        rel = align_up(rel + sizes[i], data_align);
-    }
-    out.write_all(&strings)?;
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
-    let mut written_data = 0u64;
-    for (_, path) in entries {
-        if !written_data.is_multiple_of(data_align) {
-            let pad = data_align - written_data % data_align;
-            out.write_all(&vec![0u8; pad as usize])?;
-            written_data += pad;
-        }
-        let mut src = BufReader::new(File::open(path)?);
-        loop {
-            let n = src.read(&mut buf)?;
-            if n == 0 {
-                break;
+    let header = align(raw_header, header_align)?;
+    ensure!(
+        header - raw_header <= 16 * 1024 * 1024,
+        "HFS0 header padding too large"
+    );
+    ensure!(
+        header - 16 - entries.len() as u64 * 64 <= 64 * 1024 * 1024,
+        "HFS0 string table too large"
+    );
+    let planned = header
+        .checked_add(data_size)
+        .context("HFS0 output size overflow")?;
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    crate::disk_space::ensure_disk_space(parent, planned)?;
+    let mut stage = tempfile::Builder::new()
+        .prefix("nsrp_hfs0_")
+        .tempfile_in(parent)?;
+    let cancel = AtomicBool::new(false);
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let actual = build_to_stream(
+        &names,
+        stage.as_file_mut(),
+        header_align,
+        data_align,
+        &cancel,
+        |i, out| {
+            let mut input = File::open(&entries[i].1)?;
+            ensure!(
+                input.metadata()?.len() == sizes[i],
+                "HFS0 input size changed before copy"
+            );
+            let mut left = sizes[i];
+            while left != 0 {
+                let amount = left.min(buffer.len() as u64) as usize;
+                input.read_exact(&mut buffer[..amount])?;
+                out.write_all(&buffer[..amount])?;
+                left -= amount as u64;
             }
-            out.write_all(&buf[..n])?;
-            written_data += n as u64;
-        }
-    }
-    out.flush()?;
+            ensure!(
+                input.metadata()?.len() == sizes[i],
+                "HFS0 input size changed during copy"
+            );
+            Ok(())
+        },
+    )?;
+    ensure!(
+        actual == planned && stage.as_file().metadata()?.len() == planned,
+        "HFS0 staged length mismatch"
+    );
+    let index = Hfs0Index::parse_at(stage.as_file_mut(), 0, actual)?;
+    ensure!(
+        index.entries.len() == entries.len()
+            && index
+                .entries
+                .iter()
+                .zip(names.iter().zip(&sizes))
+                .all(|(e, (name, size))| &e.name == name && e.size == *size),
+        "HFS0 staged index mismatch"
+    );
+    stage.as_file().sync_all()?;
+    stage
+        .persist(out_path)
+        .map_err(|err| err.error)
+        .context("HFS0 atomic publication failed")?;
     Ok(())
-}
-
-fn align_up(v: u64, a: u64) -> u64 {
-    v.div_ceil(a) * a
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -722,6 +760,73 @@ mod streaming_tests {
             .write(true)
             .create_new(true)
             .open(path)?)
+    }
+
+    #[test]
+    fn stage208_file_builder_preserves_input_and_existing_output_on_rejection() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("input.bin");
+        let output = temp.path().join("output.hfs0");
+        fs::write(&input, b"synthetic source")?;
+        fs::write(&output, b"previous complete output")?;
+        for entries in [
+            vec![
+                ("same.nca".to_owned(), input.clone()),
+                ("SAME.NCA".to_owned(), input.clone()),
+            ],
+            vec![("bad/entry.nca".to_owned(), input.clone())],
+            vec![("absent.nca".to_owned(), temp.path().join("absent.bin"))],
+        ] {
+            assert!(build_from_paths_layout(&entries, &output, 0x200, 1).is_err());
+            assert_eq!(fs::read(&output)?, b"previous complete output");
+            assert_eq!(fs::read(&input)?, b"synthetic source");
+        }
+        let entries = vec![("input.bin".to_owned(), input.clone())];
+        assert!(build_from_paths_layout(&entries, &input, 0x200, 1).is_err());
+        let alias = temp.path().join("alias.bin");
+        fs::hard_link(&input, &alias)?;
+        #[cfg(any(windows, unix))]
+        assert!(build_from_paths_layout(&entries, &alias, 0x200, 1).is_err());
+        assert_eq!(fs::read(&input)?, b"synthetic source");
+        assert_eq!(fs::read(&alias)?, b"synthetic source");
+        assert_eq!(fs::read(&output)?, b"previous complete output");
+        assert_eq!(fs::read_dir(temp.path())?.count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn stage210_hfs0_writer_matches_independent_reference() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let alpha = (0..=255u8).chain(0..=255u8).chain([1]).collect::<Vec<_>>();
+        let fixtures = [
+            ("alpha.bin", alpha),
+            ("beta.txt", b"independent container fixture\n".to_vec()),
+            ("empty.dat", Vec::new()),
+        ];
+        let mut entries = Vec::new();
+        for (name, data) in &fixtures {
+            let path = temp.path().join(name);
+            fs::write(&path, data)?;
+            entries.push((name.to_string(), path));
+        }
+        let output = temp.path().join("fixture.hfs0");
+        build_from_paths_layout(&entries, &output, 0x200, 0x200)?;
+        let bytes = fs::read(&output)?;
+        assert_eq!(
+            hex::encode(Sha256::digest(&bytes)),
+            "4788bc7c730f7190c1fe4f6c1cd4efe00b329436e7c52326bf3ff8bdf92094d8"
+        );
+        let index = Hfs0Index::parse_at(&mut io::Cursor::new(&bytes), 0, bytes.len() as u64)?;
+        for (entry, (name, data)) in index.entries.iter().zip(&fixtures) {
+            assert_eq!(&entry.name, name);
+            let start = (index.data_start + entry.offset) as usize;
+            assert_eq!(&bytes[start..start + entry.size as usize], data);
+            assert_eq!(
+                entry.hash,
+                <[u8; 32]>::from(Sha256::digest(&data[..data.len().min(512)]))
+            );
+        }
+        Ok(())
     }
 
     #[test]

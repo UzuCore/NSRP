@@ -355,23 +355,20 @@ fn validate_xci_payload(path: &Path, expected: &[(String, u64)]) -> Result<()> {
     let _ = Hfs0Index::parse_partition_at(&mut reader, secure_at, secure.size, size)
         .context("XCI secure partition HFS0 index invalid")?;
     let all_files = hfs0::collect_leaf_entries(path, false)?;
-    let mut found = BTreeMap::<String, Vec<u64>>::new();
+    let mut found = BTreeMap::<(String, u64), usize>::new();
     for (name, _, len) in all_files {
         if name.to_ascii_lowercase().ends_with(".nca") {
-            found
-                .entry(name.to_ascii_lowercase())
-                .or_default()
-                .push(len);
+            *found.entry((name.to_ascii_lowercase(), len)).or_default() += 1;
         }
     }
     ensure!(!found.is_empty(), "generated XCI has no NCA content");
     for (name, len) in expected {
+        let count = found.entry((name.to_ascii_lowercase(), *len)).or_default();
         ensure!(
-            found
-                .get(&name.to_ascii_lowercase())
-                .is_some_and(|sizes| sizes.contains(len)),
+            *count > 0,
             "generated XCI is missing or truncates source NCA {name}"
         );
+        *count -= 1;
     }
     Ok(())
 }
@@ -1338,6 +1335,26 @@ mod tests {
             });
         assert!(result.is_err());
         assert_eq!(fs::read(&target)?, b"verified older output");
+        Ok(())
+    }
+
+    #[test]
+    fn stage209_duplicate_expected_entries_cannot_reuse_one_physical_nca() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("previous.xci");
+        fs::write(&target, b"previous complete output")?;
+        let expected = vec![
+            ("game.nca".to_owned(), 0xC00),
+            ("GAME.NCA".to_owned(), 0xC00),
+        ];
+        assert!(
+            build_xci_verified(&target, &expected, &AtomicBool::new(false), |staged| {
+                synthetic_xci(staged, "game.nca", 0xC00)
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&target)?, b"previous complete output");
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
         Ok(())
     }
 

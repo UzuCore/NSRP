@@ -41,10 +41,10 @@ history/QA in the parent workspace is **not** part of the GitHub source.
 | --- | --- | --- |
 | CNMT inspection | Bounded NCA/NCZ region reader, declared PartitionFS data-layer bounds; rights-free NCA3 XTS two-layer SHA256 PartitionFS with full digest verification | hactool / LibHac for unsupported metadata storage |
 | Ordinary Program extraction | Selective RomFS/ExeFS reader in `native_fs.rs`; bounded standalone CompressionStorage with matching FS header digest; verified XTS PartitionFS reads | hactool / LibHac for unsupported sparse, indirect, crypto and metadata storage |
-| BKTR Program extraction | Native-first at every base size; ExeFS-only skips unrelated base RomFS; verified overlays and supported compressed storage; per-reader mapping hints; exact leaf counts and contiguous relocation bounds | LibHac for unsupported variants, including unverified compressed-base composition; large-ROM performance equivalence pending |
+| BKTR Program extraction | Native-first at every base size; ExeFS-only skips unrelated base RomFS; verified overlays and supported compressed storage; per-reader mapping and physical-cursor hints; exact leaf counts and contiguous relocation bounds | LibHac for unsupported variants, including unverified compressed-base composition; large-ROM performance equivalence pending |
 | Control metadata and RomFS | Native NCA region reader | hactool / LibHac for unsupported sections |
 | CNMT payload edits | Standard SHA256 PartitionFS in native_cnmt_edit.rs; select unique CNMT across standard sections, verify selected hierarchy and exact payload, preserve other sections byte-identically | hactool / LibHac for unrecognized layouts, not for a failed integrity check on a supported layout |
-| Default XCI packaging | Native direct or virtual streaming; default-preset update/normal/secure/logo layouts including empty logo, verified public `PackageID` and `InitialDataHash` overrides, sector-padded short-entry hashes, full child-index root hashes verified on readback; exact preflight | hacbuild for unverified presets and capacity boundaries, only in profiles with legacy-xci-builder |
+| Default XCI packaging | Native direct or virtual streaming; update/normal/logo also accept independently compared nonempty opaque .tik/.cert/.bin files; empty logo, verified public `PackageID` and `InitialDataHash` overrides, physical leaf-sector and complete child-index hash readback; exact preflight | hacbuild for unverified presets and capacity boundaries, only in profiles with legacy-xci-builder |
 
 The default compatibility build retains all three helpers. The two-tool QA
 profile (--no-default-features --features legacy-nca-tools) excludes hacbuild.
@@ -59,6 +59,16 @@ The PFS0 index validates the full table size against its bounded container
 before allocating entry and string tables. Sparse QA files exercise 64-bit
 offsets without writing a full multi-GiB archive. These tests complement,
 rather than replace, actual package and emulator compatibility checks.
+
+Stage 201-220: path-based HFS0 assembly now shares the bounded streaming
+writer and atomically publishes only a verified staged index. PFS0 and
+HFS0 path-based writers reject input/output aliases, including hard links.
+XCI publication consumes each matching physical NCA record only once.
+Independent synthetic HFS0/PFS0 outputs match the reference bytes and
+external extraction results. Legacy hacbuild selected F8 for synthetic
+images just below, exactly at, and 512 bytes above 2 GiB. This observation
+does not establish arbitrary capacity-boundary compatibility; retain the
+existing conservative native capacity policy and compatibility profiles.
 
 Stage 96-120 hardening: PFS0 readers reject overlapping nonempty payloads;
 writers bound their name tables, honor early cancellation, and sync staged

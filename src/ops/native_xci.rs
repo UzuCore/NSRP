@@ -253,7 +253,14 @@ fn inspect_partition_sources(
         let name = source.name.as_str();
         validate_container_filename(name)?;
         let lower = name.to_ascii_lowercase();
-        if !lower.ends_with(".nca") && !lower.ends_with(".tik") && !lower.ends_with(".cert") {
+        // The Stage203 independent hacbuild matrix covers nonempty .tik,
+        // .cert and opaque .bin files in update/normal/logo. Keep secure
+        // restricted to the established content types.
+        if !lower.ends_with(".nca")
+            && !lower.ends_with(".tik")
+            && !lower.ends_with(".cert")
+            && (require_nca || !lower.ends_with(".bin"))
+        {
             return Ok(None);
         }
         let is_nca = lower.ends_with(".nca");
@@ -325,10 +332,6 @@ fn inspect_supported_layout(
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 return Ok(None);
             };
-            // Only independently checked system-partition entry types.
-            if part != "secure" && !name.to_ascii_lowercase().ends_with(".nca") {
-                return Ok(None);
-            }
             sources.push(XciSource {
                 name: name.to_owned(),
                 length: fs::symlink_metadata(&path)?.len(),
@@ -543,6 +546,52 @@ fn finish_partition_hashes(output: &mut File, end: u64, cancel: &AtomicBool) -> 
         output.write_all(&u32::try_from(length)?.to_le_bytes())?;
         output.seek(SeekFrom::Start(record + 32))?;
         output.write_all(&digest)?;
+    }
+    Ok(())
+}
+
+/// Native leaf records cover a complete physical sector, including real zero
+/// alignment padding on short files. Recheck the prefix before publication.
+fn verify_native_leaf_hashes(
+    reader: &mut File,
+    child: &Hfs0Index,
+    partition_end: u64,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let mut sector = [0u8; 0x200];
+    for entry in &child.entries {
+        ensure!(
+            !cancel.load(Ordering::Relaxed),
+            "XCI verification cancelled"
+        );
+        let start = child
+            .data_start
+            .checked_add(entry.offset)
+            .context("XCI leaf offset overflow")?;
+        ensure!(
+            entry.size > 0
+                && entry.hash_target_size == 0x200
+                && start.is_multiple_of(0x200)
+                && start
+                    .checked_add(0x200)
+                    .is_some_and(|end| end <= partition_end),
+            "Native XCI leaf hash sector outside partition: {}",
+            entry.name
+        );
+        reader.seek(SeekFrom::Start(start))?;
+        reader.read_exact(&mut sector)?;
+        ensure!(
+            Sha256::digest(sector).as_slice() == entry.hash,
+            "Native XCI leaf hash readback mismatch: {}",
+            entry.name
+        );
+        if entry.size < 0x200 {
+            ensure!(
+                sector[entry.size as usize..].iter().all(|&byte| byte == 0),
+                "Nonzero native XCI short-entry padding: {}",
+                entry.name
+            );
+        }
     }
     Ok(())
 }
@@ -811,6 +860,13 @@ where
             index.entries.iter().map(|e| &e.name).eq(expected.1.iter()),
             "XCI partition entry list mismatch"
         );
+        verify_native_leaf_hashes(
+            &mut f,
+            &index,
+            at.checked_add(partition.size)
+                .context("XCI partition end overflow")?,
+            cancel,
+        )?;
     }
     Ok(())
 }
@@ -819,6 +875,122 @@ where
 mod tests {
     use super::*;
     use std::io::BufReader;
+
+    #[test]
+    fn stage204_system_partition_opaque_files_match_hacbuild_matrix() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data: Vec<u8> = (0..=255u8).chain(0..=255u8).chain([1]).collect();
+        let cancel = AtomicBool::new(false);
+        // Independent hacbuild cards, excluding only unsigned header filler.
+        let cases = [
+            (
+                "update",
+                "tik",
+                "20b6fcfc1180b3049158f87da333baf1fd0bed4d505663840366956378c1281d",
+            ),
+            (
+                "update",
+                "cert",
+                "7263e40670ce2cbdfbc68e6833573bd66134308ce8319162c22041bc53151985",
+            ),
+            (
+                "update",
+                "bin",
+                "098a2f00942f719645280cc86f92b71fcb1f2ad2a39b3b71f97f54a5dbd9afdd",
+            ),
+            (
+                "normal",
+                "tik",
+                "8c6946c5112290ab649682976796a64c25b33f82443ed2d6e330644eb96ca9d4",
+            ),
+            (
+                "normal",
+                "cert",
+                "e2cd551e318fd6d9e47688b606252fc2c78c7c887387ab0dc9089c84ca4f625f",
+            ),
+            (
+                "normal",
+                "bin",
+                "5bfacd7fabe1e288624185e4fda83ee011cf028c64dcd4a79bfb9cdffd4c6347",
+            ),
+            (
+                "logo",
+                "tik",
+                "5e4dafa9ead5ee6a47b9eeb4f705ff5b50396fe51ef6753f02e6cb60690b743f",
+            ),
+            (
+                "logo",
+                "cert",
+                "be4428d6319c39113c40c610a592ac6d4d260f0aad0b9a016709ff6aa9671e94",
+            ),
+            (
+                "logo",
+                "bin",
+                "78130d38c7185ab0737fc8c186b6286a974bf484a6783c942af1bc32374a0956",
+            ),
+        ];
+        for (part, extension, expected) in cases {
+            let work = temp.path().join(format!("{part}-{extension}"));
+            for p in ["update", "normal", "secure", "logo"] {
+                fs::create_dir_all(work.join(p))?;
+            }
+            let nca = work.join("secure/00000000000000000000000000000001.nca");
+            let auxiliary = work.join(part).join(format!("dummy.{extension}"));
+            fs::write(&nca, &data)?;
+            fs::write(&auxiliary, &data)?;
+            let output = temp.path().join(format!("{part}-{extension}.xci"));
+            assert_eq!(
+                planned_partitioned_layout_size(&work, GAME_INFO_PRESET)?,
+                Some(66048)
+            );
+            build_default_xci(&output, &work, &cancel)?;
+            let bytes = fs::read(&output)?;
+            assert_eq!(hex::encode(Sha256::digest(&bytes[0x100..])), expected);
+            assert_eq!(fs::read(nca)?, data);
+            assert_eq!(fs::read(auxiliary)?, data);
+        }
+        assert!(!supports_virtual_sources(
+            &[("dummy.bin".to_owned(), 513)],
+            GAME_INFO_PRESET
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn stage205_native_leaf_readback_detects_changed_prefix_and_padding() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let work = temp.path().join("work");
+        for p in ["update", "normal", "secure"] {
+            fs::create_dir_all(work.join(p))?;
+        }
+        fs::write(work.join("secure/fixture.nca"), [0x91; 13])?;
+        let output = temp.path().join("fixture.xci");
+        let cancel = AtomicBool::new(false);
+        build_default_xci(&output, &work, &cancel)?;
+        let root = hfs0::find_xci_root(&output)?;
+        let secure = root.entry("secure").context("secure absent")?;
+        let at = root.data_start + secure.offset;
+        let mut f = OpenOptions::new().read(true).write(true).open(&output)?;
+        let end = f.metadata()?.len();
+        let mut child = Hfs0Index::parse_partition_at(&mut f, at, secure.size, end)?;
+        verify_native_leaf_hashes(&mut f, &child, at + secure.size, &cancel)?;
+        let start = child.data_start + child.entries[0].offset;
+        for pos in [start + 2, start + 13] {
+            f.seek(SeekFrom::Start(pos))?;
+            let mut previous = [0u8];
+            f.read_exact(&mut previous)?;
+            f.seek(SeekFrom::Start(pos))?;
+            f.write_all(&[previous[0] ^ 1])?;
+            assert!(verify_native_leaf_hashes(&mut f, &child, at + secure.size, &cancel).is_err());
+            f.seek(SeekFrom::Start(pos))?;
+            f.write_all(&previous)?;
+        }
+        assert!(verify_native_leaf_hashes(&mut f, &child, start + 511, &cancel).is_err());
+        child.entries[0].hash_target_size = 13;
+        assert!(verify_native_leaf_hashes(&mut f, &child, at + secure.size, &cancel).is_err());
+        assert_eq!(fs::read(work.join("secure/fixture.nca"))?, [0x91; 13]);
+        Ok(())
+    }
 
     #[test]
     fn stage184_verified_preset_and_empty_logo_match_independent_hacbuild() -> Result<()> {
@@ -1311,9 +1483,9 @@ mod tests {
         let work = temp.path().join("work");
         synthetic_work(&work, 32)?;
         assert!(!supports_layout(&work, b"[XCI_Header]\r\ncustom")?);
-        fs::write(work.join("normal").join("content.bin"), b"not empty")?;
+        fs::write(work.join("normal").join("content.dat"), b"not empty")?;
         assert!(!supports_layout(&work, GAME_INFO_PRESET)?);
-        fs::remove_file(work.join("normal").join("content.bin"))?;
+        fs::remove_file(work.join("normal").join("content.dat"))?;
         fs::write(
             work.join("secure").join("unexpected.dat"),
             b"not part of XCI",

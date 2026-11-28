@@ -363,6 +363,18 @@ pub fn build_from_sources(
         string_offsets.push(u32::try_from(strings.len())?);
         strings.extend_from_slice(name.as_bytes());
         strings.push(0);
+        let source_path = match source {
+            Pfs0Source::File(path) => path,
+            Pfs0Source::Region { container, .. } => container,
+        };
+        ensure!(
+            !crate::atomic_file::same_file(source_path, out_path)?,
+            "PFS0 output aliases input"
+        );
+        ensure!(
+            fs::metadata(source_path)?.is_file(),
+            "PFS0 input is not a regular file"
+        );
         sizes.push(source.size()?);
     }
     let full_header = 16usize + entries.len() * 24 + strings.len();
@@ -410,7 +422,15 @@ pub fn build_from_sources(
             match source {
                 Pfs0Source::File(path) => {
                     let mut src = BufReader::with_capacity(buf.len(), File::open(path)?);
+                    ensure!(
+                        src.get_ref().metadata()?.len() == size,
+                        "PFS0 input size changed before copy"
+                    );
                     copy_bounded(&mut src, &mut out, size, &mut buf, cancel)?;
+                    ensure!(
+                        src.get_ref().metadata()?.len() == size,
+                        "PFS0 input size changed during copy"
+                    );
                 }
                 Pfs0Source::Region {
                     container, offset, ..
@@ -677,6 +697,53 @@ mod tests {
 
     #[test]
     #[ignore = "synthetic 128 MiB disk I/O benchmark"]
+    fn stage210_pfs0_writer_matches_independent_reference_and_rejects_aliases() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let temp = tempfile::tempdir()?;
+        let alpha = (0..=255u8).chain(0..=255u8).chain([1]).collect::<Vec<_>>();
+        let files = [
+            ("alpha.bin", alpha),
+            ("beta.txt", b"independent container fixture\n".to_vec()),
+            ("empty.dat", Vec::new()),
+        ];
+        let mut entries = Vec::new();
+        for (name, bytes) in &files {
+            let path = temp.path().join(name);
+            fs::write(&path, bytes)?;
+            entries.push((name.to_string(), path));
+        }
+        let package = temp.path().join("fixture.pfs0");
+        build_from_paths(&entries, &package)?;
+        let raw = fs::read(&package)?;
+        assert_eq!(
+            hex::encode(Sha256::digest(&raw)),
+            "2cf989d6996af96428197c540f866b0c56d0a0ac1d18adea7cd517ddce9850f6"
+        );
+        let index = Pfs0Index::parse(&package)?;
+        for (name, bytes) in &files {
+            let entry = index.entry(name).context("missing fixture entry")?;
+            assert_eq!(&index.read_entry(&package, entry)?, bytes);
+        }
+        assert!(build_from_paths(&entries, &entries[0].1).is_err());
+        let region = Pfs0Source::Region {
+            container: package.clone(),
+            offset: index.data_start,
+            size: files[0].1.len() as u64,
+        };
+        assert!(
+            build_from_sources(
+                &[("alpha.bin".into(), region)],
+                &package,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&package)?, raw);
+        assert_eq!(fs::read(&entries[0].1)?, files[0].1);
+        Ok(())
+    }
+
+    #[test]
     fn stage110_direct_package_copy_avoids_full_intermediate_write() -> Result<()> {
         use sha2::{Digest, Sha256};
         use std::time::Instant;

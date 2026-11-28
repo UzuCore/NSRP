@@ -46,6 +46,7 @@ pub(crate) struct CompressedBktrReader<R> {
     entries: Arc<[Entry]>,
     position: u64,
     mapping_hint: usize,
+    source_next: Option<u64>,
     cached: Option<(usize, Vec<u8>)>,
     compressed_scratch: Vec<u8>,
     profile: Option<CompressedReaderProfile>,
@@ -228,6 +229,7 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
             entries: Arc::clone(&index.entries),
             position: 0,
             mapping_hint: 0,
+            source_next: None,
             cached: None,
             compressed_scratch: Vec::new(),
             profile: std::env::var_os("NSRP_STAGE14_PROFILE").map(|_| CompressedReaderProfile {
@@ -536,6 +538,26 @@ fn expand_lz4_block(src: &[u8], expected: usize) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Each compressed reader owns its source cursor. Reuse it only after a
+/// successful complete read, and discard the hint before any fallible I/O.
+fn read_physical_at<R: Read + Seek>(
+    source: &mut R,
+    next: &mut Option<u64>,
+    absolute: u64,
+    output: &mut [u8],
+) -> io::Result<()> {
+    let end = absolute
+        .checked_add(output.len() as u64)
+        .ok_or_else(|| io::Error::other("compressed BKTR physical read overflow"))?;
+    let contiguous = next.take() == Some(absolute);
+    if !contiguous {
+        source.seek(SeekFrom::Start(absolute))?;
+    }
+    source.read_exact(output)?;
+    *next = Some(end);
+    Ok(())
+}
+
 impl<R: Read + Seek> Read for CompressedBktrReader<R> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         if bytes.is_empty() || self.position >= self.logical_size {
@@ -560,9 +582,17 @@ impl<R: Read + Seek> Read for CompressedBktrReader<R> {
         match entry.compression {
             Compression::Plain => {
                 let started = self.profile.as_ref().map(|_| Instant::now());
-                let physical = self.data_offset + entry.physical_offset + relative;
-                self.source.seek(SeekFrom::Start(physical))?;
-                self.source.read_exact(&mut bytes[..take])?;
+                let physical = self
+                    .data_offset
+                    .checked_add(entry.physical_offset)
+                    .and_then(|v| v.checked_add(relative))
+                    .ok_or_else(|| io::Error::other("compressed BKTR plain offset overflow"))?;
+                read_physical_at(
+                    &mut self.source,
+                    &mut self.source_next,
+                    physical,
+                    &mut bytes[..take],
+                )?;
                 if let (Some(at), Some(p)) = (started, self.profile.as_mut()) {
                     p.plain_io += at.elapsed();
                 }
@@ -577,9 +607,11 @@ impl<R: Read + Seek> Read for CompressedBktrReader<R> {
                     let started = self.profile.as_ref().map(|_| Instant::now());
                     let block = &mut self.compressed_scratch;
                     block.resize(entry.physical_size as usize, 0);
-                    let physical = self.data_offset + entry.physical_offset;
-                    self.source.seek(SeekFrom::Start(physical))?;
-                    self.source.read_exact(block)?;
+                    let physical = self
+                        .data_offset
+                        .checked_add(entry.physical_offset)
+                        .ok_or_else(|| io::Error::other("compressed BKTR block offset overflow"))?;
+                    read_physical_at(&mut self.source, &mut self.source_next, physical, block)?;
                     if let (Some(at), Some(p)) = (started, self.profile.as_mut()) {
                         p.encoded_io += at.elapsed();
                     }
@@ -786,6 +818,69 @@ mod tests {
         assert!(
             CompressedBktrReader::open(std::io::Cursor::new(data), &fs_header, 0xa000).is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stage212_compressed_cursor_reuses_seeks_and_recovers_after_io_error() -> Result<()> {
+        struct Counting {
+            inner: Cursor<Vec<u8>>,
+            seeks: usize,
+            fail: bool,
+        }
+        impl Read for Counting {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.fail) {
+                    return Err(io::Error::other("injected physical read error"));
+                }
+                self.inner.read(output)
+            }
+        }
+        impl Seek for Counting {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.seeks += 1;
+                self.inner.seek(pos)
+            }
+        }
+        let (fs, bytes) = synthetic();
+        let mut reader = CompressedBktrReader::open(
+            Counting {
+                inner: Cursor::new(bytes),
+                seeks: 0,
+                fail: false,
+            },
+            &fs,
+            0xa000,
+        )?;
+        let start = reader.source.seeks;
+        let mut one = [0u8; 1];
+        for expected in b"hel" {
+            reader.read_exact(&mut one)?;
+            assert_eq!(one[0], *expected);
+        }
+        assert_eq!(reader.source.seeks, start + 1);
+        reader.source.fail = true;
+        assert!(reader.read_exact(&mut one).is_err());
+        assert_eq!(reader.source_next, None);
+        assert_eq!(reader.position, 3);
+        reader.read_exact(&mut one)?;
+        assert_eq!(&one, b"l");
+        assert_eq!(reader.source.seeks, start + 2);
+        let mut tail = [0; 5];
+        reader.read_exact(&mut tail)?;
+        assert_eq!(&tail, b"oABCD");
+        let after = reader.source.seeks;
+        reader.seek(SeekFrom::Start(6))?;
+        reader.read_exact(&mut one)?;
+        assert_eq!(&one, b"B");
+        assert_eq!(
+            reader.source.seeks, after,
+            "cached LZ4 read should not seek"
+        );
+        reader.seek(SeekFrom::Start(0))?;
+        let mut full = [0; 9];
+        reader.read_exact(&mut full)?;
+        assert_eq!(&full, b"helloABCD");
         Ok(())
     }
 
