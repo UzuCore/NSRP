@@ -22,7 +22,7 @@ use std::{
     io::{self, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 type CachedCtr = Ctr128BE<Aes128>;
@@ -61,6 +61,50 @@ pub(crate) fn span_index<T>(
 // instead of the former ~8 MiB of physical reader buffers.
 const READ_BUFFER: usize = 256 * 1024;
 
+/// Bind a parsed mapping to the actual source handles, not just lengths.
+/// Modification time detects normal in-place edits; file IDs detect
+/// same-sized path replacement. This is not a cryptographic snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourceStamp {
+    length: u64,
+    modified: SystemTime,
+    identity: (u64, u64),
+}
+
+impl SourceStamp {
+    fn capture(file: &File) -> Result<Self> {
+        let meta = file.metadata()?;
+        #[cfg(windows)]
+        let identity = {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::{
+                Foundation::HANDLE,
+                Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+            };
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            unsafe {
+                GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
+            }
+            (
+                u64::from(info.dwVolumeSerialNumber),
+                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            )
+        };
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(any(windows, unix)))]
+        let identity = (0, 0);
+        Ok(Self {
+            length: meta.len(),
+            modified: meta.modified()?,
+            identity,
+        })
+    }
+}
+
 fn read_buffer_capacity() -> usize {
     // Benchmark-only override for independent source I/O A/B. Unknown
     // values always fall back to the verified production default.
@@ -76,6 +120,9 @@ pub(crate) struct BktrVirtualReader {
     patch: BufReader<File>,
     base_section: NcaSection,
     patch_section: NcaSection,
+    base_key: Option<[u8; 16]>,
+    base_stamp: SourceStamp,
+    patch_stamp: SourceStamp,
     patch_key: [u8; 16],
     relocation: Arc<BktrRelocationTable>,
     crypto: Arc<BktrSectionInfo>,
@@ -97,8 +144,8 @@ pub(crate) struct BktrVirtualReader {
 pub(crate) struct BktrReaderTemplate {
     base_path: PathBuf,
     patch_path: PathBuf,
-    base_size: u64,
-    patch_size: u64,
+    base_stamp: SourceStamp,
+    patch_stamp: SourceStamp,
     base_section: NcaSection,
     patch_section: NcaSection,
     base_key: Option<[u8; 16]>,
@@ -152,11 +199,16 @@ impl BktrVirtualReader {
         let base_cipher = base_key
             .map(|key| make_ctr(&key, &base_section.counter))
             .transpose()?;
+        let base_stamp = SourceStamp::capture(&base)?;
+        let patch_stamp = SourceStamp::capture(&patch)?;
         Ok(Self {
             base: BufReader::with_capacity(read_buffer_capacity(), base),
             patch: BufReader::with_capacity(read_buffer_capacity(), patch),
             base_section,
             patch_section,
+            base_key,
+            base_stamp,
+            patch_stamp,
             patch_key,
             relocation,
             crypto,
@@ -199,8 +251,10 @@ impl BktrVirtualReader {
         }
         let base = File::open(base_path)?;
         let mut patch = File::open(patch_path)?;
-        let base_size = base.metadata()?.len();
-        let patch_size = patch.metadata()?.len();
+        let base_stamp = SourceStamp::capture(&base)?;
+        let patch_stamp = SourceStamp::capture(&patch)?;
+        let base_size = base_stamp.length;
+        let patch_size = patch_stamp.length;
         ensure!(
             base_section
                 .offset
@@ -270,6 +324,11 @@ impl BktrVirtualReader {
                 "BKTR relocation region exceeds its source"
             );
         }
+        ensure!(
+            SourceStamp::capture(&base)? == base_stamp
+                && SourceStamp::capture(&patch)? == patch_stamp,
+            "BKTR source changed while reading indexes"
+        );
         Self::from_validated_parts(
             base,
             patch,
@@ -291,16 +350,20 @@ impl BktrVirtualReader {
         &self,
         base_path: &Path,
         patch_path: &Path,
-        base_key: Option<[u8; 16]>,
     ) -> Result<BktrReaderTemplate> {
+        ensure!(
+            SourceStamp::capture(self.base.get_ref())? == self.base_stamp
+                && SourceStamp::capture(self.patch.get_ref())? == self.patch_stamp,
+            "BKTR source changed before sharing indexes"
+        );
         Ok(BktrReaderTemplate {
             base_path: base_path.to_path_buf(),
             patch_path: patch_path.to_path_buf(),
-            base_size: self.base.get_ref().metadata()?.len(),
-            patch_size: self.patch.get_ref().metadata()?.len(),
+            base_stamp: self.base_stamp.clone(),
+            patch_stamp: self.patch_stamp.clone(),
             base_section: self.base_section.clone(),
             patch_section: self.patch_section.clone(),
-            base_key,
+            base_key: self.base_key,
             patch_key: self.patch_key,
             relocation: Arc::clone(&self.relocation),
             crypto: Arc::clone(&self.crypto),
@@ -327,8 +390,9 @@ impl BktrReaderTemplate {
         // Newly opened handles must still satisfy the previously validated
         // section bounds. Never share file positions across worker handles.
         ensure!(
-            base.metadata()?.len() == self.base_size && patch.metadata()?.len() == self.patch_size,
-            "BKTR source length changed after index validation"
+            SourceStamp::capture(&base)? == self.base_stamp
+                && SourceStamp::capture(&patch)? == self.patch_stamp,
+            "BKTR source identity, size or modification time changed after index validation"
         );
         BktrVirtualReader::from_validated_parts(
             base,
@@ -491,12 +555,11 @@ fn read_at(
 }
 
 fn make_ctr(key: &[u8; 16], counter: &[u8; 16]) -> Result<CachedCtr> {
-    // NCA CTR counter high nibble is retained at byte 8. The low 60 bits
-    // encode the absolute 16-byte block index. StreamCipherSeek then skips
-    // to the corresponding byte offset without re-expanding the AES key.
+    // The prefix occupies exactly the high 64 bits. The low 64 bits
+    // encode the absolute 16-byte block index (Stage254 independent
+    // LibHac reference). Seek skips without re-expanding the AES key.
     let mut iv = *counter;
     iv[8..16].fill(0);
-    iv[8] = counter[7] & 0xf0;
     Ok(CachedCtr::new_from_slices(key, &iv)?)
 }
 
@@ -1014,6 +1077,129 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires independent synthetic Stage252 composite reference"]
+    fn stage253_composite_bktr_compressed_overlay_matches_independent_bytes() -> Result<()> {
+        use crate::ops::native_compressed::CompressedBktrReader;
+        use sha2::{Digest, Sha256};
+        let root = std::env::current_dir()?.join("_qa/stage252_bktr_composite");
+        let base_path = root.join("base.bin");
+        let patch_path = root.join("patch.bin");
+        let fs_header = fs::read(root.join("fs.bin"))?;
+        let expected_raw = fs::read(root.join("raw.bin"))?;
+        let expected = fs::read(root.join("decoded.bin"))?;
+        assert_eq!(
+            hex::encode(Sha256::digest(&expected_raw)),
+            "61929b0bc869b154e1be183a7bf83e381389f59be18fde98acf8b02015149de0"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(&expected)),
+            "a49177a4bdaf1ae0c8b8b465e622a69f7242a8c54fcc8dce344d079e721e8008"
+        );
+        let base = NcaSection {
+            index: 0,
+            offset: 0x4000,
+            size: 350208,
+            encryption_type: 1,
+            counter: [0; 16],
+        };
+        let patch = NcaSection {
+            index: 0,
+            offset: 0x4000,
+            size: 475136,
+            encryption_type: 4,
+            counter: [0; 16],
+        };
+        let key = [0x42; 16];
+        let begin = Instant::now();
+        let mut reader = BktrVirtualReader::open(
+            &base_path,
+            &patch_path,
+            &base,
+            &patch,
+            &fs_header,
+            None,
+            key,
+        )?;
+        assert_eq!(reader.relocation.entries.len(), 1367);
+        assert_eq!(reader.crypto.entries.len(), 2816);
+        let template = reader.shared_template(&base_path, &patch_path)?;
+        let mut actual = Vec::new();
+        reader.read_to_end(&mut actual)?;
+        assert_eq!(actual, expected_raw);
+        let raw_time = begin.elapsed();
+        let begin = Instant::now();
+        let mut compressed = CompressedBktrReader::open_from_verified_bktr(
+            template.open()?,
+            &fs_header,
+            expected_raw.len() as u64,
+        )?;
+        let index = compressed.shared_index();
+        let mut actual = Vec::new();
+        compressed.read_to_end(&mut actual)?;
+        assert_eq!(actual, expected);
+        let decode_time = begin.elapsed();
+        let begin = Instant::now();
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::new();
+            for worker in 0..4 {
+                let template = &template;
+                let index = &index;
+                let expected = &expected;
+                let physical = expected_raw.len() as u64;
+                handles.push(scope.spawn(move || -> Result<()> {
+                    let mut r =
+                        CompressedBktrReader::open_shared(template.open()?, index, physical)?;
+                    let from = expected.len() * worker / 4;
+                    let to = expected.len() * (worker + 1) / 4;
+                    r.seek(SeekFrom::Start(from as u64))?;
+                    let mut output = vec![0; to - from];
+                    r.read_exact(&mut output)?;
+                    assert_eq!(&output, &expected[from..to]);
+                    for i in 0..100 {
+                        let from = (i * 7919 + worker * 167) % (expected.len() - 2048);
+                        r.seek(SeekFrom::Start(from as u64))?;
+                        let mut output = [0u8; 2048];
+                        r.read_exact(&mut output)?;
+                        assert_eq!(&output[..], &expected[from..from + 2048]);
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("composite worker failed"))??;
+            }
+            Ok(())
+        })?;
+        assert!(
+            BktrVirtualReader::open(
+                &base_path,
+                &root.join("patch_bad_boundary.bin"),
+                &base,
+                &patch,
+                &fs_header,
+                None,
+                key
+            )
+            .is_err()
+        );
+        let sparse = fs::read(root.join("fs_sparse.bin"))?;
+        assert!(
+            BktrVirtualReader::open(&base_path, &patch_path, &base, &patch, &sparse, None, key)
+                .is_err()
+        );
+        eprintln!(
+            "STAGE253_COMPOSITE raw={} logical={} relocation=1367 crypto=2816 raw_us={} decode_us={} workers_plus_random_us={}",
+            expected_raw.len(),
+            expected.len(),
+            raw_time.as_micros(),
+            decode_time.as_micros(),
+            begin.elapsed().as_micros()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn virtual_reads_cross_base_patch_and_crypto_boundaries() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let base_path = temp.path().join("base.bin");
@@ -1035,6 +1221,8 @@ mod tests {
             4,
         )?;
         fs::write(&patch_path, encrypted)?;
+        let base_stamp = SourceStamp::capture(&File::open(&base_path)?)?;
+        let patch_stamp = SourceStamp::capture(&File::open(&patch_path)?)?;
         let mut virtual_reader = BktrVirtualReader {
             base: BufReader::new(File::open(&base_path)?),
             patch: BufReader::new(File::open(&patch_path)?),
@@ -1052,6 +1240,9 @@ mod tests {
                 encryption_type: 4,
                 counter: [0u8; 16],
             },
+            base_key: None,
+            base_stamp,
+            patch_stamp,
             patch_key,
             relocation: Arc::new(BktrRelocationTable {
                 virtual_size: 24,
@@ -1111,11 +1302,19 @@ mod tests {
         virtual_reader.read_exact(&mut across)?;
         assert_eq!(&across, b"H12345678I");
         assert!(virtual_reader.seek(SeekFrom::End(1)).is_err());
-        let template = virtual_reader.shared_template(&base_path, &patch_path, None)?;
+        let template = virtual_reader.shared_template(&base_path, &patch_path)?;
         let mut worker = template.open()?;
         let mut independent = Vec::new();
         worker.read_to_end(&mut independent)?;
         assert_eq!(independent, full, "shared BKTR index changed worker output");
+        drop(worker);
+        let replacement = temp.path().join("different-patch.bin");
+        fs::write(&replacement, encrypted)?;
+        let different = virtual_reader.shared_template(&base_path, &replacement)?;
+        assert!(
+            different.open().is_err(),
+            "same-sized different source silently accepted"
+        );
         fs::write(&patch_path, b"short")?;
         assert!(
             template.open().is_err(),

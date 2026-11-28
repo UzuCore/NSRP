@@ -39,6 +39,32 @@ pub struct NcaInfo {
     pub sections: Vec<NcaSection>,
 }
 
+impl NcaInfo {
+    /// A declared NCA3 size may omit outer package alignment, but must
+    /// never extend beyond the caller's bounded source region.
+    pub(crate) fn validate_region_size(&self, region_size: u64) -> Result<()> {
+        ensure!(
+            region_size >= NCA_XTS_HEADER_SIZE as u64,
+            "NCA header exceeds source region"
+        );
+        if &self.decrypted_header[0x200..0x204] == b"NCA3" {
+            let declared = u64::from_le_bytes(self.decrypted_header[0x208..0x210].try_into()?);
+            ensure!(
+                declared == 0 || declared <= region_size,
+                "NCA3 declared content size exceeds source region"
+            );
+        }
+        ensure!(
+            self.sections.iter().all(|s| s
+                .offset
+                .checked_add(s.size)
+                .is_some_and(|end| end <= region_size)),
+            "NCA section exceeds source region"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NczPlan {
     pub original_bytes: Vec<u8>,
@@ -106,6 +132,32 @@ pub fn decrypt_header(encrypted_header: &[u8], keys: &KeySet) -> Result<NcaInfo>
             encryption_type,
             counter,
         });
+    }
+
+    // NCA3 descriptors describe disjoint media-unit extents. Reject
+    // header aliases and overlapping sections before any caller reads
+    // or writes section data. Preserve historical zero-size descriptors,
+    // but a nonzero declaration must cover all section extents.
+    if &header[0x200..0x204] == b"NCA3" {
+        let declared = u64::from_le_bytes(header[0x208..0x210].try_into()?);
+        let mut extents = sections
+            .iter()
+            .map(|s| (s.offset, s.offset + s.size))
+            .collect::<Vec<_>>();
+        extents.sort_unstable();
+        ensure!(
+            extents
+                .first()
+                .is_none_or(|e| e.0 >= NCA_XTS_HEADER_SIZE as u64)
+                && extents.windows(2).all(|w| w[0].1 <= w[1].0),
+            "NCA3 sections overlap or alias the header"
+        );
+        ensure!(
+            declared == 0
+                || (declared >= NCA_XTS_HEADER_SIZE as u64
+                    && extents.last().is_none_or(|e| e.1 <= declared)),
+            "NCA3 section exceeds declared content size"
+        );
     }
 
     Ok(NcaInfo {
@@ -624,6 +676,38 @@ mod tests {
             prod,
             title: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn stage247_nca3_rejects_overlapping_header_and_declared_extents() -> Result<()> {
+        let keys = synthetic_keys();
+        let mut h = vec![0u8; NCA_XTS_HEADER_SIZE];
+        h[0x200..0x204].copy_from_slice(b"NCA3");
+        h[0x208..0x210].copy_from_slice(&0x8000u64.to_le_bytes());
+        let set = |h: &mut [u8], i: usize, from: u32, to: u32| {
+            let at = 0x240 + 0x10 * i;
+            h[at..at + 4].copy_from_slice(&from.to_le_bytes());
+            h[at + 4..at + 8].copy_from_slice(&to.to_le_bytes());
+        };
+        let decode = |h: &[u8]| -> Result<NcaInfo> {
+            let mut encrypted = h.to_vec();
+            nca_xts_transform(&mut encrypted, keys.prod_key("header_key").unwrap(), true)?;
+            decrypt_header(&encrypted, &keys)
+        };
+        set(&mut h, 0, 0x20, 0x30);
+        set(&mut h, 1, 0x30, 0x40);
+        let valid = decode(&h)?;
+        valid.validate_region_size(0x8000)?;
+        assert!(valid.validate_region_size(0x7fff).is_err());
+        set(&mut h, 1, 0x2f, 0x40);
+        assert!(decode(&h).is_err());
+        set(&mut h, 1, 0x30, 0x41);
+        assert!(decode(&h).is_err());
+        set(&mut h, 1, 1, 5);
+        assert!(decode(&h).is_err());
+        set(&mut h, 1, 0, 0);
+        assert!(decode(&h).is_ok());
+        Ok(())
     }
 
     #[test]

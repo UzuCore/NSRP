@@ -19,7 +19,10 @@ use crate::{
         container::{self, ContainerEntry},
         native_bktr::BktrVirtualReader,
         native_compressed::{CompressedBktrReader, validate_standalone_compressed_layout},
-        native_meta::{SectionReader, supports_xts_partition},
+        native_meta::{
+            SectionReader, partitionfs_integrity_required, supports_xts_partition,
+            verify_partitionfs_hashes,
+        },
         native_repack::{IvfcLevel, ivfc_levels, verify_ivfc},
     },
 };
@@ -79,6 +82,7 @@ fn validate_standard_storage(fs: &[u8], section: &NcaSection, header_hash: &[u8]
             && fs[0x1a0..0x200].iter().all(|&b| b == 0),
         "NCA section has unsupported sparse, indirect or metadata storage"
     );
+    partitionfs_integrity_required(fs, header_hash)?;
     if fs[0x178..0x1a0].iter().any(|&b| b != 0) {
         ensure!(
             header_hash == Sha256::digest(fs).as_slice(),
@@ -176,6 +180,7 @@ fn unpack_nca_region_selected(
     let mut header = [0u8; NCA_XTS_HEADER_SIZE];
     file.read_exact(&mut header)?;
     let info = decrypt_header(&header, keys)?;
+    info.validate_region_size(nca_size)?;
     ensure!(!info.sections.is_empty(), "NCA has no filesystem sections");
     // Refuse unsupported mixed sections *before* extracting any files.
     // In update Programs, an ExeFS section often precedes a BKTR RomFS:
@@ -284,6 +289,7 @@ pub fn unpack_patched_nca(
     let mut patch_header = [0u8; NCA_XTS_HEADER_SIZE];
     patch.read_exact(&mut patch_header)?;
     let patch_info = decrypt_header(&patch_header, keys)?;
+    patch_info.validate_region_size(patch_size)?;
     // A complete replacement filesystem is independent of the base.
     if !patch_info
         .sections
@@ -297,6 +303,7 @@ pub fn unpack_patched_nca(
     let mut base_header = [0u8; NCA_XTS_HEADER_SIZE];
     base.read_exact(&mut base_header)?;
     let base_info = decrypt_header(&base_header, keys)?;
+    base_info.validate_region_size(base_size)?;
     let base_romfs = base_info
         .sections
         .iter()
@@ -386,7 +393,7 @@ pub fn unpack_patched_nca(
             let virtual_size = reader.virtual_size();
             // All workers decode the same BKTR mappings. Parse and validate
             // them once, then give each worker independent source handles.
-            let reader_template = reader.shared_template(base_path, patch_path, base_key)?;
+            let reader_template = reader.shared_template(base_path, patch_path)?;
             if fs[0x178..0x1a0].iter().any(|byte| *byte != 0) {
                 // The raw BKTR overlay contains the compressed physical
                 // image. CompressionStorage maps the final IVFC data level
@@ -753,6 +760,11 @@ fn extract_section<R: Read + Seek>(
             let pfs_size = read_u64(fs_header, 0x48)?;
             ensure!(pfs_size >= 16, "PartitionFS is empty");
             check_region(pfs_offset, pfs_size, logical_size)?;
+            // XTS was already verified before its reader was returned.
+            // Plain and CTR use the same complete two-layer hash check.
+            if fs_header[4] != 2 && read_u32(fs_header, 0x2c)? == 2 {
+                verify_partitionfs_hashes(reader, fs_header, logical_size, Some(cancel))?;
+            }
             extract_pfs0(reader, pfs_offset, pfs_size, output, cancel)?
         }
         _ => bail!("NCA filesystem type={fs_type} hash={hash_type} requires fallback"),
@@ -1919,6 +1931,75 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Stage246 independently generated synthetic NCA references"]
+    fn stage249_partitionfs_plain_ctr_xts_match_independent_libhac_and_reject_corruption()
+    -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage246_nca_reference");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let expected_cnmt = fs::read(root.join("fixture.cnmt"))?;
+        let expected_payload = fs::read(root.join("payload.bin"))?;
+        let cancel = AtomicBool::new(false);
+        for (case, hash) in [
+            (
+                "plain",
+                "8518d49fa278331254761944f5e69bfd2a1d47441156bd8104fd583b125dea4b",
+            ),
+            (
+                "ctr",
+                "423cbf0f52b1f31a16d3e7199acdea1a4f6dedbf6b25bd6f266c3a65d5cc4c7e",
+            ),
+            (
+                "xts",
+                "bb2aadae4d165572cef2491b9d2a28b8840ff8c13d32fb938cfa82cff27fd9a4",
+            ),
+        ] {
+            let input = root.join(format!("{case}.nca"));
+            let bytes = fs::read(&input)?;
+            assert_eq!(hex::encode(Sha256::digest(&bytes)), hash);
+            assert_eq!(
+                crate::ops::native_meta::read_cnmt_from_nca_bytes(&bytes, &keys)?,
+                expected_cnmt
+            );
+            let qa = tempfile::tempdir()?;
+            let out = qa.path().join("native");
+            let stats = unpack_nca(&input, &out, &keys, &cancel)?;
+            assert_eq!(stats.pfs0_files, 2);
+            for (name, expected) in [
+                ("fixture.cnmt", &expected_cnmt),
+                ("payload.bin", &expected_payload),
+            ] {
+                assert_eq!(&fs::read(out.join("section0").join(name))?, expected);
+                assert_eq!(
+                    &fs::read(root.join(format!("{case}_hactoolnet")).join(name))?,
+                    expected
+                );
+            }
+            for at in [0x4000usize, 0x4000 + 2560 + 2000] {
+                let mut bad = bytes.clone();
+                bad[at] ^= 0x80;
+                assert!(
+                    crate::ops::native_meta::read_cnmt_from_nca_bytes(&bad, &keys).is_err(),
+                    "{case} at {at:#x}"
+                );
+                let path = qa.path().join("corrupted.nca");
+                fs::write(&path, bad)?;
+                let dest = qa.path().join("bad-output");
+                assert!(unpack_nca(&path, &dest, &keys, &cancel).is_err());
+                assert!(!dest.exists());
+            }
+            assert_eq!(fs::read(input)?, bytes);
+        }
+        assert!(
+            crate::ops::native_meta::read_cnmt_from_nca_bytes(
+                &fs::read(root.join("xts_le_header.nca"))?,
+                &keys
+            )
+            .is_err()
+        );
         Ok(())
     }
 

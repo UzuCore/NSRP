@@ -941,6 +941,16 @@ fn write_direct_merged_xci(
                                     &authenticated.sha256,
                                     keys,
                                     cancel,
+                                )?
+                                || crate::formats::ncz_stream::recover_legacy_counter_with_verified_hash(
+                                    &mut BufReader::new(File::open(&member.path)?),
+                                    member.offset,
+                                    member.encoded_len,
+                                    out,
+                                    start,
+                                    member.decoded_len,
+                                    &authenticated.sha256,
+                                    cancel,
                                 )?,
                             "병합 복원 NCZ CNMT SHA 불일치: {}",
                             member.name

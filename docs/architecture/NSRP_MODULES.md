@@ -88,6 +88,31 @@ as failure even with exit status zero. Independent plaintext RomFS and
 synthetic multi-leaf compression references are not real-game or arbitrary
 encrypted storage compatibility evidence; retain the legacy profiles.
 
+Stage 241-260: independent hacbuild references observe distinct codes for
+an 8 GiB + 512-byte total image and a raw 8 GiB payload. The conservative
+capacity gate remains; 16/32 GiB boundary probes require more free space.
+Public preset extrema and formatting are compared byte-for-byte beyond the
+unsigned signature. NCA3 sections must not overlap each other or the
+header, and declared extents must stay inside the bounded input. Recognized
+plain/CTR/XTS two-layer PartitionFS now shares complete streaming SHA256
+verification, with bounded batches instead of per-block I/O. Descriptor-less
+legacy reads are not authenticated; unsupported layouts retain fallback.
+BKTR worker indexes bind to the validated source file identity, length,
+modification timestamp and key; declared crypto leaf boundaries are checked.
+Sparse/unknown metadata storage is rejected rather than interpreted as a
+plain overlay. A synthetic multi-leaf indirect/CTR-EX/compressed overlay
+revealed an erroneous prefix nibble in the CTR block counter. Independent
+LibHac verified the standard 64-bit prefix / 64-bit block-index convention.
+The common CTR and BKTR cursor now use that standard. Historical NSRP NCZ
+output with the old convention cannot be identified from its table alone:
+only the staged XCI merge and NSZ-to-XCI paths may recover it when an
+independently supplied full SHA256 matches the alternate reconstruction.
+Other old-archive recovery paths and combined rights-header/counter cases
+require additional validation before promoting the default build. Existing
+installed executables and the default compatibility feature selection
+remain untouched. These synthetic checks do not establish retail NCA,
+arbitrary sparse storage or emulator compatibility.
+
 Stage 96-120 hardening: PFS0 readers reject overlapping nonempty payloads;
 writers bound their name tables, honor early cancellation, and sync staged
 files before publication. Program and title patch assembly stream unchanged

@@ -454,6 +454,116 @@ fn crypt_sections_in_place(
     Ok(())
 }
 
+/// Recover old nonstandard NSRP NCZ counter output only when its entire
+/// NCA matches an independently supplied digest. The destination must
+/// be a disposable read/write staging file, not a user source/output.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recover_legacy_counter_with_verified_hash<R: Read + Seek>(
+    encoded: &mut R,
+    encoded_base: u64,
+    encoded_size: u64,
+    stage: &mut std::fs::File,
+    stage_base: u64,
+    decoded_size: u64,
+    expected: &[u8; 32],
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    ensure!(!cancel.load(Ordering::Relaxed), "NCZ recovery cancelled");
+    let header = parse_region_header(encoded, encoded_base, encoded_size)?;
+    ensure!(
+        (NCZ_HEADER_SIZE as u64).checked_add(validated_ncz_body_size(&header.sections)?)
+            == Some(decoded_size),
+        "NCZ recovery size mismatch"
+    );
+    let affected = header
+        .sections
+        .iter()
+        .filter(|s| {
+            matches!(s.crypto_type, ENC_AES_CTR | ENC_AES_CTR_SKIP_LAYER_HASH)
+                && s.crypto_counter[7] & 0xf0 != 0
+        })
+        .collect::<Vec<_>>();
+    if affected.is_empty() {
+        return Ok(false);
+    }
+    let file_size = stage.metadata()?.len();
+    ensure!(
+        stage_base
+            .checked_add(decoded_size)
+            .is_some_and(|end| end <= file_size),
+        "NCZ recovery output outside staging region"
+    );
+    let position = stage.stream_position()?;
+    let result = (|| -> Result<bool> {
+        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut digest = Sha256::new();
+        let mut at = 0u64;
+        let transform = |bytes: &mut [u8], at: u64| -> Result<()> {
+            let end = at + bytes.len() as u64;
+            for s in &affected {
+                let from = at.max(s.offset);
+                let to = end.min(s.offset + s.size);
+                if from < to {
+                    let part = &mut bytes[(from - at) as usize..(to - at) as usize];
+                    crate::crypto::nca_ctr_xcrypt_range(
+                        part,
+                        &s.crypto_key,
+                        &s.crypto_counter,
+                        from,
+                    )?;
+                    crate::crypto::legacy_ncz_ctr_xcrypt_range(
+                        part,
+                        &s.crypto_key,
+                        &s.crypto_counter,
+                        from,
+                    )?;
+                }
+            }
+            Ok(())
+        };
+        // First pass never writes. A wrong digest cannot choose a legacy
+        // variant or damage the standard reconstruction.
+        stage.seek(SeekFrom::Start(stage_base))?;
+        while at < decoded_size {
+            ensure!(!cancel.load(Ordering::Relaxed), "NCZ recovery cancelled");
+            let count = (decoded_size - at).min(buffer.len() as u64) as usize;
+            stage.read_exact(&mut buffer[..count])?;
+            transform(&mut buffer[..count], at)?;
+            digest.update(&buffer[..count]);
+            at += count as u64;
+        }
+        if digest.finalize().as_slice() != expected {
+            return Ok(false);
+        }
+        at = 0;
+        let mut written_digest = Sha256::new();
+        while at < decoded_size {
+            ensure!(!cancel.load(Ordering::Relaxed), "NCZ recovery cancelled");
+            let count = (decoded_size - at).min(buffer.len() as u64) as usize;
+            let absolute = stage_base + at;
+            stage.seek(SeekFrom::Start(absolute))?;
+            stage.read_exact(&mut buffer[..count])?;
+            transform(&mut buffer[..count], at)?;
+            written_digest.update(&buffer[..count]);
+            if affected
+                .iter()
+                .any(|s| at < s.offset + s.size && s.offset < at + count as u64)
+            {
+                stage.seek(SeekFrom::Start(absolute))?;
+                stage.write_all(&buffer[..count])?;
+            }
+            at += count as u64;
+        }
+        ensure!(
+            written_digest.finalize().as_slice() == expected,
+            "NCZ recovery stage changed before verified write"
+        );
+        Ok(true)
+    })();
+    stage.seek(SeekFrom::Start(position))?;
+    result
+}
+
 fn write_stream_body<R, W, F>(
     reader: &mut R,
     nca_base: u64,
@@ -816,6 +926,109 @@ mod stage14_tests {
             .is_err(),
             "truncated NCZBLOCK accepted"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires independently generated Stage254 synthetic NCA/NCZ references"]
+    fn stage257_standard_ncz_and_hash_verified_legacy_counter_recovery() -> Result<()> {
+        use crate::{keys::KeySet, ops::native_meta::read_cnmt_from_nca_bytes};
+        use std::{fs, io::Cursor};
+        let root = std::env::current_dir()?.join("_qa/stage254_ctr_reference");
+        let correct = fs::read(root.join("standard.nca"))?;
+        let expected: [u8; 32] = Sha256::digest(&correct).into();
+        assert_eq!(
+            hex::encode(expected),
+            "08b3b76ba38025013246c90e9a04f69d9d6df75fd325f6d4acdf98087d04870b"
+        );
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let cnmt = fs::read(
+            root.parent()
+                .unwrap()
+                .join("stage246_nca_reference/fixture.cnmt"),
+        )?;
+        assert_eq!(read_cnmt_from_nca_bytes(&correct, &keys)?, cnmt);
+        assert!(
+            read_cnmt_from_nca_bytes(&fs::read(root.join("legacy_nibble.nca"))?, &keys).is_err()
+        );
+        let cancel = AtomicBool::new(false);
+        let standard = fs::read(root.join("standard.ncz"))?;
+        assert_eq!(crate::formats::ncz::decompress_to_nca(&standard)?, correct);
+        let mut streamed = Vec::new();
+        decompress_ncz_region_to_nca(
+            &mut Cursor::new(&standard),
+            0,
+            standard.len() as u64,
+            &mut streamed,
+            &cancel,
+            |_, _| {},
+        )?;
+        assert_eq!(streamed, correct);
+        let legacy = fs::read(root.join("legacy_archive.ncz"))?;
+        let mut stage = tempfile::tempfile()?;
+        let prefix = b"unchanged prefix";
+        stage.write_all(prefix)?;
+        decompress_ncz_region_to_nca(
+            &mut Cursor::new(&legacy),
+            0,
+            legacy.len() as u64,
+            &mut stage,
+            &cancel,
+            |_, _| {},
+        )?;
+        let end = stage.stream_position()?;
+        stage.write_all(b"unchanged suffix")?;
+        stage.seek(SeekFrom::Start(end))?;
+        let read_stage = |stage: &mut std::fs::File| -> Result<Vec<u8>> {
+            stage.seek(SeekFrom::Start(0))?;
+            let mut b = Vec::new();
+            stage.read_to_end(&mut b)?;
+            stage.seek(SeekFrom::Start(end))?;
+            Ok(b)
+        };
+        let before = read_stage(&mut stage)?;
+        assert_ne!(&before[prefix.len()..end as usize], &correct[..]);
+        assert!(!recover_legacy_counter_with_verified_hash(
+            &mut Cursor::new(&legacy),
+            0,
+            legacy.len() as u64,
+            &mut stage,
+            prefix.len() as u64,
+            correct.len() as u64,
+            &[0; 32],
+            &cancel
+        )?);
+        assert_eq!(read_stage(&mut stage)?, before);
+        assert!(
+            recover_legacy_counter_with_verified_hash(
+                &mut Cursor::new(&legacy),
+                0,
+                legacy.len() as u64,
+                &mut stage,
+                prefix.len() as u64,
+                correct.len() as u64,
+                &expected,
+                &AtomicBool::new(true)
+            )
+            .is_err()
+        );
+        assert_eq!(read_stage(&mut stage)?, before);
+        assert!(recover_legacy_counter_with_verified_hash(
+            &mut Cursor::new(&legacy),
+            0,
+            legacy.len() as u64,
+            &mut stage,
+            prefix.len() as u64,
+            correct.len() as u64,
+            &expected,
+            &cancel
+        )?);
+        assert_eq!(stage.stream_position()?, end);
+        let after = read_stage(&mut stage)?;
+        assert_eq!(&after[..prefix.len()], prefix);
+        assert_eq!(&after[prefix.len()..end as usize], &correct[..]);
+        assert_eq!(&after[end as usize..], b"unchanged suffix");
+        assert_eq!(fs::read(root.join("legacy_archive.ncz"))?, legacy);
         Ok(())
     }
 

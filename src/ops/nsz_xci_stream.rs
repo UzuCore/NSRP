@@ -322,20 +322,33 @@ pub(crate) fn try_streamed_nsz_to_xci(
                     if hash_region(staged, start, entry.decoded_len, cancel)? != expected.sha256 {
                         // Authenticate the entire legacy retail-header hash
                         // without writing it into the bootable NCA payload.
-                        ensure!(
-                            validate_legacy_ticketless_nca_region_for_hash(
-                                staged,
-                                start,
-                                entry.decoded_len,
-                                &expected.title_id,
-                                &expected.sha256,
-                                keys,
-                                cancel,
-                            )?,
-                            "Streamed NCZ CNMT SHA mismatch: {}",
-                            entry.name
-                        );
-                        legacy_verified += 1;
+                        let legacy_header = validate_legacy_ticketless_nca_region_for_hash(
+                            staged,
+                            start,
+                            entry.decoded_len,
+                            &expected.title_id,
+                            &expected.sha256,
+                            keys,
+                            cancel,
+                        )?;
+                        if legacy_header {
+                            legacy_verified += 1;
+                        } else {
+                            ensure!(
+                                crate::formats::ncz_stream::recover_legacy_counter_with_verified_hash(
+                                    &mut input_reader,
+                                    entry.offset,
+                                    entry.encoded_len,
+                                    out,
+                                    start,
+                                    entry.decoded_len,
+                                    &expected.sha256,
+                                    cancel,
+                                )?,
+                                "Streamed NCZ CNMT SHA mismatch: {}",
+                                entry.name
+                            );
+                        }
                     }
                     verified += 1;
                 }

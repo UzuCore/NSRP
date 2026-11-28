@@ -102,6 +102,10 @@ pub fn verify_patch_metadata_integrity<R: Read + Seek>(
     key: &[u8; 16],
 ) -> Result<bool> {
     ensure!(fs.len() == 0x200, "BKTR metadata FS header truncated");
+    ensure!(
+        fs[0x148..0x178].iter().all(|&b| b == 0) && fs[0x1d0..0x200].iter().all(|&b| b == 0),
+        "BKTR sparse or unrecognized storage extension is unsupported"
+    );
     let trailer = &fs[0x1a0..0x1d0];
     if fs[5] == 0 && trailer.iter().all(|&byte| byte == 0) {
         return Ok(false);
@@ -496,7 +500,7 @@ pub fn collect_from_reader<R: Read + Seek>(
     // BucketTree stores its entries in physical, ascending order. Sorting
     // untrusted records can hide swapped or damaged encryption leaves and
     // select the wrong CTR-EX generation for a patched physical span.
-    let entries = parse_entry_storage(&entry_storage, entry_count)?;
+    let entries = parse_entry_storage(&entry_storage, entry_count, bktr_offset)?;
     if entries.first().map(|entry| entry.offset) != Some(0) {
         bail!("BKTR 첫 entry가 0에서 시작하지 않습니다");
     }
@@ -532,10 +536,22 @@ pub fn aes_ctr_ex_counter(secure_value: u32, generation: u32) -> [u8; 16] {
     counter
 }
 
-fn parse_entry_storage(data: &[u8], total_entry_count: usize) -> Result<Vec<AesCtrExEntry>> {
+fn parse_entry_storage(
+    data: &[u8],
+    total_entry_count: usize,
+    physical_end: u64,
+) -> Result<Vec<AesCtrExEntry>> {
     let set_count = entry_set_count(total_entry_count)?;
     let max_per_node = entry_count_per_node();
     let mut entries = Vec::with_capacity(total_entry_count);
+    // Legacy fixtures and some older indexes omit all leaf end fields.
+    // Once any boundary is declared, however, every leaf must agree
+    // with adjacent spans and with the physical patch-data limit.
+    let declared = (0..set_count).any(|i| {
+        data.get(i * NODE_SIZE + 8..i * NODE_SIZE + 16)
+            .is_some_and(|raw| raw.iter().any(|&b| b != 0))
+    });
+    let mut previous_end = 0u64;
     for set_index in 0..set_count {
         let set_offset = set_index
             .checked_mul(NODE_SIZE)
@@ -554,6 +570,13 @@ fn parse_entry_storage(data: &[u8], total_entry_count: usize) -> Result<Vec<AesC
         {
             bail!("BKTR entry set count 범위 오류: {node_count}");
         }
+        let leaf_end = LittleEndian::read_u64(&header[8..16]);
+        if declared {
+            ensure!(
+                leaf_end > previous_end && leaf_end <= physical_end,
+                "BKTR crypto leaf end exceeds physical bounds"
+            );
+        }
         let entry_base = set_offset + NODE_HEADER_SIZE;
         for local_index in 0..node_count as usize {
             let offset = entry_base + local_index * ENTRY_SIZE;
@@ -563,6 +586,13 @@ fn parse_entry_storage(data: &[u8], total_entry_count: usize) -> Result<Vec<AesC
             let virtual_offset = LittleEndian::read_i64(&raw[0..8]);
             if virtual_offset < 0 {
                 bail!("BKTR entry offset이 음수입니다");
+            }
+            if declared {
+                ensure!(
+                    (virtual_offset as u64) < leaf_end
+                        && (local_index != 0 || virtual_offset as u64 == previous_end),
+                    "BKTR crypto leaf boundary is discontinuous"
+                );
             }
             let encrypted = match raw[8] {
                 0 => true,
@@ -576,7 +606,12 @@ fn parse_entry_storage(data: &[u8], total_entry_count: usize) -> Result<Vec<AesC
                 generation,
             });
         }
+        previous_end = leaf_end;
     }
+    ensure!(
+        !declared || previous_end == physical_end,
+        "BKTR crypto leaves do not cover the physical patch"
+    );
     if entries.len() != total_entry_count {
         bail!(
             "BKTR entry count 불일치: {} != {total_entry_count}",

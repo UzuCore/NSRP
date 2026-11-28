@@ -67,6 +67,8 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
     let mut header = [0u8; NCA_XTS_HEADER_SIZE];
     file.read_exact(&mut header)?;
     let info = decrypt_header(&header, keys)?;
+    info.validate_region_size(nca_size)?;
+    let mut found = None;
     for section in &info.sections {
         if section
             .offset
@@ -82,9 +84,18 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
         let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
         // Plain CTR cannot interpret sparse/compressed storage or skip-layer
         // hash encryption. Keep those on their explicit compatibility path.
-        if fs[0x100..0x140].iter().any(|b| *b != 0) || fs[0x148..0x1d0].iter().any(|b| *b != 0) {
+        if fs[5] != 0
+            || fs[0x100..0x140].iter().any(|b| *b != 0)
+            || fs[0x148..0x200].iter().any(|b| *b != 0)
+        {
             continue;
         }
+        if !matches!((fs[2], fs[3]), (1, 2) | (0, 0)) {
+            continue;
+        }
+        let hash_at = 0x280 + section.index * 32;
+        let header_hash = &info.decrypted_header[hash_at..hash_at + 32];
+        let authenticated = partitionfs_integrity_required(fs, header_hash)?;
         let mut plaintext = match section.encryption_type {
             1 => SectionReader::new(&mut *file, nca_offset, section, None),
             3 => SectionReader::new(
@@ -98,6 +109,9 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
             )?,
             _ => continue,
         };
+        if authenticated && section.encryption_type != 2 {
+            verify_partitionfs_hashes(&mut plaintext, fs, section.size, None)?;
+        }
         let declared_offset = u64::from_le_bytes(fs[0x40..0x48].try_into()?);
         let declared_size = u64::from_le_bytes(fs[0x48..0x50].try_into()?);
         let mut regions = [
@@ -122,8 +136,12 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
             if pfs_size < 16 {
                 continue;
             }
-            let Ok(pfs) = Pfs0Index::parse_reader(&mut plaintext, pfs_base, pfs_size) else {
-                continue;
+            let pfs = match Pfs0Index::parse_reader(&mut plaintext, pfs_base, pfs_size) {
+                Ok(index) => index,
+                Err(error) if authenticated => {
+                    return Err(error).context("Authenticated PartitionFS index is invalid");
+                }
+                Err(_) => continue,
             };
             let mut candidates = pfs
                 .entries
@@ -146,10 +164,12 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
             plaintext.seek(SeekFrom::Start(data_start))?;
             let mut payload = vec![0u8; entry.size as usize];
             plaintext.read_exact(&mut payload)?;
-            return Ok(payload);
+            ensure!(found.is_none(), "Ambiguous CNMT across NCA sections");
+            found = Some(payload);
+            break;
         }
     }
-    bail!("No supported CNMT PartitionFS section was found")
+    found.context("No supported CNMT PartitionFS section was found")
 }
 
 pub(crate) struct SectionReader<'a, R: Read + Seek> {
@@ -227,69 +247,112 @@ impl<'a, R: Read + Seek> SectionReader<'a, R> {
             cached_sector: None,
             sector: [0; 0x200],
         }));
-        reader.verify_xts_hashes(fs, cancel)?;
+        verify_partitionfs_hashes(&mut reader, fs, section.size, cancel)?;
         reader.position = 0;
         Ok(reader)
     }
+}
 
-    fn verify_xts_hashes(&mut self, fs: &[u8], cancel: Option<&AtomicBool>) -> Result<()> {
-        let check = || -> Result<()> {
-            ensure!(
-                !cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
-                "operation cancelled"
-            );
-            Ok(())
-        };
-        check()?;
-        let read64 = |at| -> Result<u64> { Ok(u64::from_le_bytes(fs[at..at + 8].try_into()?)) };
-        let block = u32::from_le_bytes(fs[0x28..0x2c].try_into()?) as u64;
-        let hash_at = read64(0x30)?;
-        let hash_len = read64(0x38)?;
-        let data_at = read64(0x40)?;
-        let data_len = read64(0x48)?;
-        ensure!(
-            block.is_power_of_two()
-                && (0x200..=0x100000).contains(&block)
-                && (32..=16 * 1024 * 1024).contains(&hash_len)
-                && data_len >= 16
-                && hash_at
-                    .checked_add(hash_len)
-                    .is_some_and(|end| end <= data_at)
-                && data_at
-                    .checked_add(data_len)
-                    .is_some_and(|end| end <= self.section.size)
-                && data_len
-                    .div_ceil(block)
-                    .checked_mul(32)
-                    .is_some_and(|n| n <= hash_len),
-            "XTS PartitionFS hash geometry is unsupported"
-        );
-        let mut hashes = vec![0; hash_len as usize];
-        self.seek(SeekFrom::Start(hash_at))?;
-        self.read_exact(&mut hashes)?;
-        ensure!(
-            Sha256::digest(&hashes)[..] == fs[8..40],
-            "XTS PartitionFS master digest mismatch"
-        );
-        self.seek(SeekFrom::Start(data_at))?;
-        let mut buffer = vec![0; block as usize];
-        let mut left = data_len;
-        for hash in hashes.as_chunks::<32>().0 {
-            if left == 0 {
-                break;
-            }
-            check()?;
-            let count = left.min(block) as usize;
-            self.read_exact(&mut buffer[..count])?;
-            ensure!(
-                Sha256::digest(&buffer[..count])[..] == *hash,
-                "XTS PartitionFS data digest mismatch"
-            );
-            left -= count as u64;
-        }
-        ensure!(left == 0, "XTS PartitionFS hash coverage incomplete");
-        Ok(())
+/// Return true for a recognized two-layer SHA256 PartitionFS. Historical
+/// descriptors with no integrity fields at all are not authenticated; keep
+/// that narrow compatibility route but never treat partially specified
+/// integrity data as a legacy descriptor.
+pub(crate) fn partitionfs_integrity_required(fs: &[u8], header_hash: &[u8]) -> Result<bool> {
+    ensure!(
+        fs.len() == 0x200 && header_hash.len() == 32,
+        "Invalid filesystem header geometry"
+    );
+    if (fs[2], fs[3]) != (1, 2) {
+        return Ok(false);
     }
+    let layers = u32::from_le_bytes(fs[0x2c..0x30].try_into()?);
+    if header_hash.iter().any(|&b| b != 0) {
+        ensure!(
+            header_hash == Sha256::digest(fs).as_slice(),
+            "PartitionFS filesystem header digest mismatch"
+        );
+    }
+    if layers == 0 && fs[8..0x40].iter().all(|&b| b == 0) {
+        return Ok(false);
+    }
+    ensure!(
+        layers == 2 && header_hash.iter().any(|&b| b != 0),
+        "Unsupported or incomplete PartitionFS integrity hierarchy"
+    );
+    Ok(true)
+}
+
+pub(crate) fn verify_partitionfs_hashes<R: Read + Seek>(
+    reader: &mut R,
+    fs: &[u8],
+    section_size: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    let check = || -> Result<()> {
+        ensure!(
+            !cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
+            "operation cancelled"
+        );
+        Ok(())
+    };
+    check()?;
+    let read64 = |at| -> Result<u64> { Ok(u64::from_le_bytes(fs[at..at + 8].try_into()?)) };
+    let block = u32::from_le_bytes(fs[0x28..0x2c].try_into()?) as u64;
+    let hash_at = read64(0x30)?;
+    let hash_len = read64(0x38)?;
+    let data_at = read64(0x40)?;
+    let data_len = read64(0x48)?;
+    ensure!(
+        block.is_power_of_two()
+            && (0x200..=0x100000).contains(&block)
+            && (32..=16 * 1024 * 1024).contains(&hash_len)
+            && data_len >= 16
+            && hash_at
+                .checked_add(hash_len)
+                .is_some_and(|end| end <= data_at)
+            && data_at
+                .checked_add(data_len)
+                .is_some_and(|end| end <= section_size)
+            && data_len
+                .div_ceil(block)
+                .checked_mul(32)
+                .is_some_and(|n| n <= hash_len),
+        "PartitionFS hash geometry is unsupported"
+    );
+    let mut hashes = vec![0; hash_len as usize];
+    reader.seek(SeekFrom::Start(hash_at))?;
+    reader.read_exact(&mut hashes)?;
+    ensure!(
+        Sha256::digest(&hashes)[..] == fs[8..40],
+        "PartitionFS master digest mismatch"
+    );
+    reader.seek(SeekFrom::Start(data_at))?;
+    // Read complete batches of hash blocks instead of reopening the CTR
+    // cipher or seeking the backing reader for each tiny hash block.
+    // The last partial block retains exactly its declared byte count.
+    let block = block as usize;
+    let mut buffer = vec![0; (1024 * 1024 / block).max(1) * block];
+    let mut left = data_len;
+    let hashes = hashes.as_chunks::<32>().0;
+    let mut hash_index = 0;
+    while left > 0 {
+        check()?;
+        let count = left.min(buffer.len() as u64) as usize;
+        reader.read_exact(&mut buffer[..count])?;
+        for chunk in buffer[..count].chunks(block) {
+            check()?;
+            let hash = hashes
+                .get(hash_index)
+                .context("PartitionFS hash coverage incomplete")?;
+            ensure!(
+                Sha256::digest(chunk)[..] == *hash,
+                "PartitionFS data digest mismatch"
+            );
+            hash_index += 1;
+        }
+        left -= count as u64;
+    }
+    Ok(())
 }
 
 impl<R: Read + Seek> Read for SectionReader<'_, R> {
@@ -399,6 +462,67 @@ mod tests {
         formats::pfs0::build_from_paths,
     };
     use std::{collections::HashMap, fs};
+
+    #[test]
+    fn stage250_partitionfs_batched_verification_checks_every_hash_and_cancel() -> Result<()> {
+        const BLOCK: usize = 0x200;
+        let data = (0..(2 * 1024 * 1024 + 13))
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        let hashes = data
+            .chunks(BLOCK)
+            .flat_map(|chunk| Sha256::digest(chunk).to_vec())
+            .collect::<Vec<_>>();
+        let mut bytes = hashes.clone();
+        bytes.extend_from_slice(&data);
+        let mut fs = [0u8; 0x200];
+        fs[2..6].copy_from_slice(&[1, 2, 1, 0]);
+        fs[8..40].copy_from_slice(&Sha256::digest(&hashes));
+        fs[0x28..0x2c].copy_from_slice(&(BLOCK as u32).to_le_bytes());
+        fs[0x2c..0x30].copy_from_slice(&2u32.to_le_bytes());
+        fs[0x38..0x40].copy_from_slice(&(hashes.len() as u64).to_le_bytes());
+        fs[0x40..0x48].copy_from_slice(&(hashes.len() as u64).to_le_bytes());
+        fs[0x48..0x50].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        let digest = Sha256::digest(fs);
+        assert!(partitionfs_integrity_required(&fs, &digest)?);
+        assert!(partitionfs_integrity_required(&fs, &[0; 32]).is_err());
+        let mut corrupt_header = fs;
+        corrupt_header[0x2c] = 0;
+        assert!(
+            partitionfs_integrity_required(&corrupt_header, &Sha256::digest(corrupt_header))
+                .is_err()
+        );
+        struct Counted {
+            cursor: Cursor<Vec<u8>>,
+            reads: usize,
+        }
+        impl Read for Counted {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                self.cursor.read(out)
+            }
+        }
+        impl Seek for Counted {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.cursor.seek(pos)
+            }
+        }
+        let mut source = Counted {
+            cursor: Cursor::new(bytes.clone()),
+            reads: 0,
+        };
+        let size = bytes.len() as u64;
+        verify_partitionfs_hashes(&mut source, &fs, size, None)?;
+        assert_eq!(source.reads, 4, "hash table plus three batched data reads");
+        for offset in [0, hashes.len(), bytes.len() - 1] {
+            let mut bad = bytes.clone();
+            bad[offset] ^= 1;
+            assert!(verify_partitionfs_hashes(&mut Cursor::new(bad), &fs, size, None).is_err());
+        }
+        let cancel = AtomicBool::new(true);
+        assert!(verify_partitionfs_hashes(&mut source, &fs, size, Some(&cancel)).is_err());
+        Ok(())
+    }
 
     fn verify_native_cnmt_with_pfs_offset(pfs_offset: usize, rights_managed: bool) -> Result<()> {
         let work = tempfile::tempdir()?;

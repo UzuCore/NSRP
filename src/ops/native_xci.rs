@@ -1318,6 +1318,86 @@ mod tests {
     }
 
     #[test]
+    fn stage244_public_preset_edge_values_match_independent_hacbuild() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let default = std::str::from_utf8(GAME_INFO_PRESET)?;
+        let name = "00000000000000000000000000000001.nca";
+        let payload = (0..=255u8).chain(0..=255u8).chain([1]).collect::<Vec<_>>();
+        let work = temp.path().join("work");
+        for part in ["update", "normal", "secure"] {
+            fs::create_dir_all(work.join(part))?;
+        }
+        let source = work.join("secure").join(name);
+        fs::write(&source, &payload)?;
+        let hash_field = default
+            .lines()
+            .find_map(|line| line.strip_prefix("InitialDataHash="))
+            .context("preset hash missing")?;
+        let cases = [
+            (
+                "max_package",
+                default.replace("10492310773436918493", "18446744073709551615"),
+                "8d946871fe5c0a5424217428a8e3ff2589abfe840c35649d7b065ec0b03b25d5",
+            ),
+            (
+                "leading_zero_package",
+                default.replace("10492310773436918493", "000123456789"),
+                "8477a9fdd5d888827b99516de17c7b7733e57fb74e29e2fbf060dc5cd9d83b31",
+            ),
+            (
+                "lower_hash",
+                default.replace(hash_field, &hash_field.to_ascii_lowercase()),
+                "d40a9ff016d673541cb92e3e49ac9dad24110531e76c1f27410be527988dd140",
+            ),
+            (
+                "zero_hash",
+                default.replace(hash_field, &["00"; 32].join("-")),
+                "fb0c141c1cc210a53cc25b852fbacc4989e337c4c68ec255b9e78905ba401405",
+            ),
+        ];
+        let entries = vec![(name.to_owned(), payload.len() as u64)];
+        let sources = vec![XciSource {
+            name: name.into(),
+            path: source.clone(),
+            offset: 0,
+            length: payload.len() as u64,
+        }];
+        let cancel = AtomicBool::new(false);
+        for (case, ini, expected) in cases {
+            let ini = ini.as_bytes();
+            let staged = temp.path().join(format!("{case}-staged.xci"));
+            build_verified_xci(&staged, &work, ini, &cancel)?;
+            assert_eq!(
+                hex::encode(Sha256::digest(&fs::read(staged)?[0x100..])),
+                expected
+            );
+            let direct = temp.path().join(format!("{case}-direct.xci"));
+            build_default_xci_from_sources(&direct, &sources, ini, &cancel)?;
+            assert_eq!(
+                hex::encode(Sha256::digest(&fs::read(direct)?[0x100..])),
+                expected
+            );
+            let virtual_path = temp.path().join(format!("{case}-virtual.xci"));
+            build_default_xci_from_virtual_sources(
+                &virtual_path,
+                &entries,
+                ini,
+                &cancel,
+                |_, out| {
+                    out.write_all(&payload)?;
+                    Ok(())
+                },
+            )?;
+            assert_eq!(
+                hex::encode(Sha256::digest(&fs::read(virtual_path)?[0x100..])),
+                expected
+            );
+        }
+        assert_eq!(fs::read(source)?, payload);
+        Ok(())
+    }
+
+    #[test]
     fn stage184_preset_rejects_unverified_or_malformed_fields() -> Result<()> {
         let default = std::str::from_utf8(GAME_INFO_PRESET)?;
         let entries = vec![("test.nca".to_owned(), 513)];
