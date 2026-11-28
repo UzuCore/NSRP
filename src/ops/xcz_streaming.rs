@@ -10,6 +10,7 @@ use crate::{
         ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz},
     },
     keys::KeySet,
+    ops::ncz_integrity::{ExpectedNcas, NczVerification, verify_decoded_ncz},
 };
 use anyhow::{Context, Result, bail};
 use byteorder::{LittleEndian, WriteBytesExt};
@@ -71,6 +72,7 @@ pub(super) fn transform_xci_streamed(
     input: &Path,
     output: &Path,
     mut compress: Option<(&mut KeySet, &XczOptions)>,
+    verification: Option<(&ExpectedNcas, Option<&KeySet>)>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
@@ -288,7 +290,8 @@ pub(super) fn transform_xci_streamed(
                         } else if compress.is_none()
                             && entry.name.to_ascii_lowercase().ends_with(".ncz")
                         {
-                            decompress_ncz_region_to_nca(
+                            let start = out.stream_position()?;
+                            let decoded = decompress_ncz_region_to_nca(
                                 &mut source,
                                 file_abs,
                                 entry.size,
@@ -308,6 +311,28 @@ pub(super) fn transform_xci_streamed(
                                     progress((overall / payload as f32) * 0.95);
                                 },
                             )?;
+                            if let Some((expected, keys)) = verification
+                                && let Some(record) =
+                                    expected.get(&names[entry_index].to_ascii_lowercase())
+                            {
+                                let result = verify_decoded_ncz(
+                                    &mut source,
+                                    file_abs,
+                                    entry.size,
+                                    out,
+                                    start,
+                                    decoded,
+                                    record,
+                                    keys,
+                                    cancel,
+                                )?;
+                                if result != NczVerification::Exact {
+                                    log(format!(
+                                        "Verified historical NCZ: {} ({result:?})",
+                                        entry.name
+                                    ));
+                                }
+                            }
                             stats.ncz_count += 1;
                             log(format!("NCZ 해제: {}", entry.name));
                         } else {
@@ -419,6 +444,7 @@ mod tests {
             &input,
             &compressed,
             Some((&mut keys, &XczOptions::default())),
+            None,
             &cancel,
             &mut |_| {},
             &mut |_| {},
@@ -430,6 +456,7 @@ mod tests {
         let stats = transform_xci_streamed(
             &compressed,
             &restored,
+            None,
             None,
             &cancel,
             &mut |_| {},

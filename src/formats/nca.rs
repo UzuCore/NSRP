@@ -342,45 +342,89 @@ pub fn validate_legacy_ticketless_nca_region_for_hash(
     keys: &KeySet,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<bool> {
-    use std::sync::atomic::Ordering;
-    if size < NCA_XTS_HEADER_SIZE as u64 {
-        return Ok(false);
-    }
-    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
     let mut reader = BufReader::with_capacity(1024 * 1024, File::open(path)?);
-    reader.seek(SeekFrom::Start(offset))?;
-    let mut original_header = vec![0u8; NCA_XTS_HEADER_SIZE];
-    reader.read_exact(&mut original_header)?;
-    let info = decrypt_header(&original_header, keys)?;
-    if info.rights_id.iter().any(|&byte| byte != 0) {
-        return Ok(false);
-    }
-    let candidates = legacy_retail_header_candidates(&info, title_id, keys, false)?;
-    if candidates.is_empty() {
-        return Ok(false);
-    }
-    let mut hashes = candidates
-        .iter()
-        .map(|candidate| {
-            let mut hasher = Sha256::new();
-            hasher.update(candidate);
-            hasher
-        })
-        .collect::<Vec<_>>();
-    let mut remaining = size - NCA_XTS_HEADER_SIZE as u64;
-    let mut buf = vec![0u8; 1024 * 1024];
-    while remaining > 0 {
-        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-        let count = remaining.min(buf.len() as u64) as usize;
-        reader.read_exact(&mut buf[..count])?;
-        for hasher in &mut hashes {
-            hasher.update(&buf[..count]);
+    validate_legacy_ticketless_nca_reader_for_hash(
+        &mut reader,
+        offset,
+        size,
+        title_id,
+        expected_hash,
+        keys,
+        cancel,
+    )
+}
+
+/// Read-only hash comparison for private staged files. Preserve the
+/// caller's cursor and never rewrite a source header.
+pub(crate) fn validate_legacy_ticketless_nca_reader_for_hash<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    size: u64,
+    title_id: &str,
+    expected_hash: &[u8; 32],
+    keys: &KeySet,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<bool> {
+    use std::sync::atomic::Ordering;
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let position = reader.stream_position()?;
+    let result = (|| -> Result<bool> {
+        let candidates = legacy_hash_headers(reader, offset, size, title_id, keys)?;
+        if candidates.is_empty() {
+            return Ok(false);
         }
-        remaining -= count as u64;
+        let mut hashes = candidates
+            .iter()
+            .map(|candidate| {
+                let mut hasher = Sha256::new();
+                hasher.update(candidate);
+                hasher
+            })
+            .collect::<Vec<_>>();
+        reader.seek(SeekFrom::Start(
+            offset
+                .checked_add(NCA_XTS_HEADER_SIZE as u64)
+                .context("NCA offset overflow")?,
+        ))?;
+        let mut remaining = size - NCA_XTS_HEADER_SIZE as u64;
+        let mut buf = vec![0u8; 1024 * 1024];
+        while remaining > 0 {
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            let count = remaining.min(buf.len() as u64) as usize;
+            reader.read_exact(&mut buf[..count])?;
+            for hasher in &mut hashes {
+                hasher.update(&buf[..count]);
+            }
+            remaining -= count as u64;
+        }
+        Ok(hashes
+            .into_iter()
+            .any(|h| h.finalize().as_slice() == expected_hash))
+    })();
+    reader.seek(SeekFrom::Start(position))?;
+    result
+}
+
+/// Candidate historical headers for hash comparison only. The returned
+/// bytes are not a license to publish a modified rights header.
+pub(crate) fn legacy_hash_headers<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    size: u64,
+    title_id: &str,
+    keys: &KeySet,
+) -> Result<Vec<Vec<u8>>> {
+    if size < NCA_XTS_HEADER_SIZE as u64 {
+        return Ok(Vec::new());
     }
-    Ok(hashes
-        .into_iter()
-        .any(|hasher| hasher.finalize().as_slice() == expected_hash))
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut original = vec![0u8; NCA_XTS_HEADER_SIZE];
+    reader.read_exact(&mut original)?;
+    let info = decrypt_header(&original, keys)?;
+    if info.rights_id.iter().any(|&b| b != 0) {
+        return Ok(Vec::new());
+    }
+    legacy_retail_header_candidates(&info, title_id, keys, false)
 }
 
 fn legacy_retail_header_candidates(

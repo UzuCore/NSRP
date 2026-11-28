@@ -11,20 +11,18 @@ use crate::{
             self, CnmtContent, CnmtInfo, ContentMetaType, base_title_id, discover_game_metadata,
             get_title_from_control_nca, parse_nacp_title, resolve_content_entry,
         },
-        compress::{
-            CompressOptions, compress_nsp, decompress_nsz, repair_legacy_container_headers,
-            repair_legacy_nsp_headers,
-        },
+        compress::{CompressOptions, compress_nsp, decompress_nsz, decompress_nsz_repaired},
         container::{self, ContainerEntry},
         convert::game_info_preset_data,
         native_fs,
         native_xci::{self, XciSource},
+        ncz_integrity::{ExpectedNca, verify_decoded_ncz},
         split::sanitize_filename,
         xci_output::{
             XciBuilder, build_xci_auto_verified, build_xci_native_sources_verified,
             build_xci_virtual_verified, compress_xci_verified, publish_verified_xci,
         },
-        xcz::{XczOptions, decompress_xcz},
+        xcz::{XczOptions, decompress_xcz, decompress_xcz_repaired},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -139,6 +137,7 @@ pub fn merge_packages(
         temp.path(),
         options.decompression_threads,
         (options.output_format == MergeFormat::Xci).then_some(&*keys),
+        Some((hactool, prod_keys)),
         cancel,
         log,
     )?;
@@ -146,29 +145,6 @@ pub fn merge_packages(
     for (index, (original, path)) in prepared_inputs.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
-        }
-        match original
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            // A native-supported NSZ remains byte-for-byte unchanged. Repair
-            // any legacy rights header only in the staged XCI output.
-            "nsz" if path != original => {
-                repair_legacy_nsp_headers(path, hactool, prod_keys, cancel, &mut |_| {}, log)?
-            }
-            "xcz" if path != original => repair_legacy_container_headers(
-                path,
-                true,
-                hactool,
-                prod_keys,
-                cancel,
-                &mut |_| {},
-                log,
-            )?,
-            _ => {}
         }
         let (entries, cnmts, legacy_partition_fallback) = discover_game_metadata(
             path,
@@ -534,6 +510,7 @@ fn prepare_merge_inputs(
     temp_root: &Path,
     threads: usize,
     direct_nsz_keys: Option<&KeySet>,
+    verification_tools: Option<(&Path, &Path)>,
     cancel: &AtomicBool,
     log: &mut dyn FnMut(String),
 ) -> Result<Vec<(PathBuf, PathBuf)>> {
@@ -583,7 +560,19 @@ fn prepare_merge_inputs(
                             return Ok((input.clone(), input.clone()));
                         }
                         let output = temp_root.join(format!("prepared_{index}.nsp"));
-                        decompress_nsz(input, &output, cancel, &mut |_| {}, &mut |_| {})?;
+                        if let Some((hactool, prod_keys)) = verification_tools {
+                            decompress_nsz_repaired(
+                                input,
+                                &output,
+                                hactool,
+                                prod_keys,
+                                cancel,
+                                &mut |_| {},
+                                &mut |_| {},
+                            )?;
+                        } else {
+                            decompress_nsz(input, &output, cancel, &mut |_| {}, &mut |_| {})?;
+                        }
                         Ok((input.clone(), output))
                     }
                     "xcz" => {
@@ -593,7 +582,19 @@ fn prepare_merge_inputs(
                             return Ok((input.clone(), input.clone()));
                         }
                         let output = temp_root.join(format!("prepared_{index}.xci"));
-                        decompress_xcz(input, &output, cancel, &mut |_| {}, &mut |_| {})?;
+                        if let Some((hactool, prod_keys)) = verification_tools {
+                            decompress_xcz_repaired(
+                                input,
+                                &output,
+                                hactool,
+                                prod_keys,
+                                cancel,
+                                &mut |_| {},
+                                &mut |_| {},
+                            )?;
+                        } else {
+                            decompress_xcz(input, &output, cancel, &mut |_| {}, &mut |_| {})?;
+                        }
                         Ok((input.clone(), output))
                     }
                     _ => Ok((input.clone(), input.clone())),
@@ -896,7 +897,7 @@ fn write_direct_merged_xci(
             &virtual_sources,
             preset,
             cancel,
-            |index, out, staged| {
+            |index, out, _staged| {
                 ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
                 let member = &members[index];
                 if member.ncz {
@@ -917,44 +918,24 @@ fn write_direct_merged_xci(
                         member.name
                     );
                     if let Some(authenticated) = &member.authenticated {
-                        let mut input = BufReader::with_capacity(1024 * 1024, File::open(staged)?);
-                        input.seek(SeekFrom::Start(start))?;
-                        let mut hasher = Sha256::new();
-                        let mut remaining = decoded;
-                        let mut buf = vec![0u8; 1024 * 1024];
-                        while remaining != 0 {
-                            ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-                            let take = remaining.min(buf.len() as u64) as usize;
-                            input.read_exact(&mut buf[..take])?;
-                            hasher.update(&buf[..take]);
-                            remaining -= take as u64;
-                        }
-                        let direct_hash_matches =
-                            hasher.finalize().as_slice() == authenticated.sha256;
-                        ensure!(
-                            direct_hash_matches
-                                || validate_legacy_ticketless_nca_region_for_hash(
-                                    staged,
-                                    start,
-                                    member.decoded_len,
-                                    &authenticated.title_id,
-                                    &authenticated.sha256,
-                                    keys,
-                                    cancel,
-                                )?
-                                || crate::formats::ncz_stream::recover_legacy_counter_with_verified_hash(
-                                    &mut BufReader::new(File::open(&member.path)?),
-                                    member.offset,
-                                    member.encoded_len,
-                                    out,
-                                    start,
-                                    member.decoded_len,
-                                    &authenticated.sha256,
-                                    cancel,
-                                )?,
-                            "병합 복원 NCZ CNMT SHA 불일치: {}",
-                            member.name
-                        );
+                        verify_decoded_ncz(
+                            &mut input,
+                            member.offset,
+                            member.encoded_len,
+                            out,
+                            start,
+                            decoded,
+                            &ExpectedNca {
+                                hash: authenticated.sha256,
+                                size: member.decoded_len,
+                                title_id: Some(authenticated.title_id.clone()),
+                            },
+                            Some(keys),
+                            cancel,
+                        )
+                        .with_context(|| {
+                            format!("Merge NCZ verification failed: {}", member.name)
+                        })?;
                     }
                 } else {
                     write_merge_raw_member(member, out, keys, cancel)?;
@@ -1186,15 +1167,38 @@ fn try_add_content(
         if let Some(entry) = resolve_content_entry(&sources[index].entries, wanted) {
             let path = dir.join(format!("item_{}", files.len()));
             materialize_entry(&sources[index].path, entry, &path, cancel)?;
-            verify_fallback_merge_content(
-                &path,
-                wanted,
-                title_id,
-                expected_hash,
-                expected_size,
-                keys,
-                cancel,
-            )?;
+            if entry.name.to_ascii_lowercase().ends_with(".ncz") {
+                let mut source = BufReader::new(File::open(&sources[index].path)?);
+                let mut stage = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+                let decoded = stage.metadata()?.len();
+                verify_decoded_ncz(
+                    &mut source,
+                    entry.offset,
+                    entry.size,
+                    &mut stage,
+                    0,
+                    decoded,
+                    &ExpectedNca {
+                        hash: *expected_hash,
+                        size: expected_size,
+                        title_id: Some(title_id.to_owned()),
+                    },
+                    Some(keys),
+                    cancel,
+                )
+                .with_context(|| format!("Merge NCZ verification failed: {wanted}"))?;
+                stage.sync_all()?;
+            } else {
+                verify_fallback_merge_content(
+                    &path,
+                    wanted,
+                    title_id,
+                    expected_hash,
+                    expected_size,
+                    keys,
+                    cancel,
+                )?;
+            }
             names.insert(wanted.to_ascii_lowercase());
             files.push((wanted.to_owned(), path));
             return Ok(true);
@@ -1517,6 +1521,7 @@ mod tests {
                 &work,
                 2,
                 Some(&f.keys),
+                None,
                 &cancel,
                 &mut |_| {},
             )?;
@@ -1806,6 +1811,7 @@ mod tests {
             &[nsz.clone(), plain.clone()],
             &work,
             2,
+            None,
             None,
             &cancel,
             &mut |line| logs.push(line),

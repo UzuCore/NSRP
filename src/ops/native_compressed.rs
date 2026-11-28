@@ -353,6 +353,11 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
                     .all(|w| w[0].virtual_offset < w[1].virtual_offset),
             "compressed BKTR mappings are not strictly ordered"
         );
+        crate::formats::bktr::validate_declared_root_offsets(
+            &index[..NODE_SIZE],
+            bucket_count,
+            |i| entries[i * per_leaf].virtual_offset,
+        )?;
         for (i, entry) in entries.iter().enumerate() {
             let end = entries
                 .get(i + 1)

@@ -67,10 +67,21 @@ fn preset_fields(bytes: &[u8]) -> Option<BTreeMap<(String, String), String>> {
         }
         let (name, value) = line.split_once('=')?;
         let (name, value) = (name.trim(), value.trim());
+        // Stage268 independently compared all default decimal fields
+        // with leading zeros, and both hex fields in lowercase. Normalize
+        // only those equivalent spellings; changed encrypted-info values,
+        // IVs and KEK indices still fail the verified-preset comparison.
+        let normalized = if matches!(name, "GamecardIV" | "InitialDataHash") {
+            value.to_ascii_uppercase()
+        } else if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+            value.parse::<u64>().ok()?.to_string()
+        } else {
+            value.to_owned()
+        };
         if name.is_empty()
             || value.is_empty()
             || fields
-                .insert((section?.to_owned(), name.to_owned()), value.to_owned())
+                .insert((section?.to_owned(), name.to_owned()), normalized)
                 .is_some()
         {
             return None;
@@ -1394,6 +1405,76 @@ mod tests {
             );
         }
         assert_eq!(fs::read(source)?, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn stage269_all_equivalent_numeric_and_hex_preset_fields_match_hacbuild() -> Result<()> {
+        let default = std::str::from_utf8(GAME_INFO_PRESET)?;
+        let equivalent = default
+            .lines()
+            .map(|line| {
+                if let Some((name, value)) = line.split_once('=') {
+                    let value = if value.bytes().all(|b| b.is_ascii_digit()) {
+                        format!("000{value}")
+                    } else {
+                        value.to_ascii_lowercase()
+                    };
+                    format!("{name}={value}")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(is_default_game_info(equivalent.as_bytes()));
+        let temp = tempfile::tempdir()?;
+        let work = temp.path().join("work");
+        for part in ["update", "normal", "secure"] {
+            fs::create_dir_all(work.join(part))?;
+        }
+        let name = "00000000000000000000000000000001.nca";
+        let data = (0..=255u8).chain(0..=255u8).chain([1]).collect::<Vec<_>>();
+        let source = work.join("secure").join(name);
+        fs::write(&source, &data)?;
+        let cancel = AtomicBool::new(false);
+        let sources = vec![XciSource {
+            name: name.into(),
+            path: source.clone(),
+            offset: 0,
+            length: data.len() as u64,
+        }];
+        let entries = vec![(name.to_owned(), data.len() as u64)];
+        let ini = equivalent.as_bytes();
+        let staged = temp.path().join("staged.xci");
+        let direct = temp.path().join("direct.xci");
+        let virtual_path = temp.path().join("virtual.xci");
+        build_verified_xci(&staged, &work, ini, &cancel)?;
+        build_default_xci_from_sources(&direct, &sources, ini, &cancel)?;
+        build_default_xci_from_virtual_sources(&virtual_path, &entries, ini, &cancel, |_, out| {
+            out.write_all(&data)?;
+            Ok(())
+        })?;
+        for path in [staged, direct, virtual_path] {
+            assert_eq!(
+                hex::encode(Sha256::digest(&fs::read(path)?[0x100..])),
+                "d40a9ff016d673541cb92e3e49ac9dad24110531e76c1f27410be527988dd140"
+            );
+        }
+        // Changed cryptographic fields and empty leaves are still not
+        // promoted merely because hacbuild wrote a file.
+        assert!(!supports_virtual_sources(
+            &entries,
+            default.replace("KEKIndex=0", "KEKIndex=255").as_bytes()
+        )?);
+        assert!(!supports_virtual_sources(
+            &entries,
+            default
+                .replace("Version=4778801821143285351", "Version=0")
+                .as_bytes()
+        )?);
+        fs::write(work.join("secure/zz.dat"), [])?;
+        assert!(!supports_layout(&work, ini)?);
         Ok(())
     }
 

@@ -188,6 +188,8 @@ impl BktrVirtualReader {
     fn from_validated_parts(
         base: File,
         patch: File,
+        base_stamp: SourceStamp,
+        patch_stamp: SourceStamp,
         base_section: NcaSection,
         patch_section: NcaSection,
         base_key: Option<[u8; 16]>,
@@ -199,8 +201,11 @@ impl BktrVirtualReader {
         let base_cipher = base_key
             .map(|key| make_ctr(&key, &base_section.counter))
             .transpose()?;
-        let base_stamp = SourceStamp::capture(&base)?;
-        let patch_stamp = SourceStamp::capture(&patch)?;
+        ensure!(
+            SourceStamp::capture(&base)? == base_stamp
+                && SourceStamp::capture(&patch)? == patch_stamp,
+            "BKTR source changed during reader initialization"
+        );
         Ok(Self {
             base: BufReader::with_capacity(read_buffer_capacity(), base),
             patch: BufReader::with_capacity(read_buffer_capacity(), patch),
@@ -332,6 +337,8 @@ impl BktrVirtualReader {
         Self::from_validated_parts(
             base,
             patch,
+            base_stamp,
+            patch_stamp,
             base_section.clone(),
             patch_section.clone(),
             base_key,
@@ -383,6 +390,16 @@ impl BktrVirtualReader {
 }
 
 impl BktrReaderTemplate {
+    /// Recheck named sources after parallel workers finish, before the
+    /// caller publishes any extracted tree.
+    pub(crate) fn validate_sources(&self) -> Result<()> {
+        ensure!(
+            SourceStamp::capture(&File::open(&self.base_path)?)? == self.base_stamp
+                && SourceStamp::capture(&File::open(&self.patch_path)?)? == self.patch_stamp,
+            "BKTR source changed while extracting data"
+        );
+        Ok(())
+    }
     pub(crate) fn open(&self) -> Result<BktrVirtualReader> {
         let started = Instant::now();
         let base = File::open(&self.base_path)?;
@@ -397,6 +414,8 @@ impl BktrReaderTemplate {
         BktrVirtualReader::from_validated_parts(
             base,
             patch,
+            self.base_stamp.clone(),
+            self.patch_stamp.clone(),
             self.base_section.clone(),
             self.patch_section.clone(),
             self.base_key,
@@ -1188,6 +1207,41 @@ mod tests {
             BktrVirtualReader::open(&base_path, &patch_path, &base, &patch, &sparse, None, key)
                 .is_err()
         );
+        template.validate_sources()?;
+        let scratch = tempfile::tempdir()?;
+        let pristine = fs::read(&patch_path)?;
+        let reloc_at = u64::from_le_bytes(fs_header[0x100..0x108].try_into()?) as usize;
+        let crypto_at = u64::from_le_bytes(fs_header[0x120..0x128].try_into()?) as usize;
+        for (label, at) in [
+            ("relocation-root", 0x4000 + reloc_at + 24),
+            ("crypto-count", 0x4000 + crypto_at + 4),
+            ("crypto-root", 0x4000 + crypto_at + 24),
+        ] {
+            let corrupt = scratch.path().join(label);
+            let mut changed = pristine.clone();
+            changed[at] ^= 1;
+            fs::write(&corrupt, changed)?;
+            assert!(
+                BktrVirtualReader::open(&base_path, &corrupt, &base, &patch, &fs_header, None, key)
+                    .is_err(),
+                "{label}"
+            );
+        }
+        let copy = scratch.path().join("patch-copy.bin");
+        fs::write(&copy, &pristine)?;
+        let copy_reader =
+            BktrVirtualReader::open(&base_path, &copy, &base, &patch, &fs_header, None, key)?;
+        let copy_template = copy_reader.shared_template(&base_path, &copy)?;
+        copy_template.validate_sources()?;
+        let old_modified = fs::metadata(&copy)?.modified()?;
+        File::options().write(true).open(&copy)?.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(old_modified + std::time::Duration::from_secs(60)),
+        )?;
+        assert!(copy_template.validate_sources().is_err());
+        assert!(copy_template.open().is_err());
+        assert_eq!(fs::read(&patch_path)?, pristine);
+        eprintln!("STAGE274_ROOT_AND_SOURCE_CHECKS PASS");
         eprintln!(
             "STAGE253_COMPOSITE raw={} logical={} relocation=1367 crypto=2816 raw_us={} decode_us={} workers_plus_random_us={}",
             expected_raw.len(),

@@ -7,6 +7,7 @@ use crate::{
         compress::{CompressOptions, compress_nsp, decompress_nsz_repaired},
         container::list_entries,
         native_xci::XciSource,
+        ncz_integrity::{ExpectedNcas, expected_ncas, verify_decoded_ncz},
         nsz_xci::try_native_nsz_to_xci,
         nsz_xci_stream::try_streamed_nsz_to_xci,
         xci_output::{
@@ -326,29 +327,34 @@ pub fn container_to_nsp(
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<()> {
+    anyhow::ensure!(
+        !crate::atomic_file::same_file(input, output)?,
+        "NSP output aliases source"
+    );
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let temp = tempfile::Builder::new()
         .prefix("nsrp_xci_nsp_")
         .tempdir_in(parent)?;
-    let entries = match discover_game_metadata(
+    let (entries, expected) = match discover_game_metadata(
         input,
         &temp.path().join("metadata"),
         hactool,
         prod_keys,
         cancel,
     ) {
-        Ok((entries, _, legacy_partition_fallback)) => {
+        Ok((entries, cnmts, legacy_partition_fallback)) => {
             if legacy_partition_fallback {
                 log("구형 XCI 파티션 배치 감지: Update/DLC를 포함해 NSP로 변환합니다".to_owned());
             }
-            entries
+            (entries, expected_ncas(&cnmts)?)
         }
         Err(err) => {
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
             log(format!(
                 "메타데이터 호환 탐색 경고: {err:#} — secure 파티션 기준으로 변환을 계속합니다"
             ));
-            list_entries(input, true)?
+            (list_entries(input, true)?, ExpectedNcas::new())
         }
     };
     let selected: Vec<_> = entries
@@ -389,13 +395,15 @@ pub fn container_to_nsp(
         .iter()
         .map(|(name, _)| name.clone())
         .collect::<Vec<_>>();
+    let keys = KeySet::load(prod_keys, None).ok();
     let mut source = BufReader::with_capacity(2 * 1024 * 1024, File::open(input)?);
     let mut scratch = vec![0u8; 2 * 1024 * 1024];
     build_from_streams(&names, output, cancel, |i, out| {
         let entry = &selected[ordered[i].1];
         if entry.name.to_ascii_lowercase().ends_with(".ncz") {
             let base = done;
-            decompress_ncz_region_to_nca(
+            let start = out.stream_position()?;
+            let decoded = decompress_ncz_region_to_nca(
                 &mut source,
                 entry.offset,
                 entry.size,
@@ -412,6 +420,26 @@ pub fn container_to_nsp(
                     );
                 },
             )?;
+            if let Some(record) = expected.get(&names[i].to_ascii_lowercase()) {
+                out.flush()?;
+                let result = verify_decoded_ncz(
+                    &mut source,
+                    entry.offset,
+                    entry.size,
+                    out.get_mut(),
+                    start,
+                    decoded,
+                    record,
+                    keys.as_ref(),
+                    cancel,
+                )?;
+                log(format!("Verified NCZ: {} ({result:?})", entry.name));
+            } else {
+                log(format!(
+                    "NCZ full digest unavailable: {} (standard decoding only)",
+                    entry.name
+                ));
+            }
         } else {
             source.seek(SeekFrom::Start(entry.offset))?;
             let mut remaining = entry.size;

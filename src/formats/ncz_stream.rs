@@ -468,7 +468,41 @@ pub(crate) fn recover_legacy_counter_with_verified_hash<R: Read + Seek>(
     expected: &[u8; 32],
     cancel: &AtomicBool,
 ) -> Result<bool> {
+    recover_legacy_counter_with_hash_headers(
+        encoded,
+        encoded_base,
+        encoded_size,
+        stage,
+        stage_base,
+        decoded_size,
+        expected,
+        &[],
+        cancel,
+    )
+}
+
+/// The alternate headers, if any, are used only in the hash probe.
+/// The reconstructed body is written only after a full digest match,
+/// and the original stored header always stays byte-identical.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recover_legacy_counter_with_hash_headers<R: Read + Seek>(
+    encoded: &mut R,
+    encoded_base: u64,
+    encoded_size: u64,
+    stage: &mut std::fs::File,
+    stage_base: u64,
+    decoded_size: u64,
+    expected: &[u8; 32],
+    hash_headers: &[Vec<u8>],
+    cancel: &AtomicBool,
+) -> Result<bool> {
     ensure!(!cancel.load(Ordering::Relaxed), "NCZ recovery cancelled");
+    ensure!(
+        hash_headers
+            .iter()
+            .all(|h| h.len() == crate::formats::nca::NCA_XTS_HEADER_SIZE),
+        "Invalid hash-only header size"
+    );
     let header = parse_region_header(encoded, encoded_base, encoded_size)?;
     ensure!(
         (NCZ_HEADER_SIZE as u64).checked_add(validated_ncz_body_size(&header.sections)?)
@@ -497,6 +531,14 @@ pub(crate) fn recover_legacy_counter_with_verified_hash<R: Read + Seek>(
     let result = (|| -> Result<bool> {
         let mut buffer = vec![0u8; 1024 * 1024];
         let mut digest = Sha256::new();
+        let mut virtual_digests = hash_headers
+            .iter()
+            .map(|h| {
+                let mut digest = Sha256::new();
+                digest.update(h);
+                digest
+            })
+            .collect::<Vec<_>>();
         let mut at = 0u64;
         let transform = |bytes: &mut [u8], at: u64| -> Result<()> {
             let end = at + bytes.len() as u64;
@@ -530,9 +572,20 @@ pub(crate) fn recover_legacy_counter_with_verified_hash<R: Read + Seek>(
             stage.read_exact(&mut buffer[..count])?;
             transform(&mut buffer[..count], at)?;
             digest.update(&buffer[..count]);
+            let skip = (crate::formats::nca::NCA_XTS_HEADER_SIZE as u64)
+                .saturating_sub(at)
+                .min(count as u64) as usize;
+            for digest in &mut virtual_digests {
+                digest.update(&buffer[skip..count]);
+            }
             at += count as u64;
         }
-        if digest.finalize().as_slice() != expected {
+        let actual_digest: [u8; 32] = digest.finalize().into();
+        if &actual_digest != expected
+            && !virtual_digests
+                .into_iter()
+                .any(|h| h.finalize().as_slice() == expected)
+        {
             return Ok(false);
         }
         at = 0;
@@ -555,8 +608,23 @@ pub(crate) fn recover_legacy_counter_with_verified_hash<R: Read + Seek>(
             at += count as u64;
         }
         ensure!(
-            written_digest.finalize().as_slice() == expected,
+            written_digest.finalize().as_slice() == actual_digest,
             "NCZ recovery stage changed before verified write"
+        );
+        stage.flush()?;
+        stage.seek(SeekFrom::Start(stage_base))?;
+        let mut left = decoded_size;
+        let mut readback = Sha256::new();
+        while left > 0 {
+            ensure!(!cancel.load(Ordering::Relaxed), "NCZ recovery cancelled");
+            let count = left.min(buffer.len() as u64) as usize;
+            stage.read_exact(&mut buffer[..count])?;
+            readback.update(&buffer[..count]);
+            left -= count as u64;
+        }
+        ensure!(
+            readback.finalize().as_slice() == actual_digest,
+            "NCZ recovery readback hash mismatch"
         );
         Ok(true)
     })();

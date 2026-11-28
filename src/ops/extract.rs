@@ -6,12 +6,13 @@ use crate::{
         cnmt::{discover_game_metadata, extract_and_parse_cnmts},
         container::{ContainerEntry, copy_region_atomic, list_entries, validate_extraction_plan},
         native_fs,
+        ncz_integrity::{ExpectedNcas, NczVerification, expected_ncas, verify_decoded_ncz},
     },
     process::run_tool,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     ffi::OsString,
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
@@ -166,7 +167,7 @@ pub fn extract(
     let has_selected_ncz = selected
         .iter()
         .any(|entry| entry.name.to_ascii_lowercase().ends_with(".ncz"));
-    let mut legacy_repair = HashMap::<String, (String, [u8; 32])>::new();
+    let mut legacy_repair = ExpectedNcas::new();
     let repair_keys = if has_selected_ncz {
         let cnmt_temp = tempfile::Builder::new()
             .prefix("nsrp_extract_cnmt_")
@@ -185,14 +186,7 @@ pub fn extract(
             .ok()
         };
         if let Some(cnmts) = repair_cnmts {
-            for cnmt in cnmts {
-                for content in cnmt.contents {
-                    legacy_repair.insert(
-                        content.nca_id.to_ascii_lowercase(),
-                        (cnmt.title_id.clone(), content.hash),
-                    );
-                }
-            }
+            legacy_repair = expected_ncas(&cnmts)?;
         }
         // An extracted NCA must remain usable without relying on title keys
         // found only in this PC's local database. As in split, only a ticket
@@ -247,9 +241,9 @@ pub fn extract(
                 .prefix("nsrp_ncz_extract_")
                 .tempfile_in(output_dir)?;
             let base = done;
-            {
+            let decoded = {
                 let mut out = BufWriter::with_capacity(8 * 1024 * 1024, staged.as_file_mut());
-                decompress_ncz_region_to_nca(
+                let decoded = decompress_ncz_region_to_nca(
                     &mut input_file,
                     entry.offset,
                     entry.size,
@@ -268,6 +262,42 @@ pub fn extract(
                     },
                 )?;
                 out.flush()?;
+                decoded
+            };
+            if let Some(record) = legacy_repair.get(&output_name.to_ascii_lowercase()) {
+                let result = verify_decoded_ncz(
+                    &mut input_file,
+                    entry.offset,
+                    entry.size,
+                    staged.as_file_mut(),
+                    0,
+                    decoded,
+                    record,
+                    repair_keys.as_ref(),
+                    cancel,
+                )?;
+                if result != NczVerification::Exact {
+                    log(format!(
+                        "Verified historical NCZ: {output_name} ({result:?})"
+                    ));
+                }
+                if !options.unpack_nca
+                    && let (Some(title_id), Some(keys)) =
+                        (record.title_id.as_deref(), repair_keys.as_ref())
+                    && !keys.title.is_empty()
+                    && crate::formats::nca::restore_legacy_rights_header_region_if_key_available(
+                        staged.path(),
+                        0,
+                        decoded,
+                        title_id,
+                        &record.hash,
+                        keys,
+                    )?
+                {
+                    log(format!(
+                        "Verified historical NCZ header restored: {output_name}"
+                    ));
+                }
             }
             staged.as_file().sync_all()?;
             ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
@@ -284,33 +314,6 @@ pub fn extract(
         }
         log(format!("추출: {output_name}"));
         outputs.push(output_path.clone());
-
-        let legacy_target = lower
-            .ends_with(".ncz")
-            .then(|| {
-                let content_id = output_name
-                    .strip_suffix(".nca")
-                    .unwrap_or(&output_name)
-                    .to_ascii_lowercase();
-                legacy_repair.get(&content_id).cloned()
-            })
-            .flatten();
-
-        if !options.unpack_nca
-            && let (Some((title_id, expected_hash)), Some(keys)) =
-                (legacy_target.as_ref(), repair_keys.as_ref())
-            && !keys.title.is_empty()
-            && crate::formats::nca::restore_legacy_rights_header_region_if_key_available(
-                &output_path,
-                0,
-                fs::metadata(&output_path)?.len(),
-                title_id,
-                expected_hash,
-                keys,
-            )?
-        {
-            log(format!("레거시 NCZ rights 헤더 복원: {output_name}"));
-        }
 
         if options.unpack_nca && output_name.to_ascii_lowercase().ends_with(".nca") {
             let unpack_temp = tempfile::Builder::new()
@@ -453,15 +456,19 @@ pub fn extract(
                 log(format!("NCA 내부 추출 완료: {output_name}"));
             } else {
                 let _ = fs::remove_dir_all(&unpack_dir);
-                if let (Some((title_id, expected_hash)), Some(keys)) =
-                    (legacy_target.as_ref(), repair_keys.as_ref())
+                if lower.ends_with(".ncz")
+                    && let (Some(record), Some(keys)) = (
+                        legacy_repair.get(&output_name.to_ascii_lowercase()),
+                        repair_keys.as_ref(),
+                    )
+                    && let Some(title_id) = record.title_id.as_deref()
                     && !keys.title.is_empty()
                     && crate::formats::nca::restore_legacy_rights_header_region_if_key_available(
                         &output_path,
                         0,
                         fs::metadata(&output_path)?.len(),
                         title_id,
-                        expected_hash,
+                        &record.hash,
                         keys,
                     )?
                 {

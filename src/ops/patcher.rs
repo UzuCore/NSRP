@@ -10,7 +10,8 @@ use crate::{
             resolve_content_entry,
         },
         compress::{
-            CompressOptions, compress_nsp, decompress_nsz, repair_legacy_nsp_headers_for_launch,
+            CompressOptions, compress_nsp, decompress_nsz_verified,
+            repair_legacy_nsp_headers_for_launch,
         },
         container::{ContainerEntry, list_entries},
         convert::{build_xci_from_nsp, container_to_nsp},
@@ -579,7 +580,21 @@ fn normalize_to_nsp(
             crate::ops::title_support::copy_region(&mut reader, 0, size, output, cancel)?;
             progress(1.0);
         }
-        "nsz" => decompress_nsz(input, output, cancel, progress, log)?,
+        "nsz" => {
+            let expected = crate::ops::ncz_integrity::discover_expected_ncas(
+                input, hactool, prod_keys, cancel, log,
+            )?;
+            let keys = KeySet::load(prod_keys, None).ok();
+            decompress_nsz_verified(
+                input,
+                output,
+                &expected,
+                keys.as_ref(),
+                cancel,
+                progress,
+                log,
+            )?;
+        }
         "xci" | "xcz" => {
             container_to_nsp(input, output, hactool, prod_keys, cancel, progress, log)?
         }

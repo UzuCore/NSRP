@@ -1,0 +1,418 @@
+//! Full-digest validation for NCZ reconstruction in private output stages.
+//! A CNMT content record provides an independent expected digest, not proof
+//! of a retail signature. Without that record, only standard decoding is
+//! performed: no counter guessing or header changes.
+use crate::{
+    formats::{
+        nca::{legacy_hash_headers, validate_legacy_ticketless_nca_reader_for_hash},
+        ncz_stream::{
+            recover_legacy_counter_with_hash_headers, recover_legacy_counter_with_verified_hash,
+        },
+    },
+    keys::KeySet,
+    ops::{
+        cnmt::{CnmtInfo, extract_and_parse_cnmts},
+        container::list_entries,
+    },
+};
+use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExpectedNca {
+    pub hash: [u8; 32],
+    pub size: u64,
+    pub title_id: Option<String>,
+}
+
+pub(crate) type ExpectedNcas = HashMap<String, ExpectedNca>;
+
+pub(crate) fn expected_ncas(cnmts: &[CnmtInfo]) -> Result<ExpectedNcas> {
+    let mut expected = ExpectedNcas::new();
+    for cnmt in cnmts {
+        for content in &cnmt.contents {
+            // Never use an absent/placeholder digest to select a variant.
+            if content.hash == [0; 32] || content.size == 0 {
+                continue;
+            }
+            let name = format!("{}.nca", content.nca_id.to_ascii_lowercase());
+            let candidate = ExpectedNca {
+                hash: content.hash,
+                size: content.size,
+                title_id: Some(cnmt.title_id.clone()),
+            };
+            if let Some(prior) = expected.get_mut(&name) {
+                ensure!(
+                    prior.hash == candidate.hash && prior.size == candidate.size,
+                    "Conflicting CNMT digest or size: {name}"
+                );
+                // Shared content can be verified byte-for-byte regardless
+                // of its title, but do not guess an ambiguous virtual header.
+                if prior.title_id != candidate.title_id {
+                    prior.title_id = None;
+                }
+            } else {
+                expected.insert(name, candidate);
+            }
+        }
+    }
+    Ok(expected)
+}
+
+pub(crate) fn discover_expected_ncas(
+    input: &Path,
+    hactool: &Path,
+    prod_keys: &Path,
+    cancel: &AtomicBool,
+    log: &mut dyn FnMut(String),
+) -> Result<ExpectedNcas> {
+    let entries = list_entries(input, false)?;
+    if !entries
+        .iter()
+        .any(|entry| entry.name.to_ascii_lowercase().ends_with(".ncz"))
+    {
+        return Ok(ExpectedNcas::new());
+    }
+    let stage = crate::workspace::temp_workspace("nsrp_ncz_integrity_")?;
+    match extract_and_parse_cnmts(input, &entries, stage.path(), hactool, prod_keys, cancel) {
+        Ok(cnmts) => expected_ncas(&cnmts),
+        Err(err) => {
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            log(format!(
+                "NCZ CNMT verification unavailable; standard decoding only ({err})"
+            ));
+            Ok(ExpectedNcas::new())
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NczVerification {
+    Exact,
+    HistoricalHeader,
+    CounterRecovered,
+}
+
+/// Validate a reconstructed entry using its full expected size and digest.
+/// Caller owns the temporary output and must discard it on error.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_decoded_ncz<R: Read + Seek>(
+    encoded: &mut R,
+    encoded_base: u64,
+    encoded_size: u64,
+    stage: &mut File,
+    start: u64,
+    size: u64,
+    expected: &ExpectedNca,
+    keys: Option<&KeySet>,
+    cancel: &AtomicBool,
+) -> Result<NczVerification> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    ensure!(size == expected.size, "NCZ decoded size differs from CNMT");
+    ensure!(expected.hash != [0; 32], "NCZ expected digest is absent");
+    let stage_len = stage.metadata()?.len();
+    ensure!(
+        start.checked_add(size).is_some_and(|end| end <= stage_len),
+        "NCZ decoded region exceeds private stage"
+    );
+    let position = stage.stream_position()?;
+    let result = (|| -> Result<NczVerification> {
+        stage.seek(SeekFrom::Start(start))?;
+        let mut hash = Sha256::new();
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut left = size;
+        while left > 0 {
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            let count = left.min(buf.len() as u64) as usize;
+            stage.read_exact(&mut buf[..count])?;
+            hash.update(&buf[..count]);
+            left -= count as u64;
+        }
+        if hash.finalize().as_slice() == expected.hash {
+            return Ok(NczVerification::Exact);
+        }
+        // Historical header comparison is read-only. Missing keys or an
+        // unfamiliar header are not grounds to accept a mismatching hash.
+        let mut headers = Vec::new();
+        if let (Some(keys), Some(title_id)) = (keys, expected.title_id.as_deref())
+            && keys.prod_key("header_key").is_some()
+        {
+            if validate_legacy_ticketless_nca_reader_for_hash(
+                stage,
+                start,
+                size,
+                title_id,
+                &expected.hash,
+                keys,
+                cancel,
+            )
+            .unwrap_or(false)
+            {
+                return Ok(NczVerification::HistoricalHeader);
+            }
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            headers = legacy_hash_headers(stage, start, size, title_id, keys).unwrap_or_default();
+        }
+        let recovered = if headers.is_empty() {
+            recover_legacy_counter_with_verified_hash(
+                encoded,
+                encoded_base,
+                encoded_size,
+                stage,
+                start,
+                size,
+                &expected.hash,
+                cancel,
+            )?
+        } else {
+            recover_legacy_counter_with_hash_headers(
+                encoded,
+                encoded_base,
+                encoded_size,
+                stage,
+                start,
+                size,
+                &expected.hash,
+                &headers,
+                cancel,
+            )?
+        };
+        ensure!(recovered, "NCZ reconstruction SHA256 does not match CNMT");
+        Ok(NczVerification::CounterRecovered)
+    })();
+    stage
+        .seek(SeekFrom::Start(position))
+        .context("NCZ stage cursor restore failed")?;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        formats::{hfs0, pfs0::Pfs0Index},
+        ops::{
+            cnmt::{CnmtContent, ContentMetaType},
+            compress::{decompress_nsz, decompress_nsz_repaired},
+            extract::{ExtractOptions, extract},
+            xcz::decompress_xcz_repaired,
+        },
+    };
+    use std::fs;
+
+    #[test]
+    fn stage262_cnmt_expected_map_rejects_conflicting_records() -> Result<()> {
+        let mut one = CnmtInfo {
+            cnmt_nca_name: "synthetic.cnmt.nca".into(),
+            title_id: "0100123456780000".into(),
+            version: 1,
+            meta_type: ContentMetaType::Base,
+            required_system_version: 0,
+            contents: vec![CnmtContent {
+                hash: [42; 32],
+                nca_id: "aabbccddeeff00112233445566778899".into(),
+                size: 1024,
+                content_type: 1,
+            }],
+            raw: vec![],
+        };
+        let name = format!("{}.nca", one.contents[0].nca_id);
+        let mut two = one.clone();
+        two.title_id = "0100123456780800".into();
+        assert_eq!(
+            expected_ncas(&[one.clone(), two.clone()])?[&name].title_id,
+            None
+        );
+        two.contents[0].size += 1;
+        assert!(expected_ncas(&[one.clone(), two.clone()]).is_err());
+        two.contents[0].size -= 1;
+        two.contents[0].hash[0] ^= 1;
+        assert!(expected_ncas(&[one.clone(), two]).is_err());
+        one.contents[0].hash = [0; 32];
+        assert!(expected_ncas(&[one])?.is_empty());
+        Ok(())
+    }
+
+    fn member(path: &Path, name: &str) -> Result<Vec<u8>> {
+        let entries = list_entries(path, false)?;
+        let e = entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+            .context("missing member")?;
+        let mut f = File::open(path)?;
+        f.seek(SeekFrom::Start(e.offset))?;
+        let mut bytes = vec![0; usize::try_from(e.size)?];
+        f.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[test]
+    #[ignore = "requires independent Stage263 synthetic package references"]
+    fn stage265_verified_ncz_package_paths_and_combined_reference() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage263_ncz_packages");
+        let correct = fs::read(
+            root.parent()
+                .unwrap()
+                .join("stage254_ctr_reference/standard.nca"),
+        )?;
+        let prod = root.join("synthetic.keys");
+        let missing_tool = root.join("not-installed.exe");
+        let work = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("manifest.json"))?)?;
+        let previous = b"previous user output";
+        for row in manifest.as_array().context("manifest array")? {
+            let case = row["case"].as_str().context("case")?;
+            let name = row["name"].as_str().context("name")?;
+            let valid = matches!(case, "standard" | "legacy" | "combined");
+            let nsz = root.join(format!("{case}.nsz"));
+            let original = fs::read(&nsz)?;
+            let case_work = work.path().join(case);
+            fs::create_dir(&case_work)?;
+            let expected =
+                discover_expected_ncas(&nsz, &missing_tool, &prod, &cancel, &mut |_| {})?;
+            assert_eq!(expected.len(), 1, "{case}: metadata discovery");
+            assert_eq!(
+                hex::encode(expected[name].hash),
+                row["expected"].as_str().unwrap()
+            );
+            let nsp = case_work.join("output.nsp");
+            fs::write(&nsp, previous)?;
+            let result = decompress_nsz_repaired(
+                &nsz,
+                &nsp,
+                &missing_tool,
+                &prod,
+                &cancel,
+                &mut |_| {},
+                &mut |_| {},
+            );
+            if valid {
+                result.with_context(|| format!("NSP {case}"))?;
+                assert_eq!(member(&nsp, name)?, correct);
+                assert!(Pfs0Index::parse(&nsp)?.entry("test.cnmt.nca").is_some());
+            } else {
+                assert!(result.is_err(), "{case} NSP published");
+                assert_eq!(fs::read(&nsp)?, previous);
+            }
+            let encoded_name = format!("{}.ncz", name.trim_end_matches(".nca"));
+            let secure = case_work.join("secure.hfs0");
+            hfs0::build_from_paths_layout(
+                &[
+                    (
+                        "test.cnmt.nca".into(),
+                        root.join(format!("{case}.meta.nca")),
+                    ),
+                    (encoded_name, root.join(format!("{case}.ncz"))),
+                ],
+                &secure,
+                0x200,
+                1,
+            )?;
+            let root_hfs = case_work.join("root.hfs0");
+            hfs0::build_from_paths_layout(&[("secure".into(), secure)], &root_hfs, 0x200, 1)?;
+            let xcz = case_work.join("source.xcz");
+            let mut header = vec![0; 0x200];
+            header[0x100..0x104].copy_from_slice(b"HEAD");
+            header[0x130..0x138].copy_from_slice(&0x200u64.to_le_bytes());
+            let root_bytes = fs::read(root_hfs)?;
+            header[0x138..0x140].copy_from_slice(&(root_bytes.len() as u64).to_le_bytes());
+            header[0x140..0x160].copy_from_slice(&Sha256::digest(&root_bytes));
+            header.extend_from_slice(&root_bytes);
+            fs::write(&xcz, &header)?;
+            let xci = case_work.join("output.xci");
+            fs::write(&xci, previous)?;
+            let result = decompress_xcz_repaired(
+                &xcz,
+                &xci,
+                &missing_tool,
+                &prod,
+                &cancel,
+                &mut |_| {},
+                &mut |_| {},
+            );
+            if valid {
+                result.with_context(|| format!("XCZ {case}"))?;
+                assert_eq!(member(&xci, name)?, correct);
+            } else {
+                assert!(result.is_err(), "{case} XCZ published");
+                assert_eq!(fs::read(&xci)?, previous);
+            }
+            let converted = case_work.join("converted.nsp");
+            fs::write(&converted, previous)?;
+            let result = crate::ops::convert::container_to_nsp(
+                &xcz,
+                &converted,
+                &missing_tool,
+                &prod,
+                &cancel,
+                &mut |_| {},
+                &mut |_| {},
+            );
+            if valid {
+                result.with_context(|| format!("XCZ->NSP {case}"))?;
+                assert_eq!(member(&converted, name)?, correct);
+            } else {
+                assert!(result.is_err(), "{case} XCZ->NSP published");
+                assert_eq!(fs::read(&converted)?, previous);
+            }
+            for input in [&nsz, &xcz] {
+                let out = case_work.join(format!(
+                    "extract_{}",
+                    input.extension().unwrap().to_string_lossy()
+                ));
+                fs::create_dir(&out)?;
+                fs::write(out.join(name), previous)?;
+                let result = extract(
+                    input,
+                    &out,
+                    &case_work,
+                    &missing_tool,
+                    &prod,
+                    &ExtractOptions {
+                        selected_names: vec![name.to_owned()],
+                        unpack_nca: false,
+                    },
+                    &cancel,
+                    &mut |_| {},
+                    &mut |_| {},
+                );
+                if valid {
+                    result.with_context(|| format!("Extract {case}"))?;
+                    assert_eq!(fs::read(out.join(name))?, correct);
+                } else {
+                    assert!(result.is_err(), "{case} extraction published");
+                    assert_eq!(fs::read(out.join(name))?, previous);
+                }
+            }
+            assert_eq!(fs::read(&nsz)?, original);
+            assert_eq!(fs::read(&xcz)?, header);
+            println!(
+                "STAGE265_CASE {case} valid={valid} nsp=true xci=true direct_nsp=true extract_nsz=true extract_xcz=true"
+            );
+        }
+        let standalone = work.path().join("unverified.nsz");
+        crate::formats::pfs0::build_from_paths(
+            &[("opaque.ncz".into(), root.join("legacy.ncz"))],
+            &standalone,
+        )?;
+        let restored = work.path().join("unverified.nsp");
+        decompress_nsz(&standalone, &restored, &cancel, &mut |_| {}, &mut |_| {})?;
+        let bytes = member(&restored, "opaque.nca")?;
+        assert_ne!(bytes, correct);
+        let standard = crate::formats::ncz::decompress_to_nca(&fs::read(root.join("legacy.ncz"))?)?;
+        assert_eq!(bytes, standard);
+        assert!(
+            decompress_nsz(&standalone, &standalone, &cancel, &mut |_| {}, &mut |_| {}).is_err()
+        );
+        Ok(())
+    }
+}

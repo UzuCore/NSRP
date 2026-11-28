@@ -150,3 +150,23 @@ provenance for older hactool/hactoolnet/hacbuild tools.
 `scripts/publish_release.ps1` is a separate **local workstation** publisher
 that copies a built source release to the parent NSRP workspace root and dist.
 The GitHub Actions source `build.bat` does not invoke that local publisher.
+
+
+## Verified NCZ reconstruction (Stage 261-280)
+
+`ops/ncz_integrity.rs` centralizes expected CNMT content size/digest
+validation for private output stages. Standard reconstruction is checked
+first; historical counter reconstruction and read-only virtual header
+comparison are selected only by a matching full SHA-256. This is content
+integrity, not proof of a retail signature. Missing expected digests retain
+standard decoding without selecting an alternate counter. Conflicting
+non-placeholder content records are rejected.
+
+NSZ/XCZ reconstruction, direct container-to-NSP, extraction, merge and
+patch-input normalization share this validation where metadata is available.
+Publication of repaired archives is staged on the destination volume.
+BKTR declared root offsets must match validated leaf starts; shared readers
+preserve source identity stamps and recheck sources after extraction.
+Sparse/unknown extensions remain unsupported. XCI numeric and hex formatting
+equivalence is accepted only for the previously verified preset values.
+The default compatibility profile remains unchanged.

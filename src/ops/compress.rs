@@ -8,6 +8,9 @@ use crate::{
     ops::{
         cnmt::{discover_game_metadata, extract_and_parse_cnmts},
         container::list_entries,
+        ncz_integrity::{
+            ExpectedNcas, NczVerification, discover_expected_ncas, verify_decoded_ncz,
+        },
     },
 };
 use anyhow::{Context, Result, bail};
@@ -162,6 +165,31 @@ pub fn decompress_nsz(
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<()> {
+    decompress_nsz_verified(
+        input,
+        output,
+        &ExpectedNcas::new(),
+        None,
+        cancel,
+        progress,
+        log,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decompress_nsz_verified(
+    input: &Path,
+    output: &Path,
+    expected: &ExpectedNcas,
+    keys: Option<&KeySet>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<()> {
+    anyhow::ensure!(
+        !crate::atomic_file::same_file(input, output)?,
+        "NSZ output aliases source"
+    );
     let index = Pfs0Index::parse(input).context("NSZ PFS0 파싱 실패")?;
     let total_payload = index.entries.iter().map(|e| e.size).sum::<u64>().max(1);
     let mut source = BufReader::with_capacity(2 * 1024 * 1024, File::open(input)?);
@@ -183,7 +211,8 @@ pub fn decompress_nsz(
         let abs = index.data_start + entry.offset;
         if entry.name.to_ascii_lowercase().ends_with(".ncz") {
             let base_done = done_bytes;
-            decompress_ncz_region_to_nca(
+            let start = out.stream_position()?;
+            let decoded = decompress_ncz_region_to_nca(
                 &mut source,
                 abs,
                 entry.size,
@@ -199,6 +228,26 @@ pub fn decompress_nsz(
                     progress((weighted / total_payload as f32) * 0.94);
                 },
             )?;
+            if let Some(record) = expected.get(&names[i].to_ascii_lowercase()) {
+                out.flush()?;
+                let result = verify_decoded_ncz(
+                    &mut source,
+                    abs,
+                    entry.size,
+                    out.get_mut(),
+                    start,
+                    decoded,
+                    record,
+                    keys,
+                    cancel,
+                )?;
+                if result != NczVerification::Exact {
+                    log(format!(
+                        "Verified historical NCZ: {} ({result:?})",
+                        entry.name
+                    ));
+                }
+            }
             log(format!("NCZ 해제: {}", entry.name));
         } else {
             copy_plain_region(&mut source, abs, entry.size, out, &mut scratch, cancel)?;
@@ -244,15 +293,43 @@ pub fn decompress_nsz_repaired(
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<()> {
-    decompress_nsz(input, output, cancel, &mut |p| progress(p * 0.92), log)?;
+    anyhow::ensure!(
+        !crate::atomic_file::same_file(input, output)?,
+        "NSZ output aliases source"
+    );
+    let expected = discover_expected_ncas(input, hactool, prod_keys, cancel, log)?;
+    let keys = KeySet::load(prod_keys, None).ok();
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let stage = tempfile::Builder::new()
+        .prefix("nsrp_verified_nsp_")
+        .tempdir_in(parent)?;
+    let staged = stage.path().join("verified.nsp");
+    decompress_nsz_verified(
+        input,
+        &staged,
+        &expected,
+        keys.as_ref(),
+        cancel,
+        &mut |p| progress(p * 0.92),
+        log,
+    )?;
     repair_legacy_nsp_headers(
-        output,
+        &staged,
         hactool,
         prod_keys,
         cancel,
-        &mut |p| progress(0.92 + p * 0.08),
+        &mut |p| progress(0.92 + p * 0.075),
         log,
     )?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&staged)?
+        .sync_all()?;
+    crate::atomic_file::publish_generated_file(&staged, output, cancel)?;
     progress(1.0);
     Ok(())
 }
@@ -290,6 +367,7 @@ pub fn repair_legacy_nsp_headers_for_launch(
         progress,
         log,
     )
+    .map(|_| ())
 }
 
 pub fn repair_legacy_container_headers(
@@ -301,6 +379,28 @@ pub fn repair_legacy_container_headers(
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<()> {
+    repair_legacy_container_headers_policy(
+        output,
+        skip_system_partitions,
+        hactool,
+        prod_keys,
+        None,
+        cancel,
+        progress,
+        log,
+    )
+    .map(|_| ())
+}
+
+pub(crate) fn repair_legacy_container_headers_count(
+    output: &Path,
+    skip_system_partitions: bool,
+    hactool: &Path,
+    prod_keys: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<usize> {
     repair_legacy_container_headers_policy(
         output,
         skip_system_partitions,
@@ -323,7 +423,7 @@ fn repair_legacy_container_headers_policy(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
-) -> Result<()> {
+) -> Result<usize> {
     let temp = crate::workspace::temp_workspace("nsrp_nsz_repair_")?;
     let discovered = if skip_system_partitions {
         discover_game_metadata(
@@ -349,13 +449,15 @@ fn repair_legacy_container_headers_policy(
     let (entries, cnmts) = match discovered {
         Ok(value) => value,
         Err(err) => {
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
             log(format!(
                 "레거시 NCZ 헤더 복원 건너뜀: CNMT를 확인할 수 없음 ({err})"
             ));
             progress(1.0);
-            return Ok(());
+            return Ok(0);
         }
     };
+    let _ = crate::ops::ncz_integrity::expected_ncas(&cnmts)?;
     // A converted NSP/XCI may be copied to a different emulator whose local
     // title.keys is empty. Do not turn its bootable ticketless headers into
     // Rights ID managed ones based on this machine's unrelated key database.
@@ -383,7 +485,7 @@ fn repair_legacy_container_headers_policy(
     if package_keys.title.is_empty() {
         log("포함된 유효 티켓 없음: 무티켓 NCA 헤더 보존 (외부 title.keys 비의존)".to_owned());
         progress(1.0);
-        return Ok(());
+        return Ok(0);
     }
     let total = cnmts
         .iter()
@@ -428,7 +530,7 @@ fn repair_legacy_container_headers_policy(
         log(format!("레거시 NCZ 헤더 복원 완료: {repaired}개"));
     }
     progress(1.0);
-    Ok(())
+    Ok(repaired)
 }
 
 fn replace_last_extension(name: &str, extension: &str) -> String {

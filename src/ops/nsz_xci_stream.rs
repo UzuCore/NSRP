@@ -54,22 +54,6 @@ fn is_cancelled(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-fn hash_region(path: &Path, offset: u64, size: u64, cancel: &AtomicBool) -> Result<[u8; 32]> {
-    let mut file = BufReader::with_capacity(1024 * 1024, File::open(path)?);
-    file.seek(SeekFrom::Start(offset))?;
-    let mut remaining = size;
-    let mut bytes = vec![0u8; 1024 * 1024];
-    let mut hasher = Sha256::new();
-    while remaining != 0 {
-        is_cancelled(cancel)?;
-        let count = remaining.min(bytes.len() as u64) as usize;
-        file.read_exact(&mut bytes[..count])?;
-        hasher.update(&bytes[..count]);
-        remaining -= count as u64;
-    }
-    Ok(hasher.finalize().into())
-}
-
 /// Copy a noncompressed NCA directly from a range in the source NSZ and
 /// authenticate it against CNMT *while* copying, without rereading it.
 fn write_plain_nca(
@@ -287,7 +271,7 @@ pub(crate) fn try_streamed_nsz_to_xci(
         &virtual_sources,
         &preset,
         cancel,
-        |index, out, staged| {
+        |index, out, _staged| {
             is_cancelled(cancel)?;
             let entry = &entries[index];
             let expected = expected.get(&entry.name.to_ascii_lowercase());
@@ -319,36 +303,23 @@ pub(crate) fn try_streamed_nsz_to_xci(
                 );
                 decoded_nczs += 1;
                 if let Some(expected) = expected {
-                    if hash_region(staged, start, entry.decoded_len, cancel)? != expected.sha256 {
-                        // Authenticate the entire legacy retail-header hash
-                        // without writing it into the bootable NCA payload.
-                        let legacy_header = validate_legacy_ticketless_nca_region_for_hash(
-                            staged,
-                            start,
-                            entry.decoded_len,
-                            &expected.title_id,
-                            &expected.sha256,
-                            keys,
-                            cancel,
-                        )?;
-                        if legacy_header {
-                            legacy_verified += 1;
-                        } else {
-                            ensure!(
-                                crate::formats::ncz_stream::recover_legacy_counter_with_verified_hash(
-                                    &mut input_reader,
-                                    entry.offset,
-                                    entry.encoded_len,
-                                    out,
-                                    start,
-                                    entry.decoded_len,
-                                    &expected.sha256,
-                                    cancel,
-                                )?,
-                                "Streamed NCZ CNMT SHA mismatch: {}",
-                                entry.name
-                            );
-                        }
+                    let result = crate::ops::ncz_integrity::verify_decoded_ncz(
+                        &mut input_reader,
+                        entry.offset,
+                        entry.encoded_len,
+                        out,
+                        start,
+                        written,
+                        &crate::ops::ncz_integrity::ExpectedNca {
+                            hash: expected.sha256,
+                            size: expected.size,
+                            title_id: Some(expected.title_id.clone()),
+                        },
+                        Some(keys),
+                        cancel,
+                    )?;
+                    if result != crate::ops::ncz_integrity::NczVerification::Exact {
+                        legacy_verified += 1;
                     }
                     verified += 1;
                 }

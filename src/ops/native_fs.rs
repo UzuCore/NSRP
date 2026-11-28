@@ -436,6 +436,7 @@ pub fn unpack_patched_nca(
                     || reader_template.open(),
                 )?;
             }
+            reader_template.validate_sources()?;
         } else {
             let key = (section.encryption_type == 3).then_some(patch_key);
             let mut reader = SectionReader::new(&mut patch, 0, section, key);

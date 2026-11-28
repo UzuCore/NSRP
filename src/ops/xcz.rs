@@ -5,6 +5,9 @@ use crate::{
         ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz},
     },
     keys::KeySet,
+    ops::ncz_integrity::{
+        ExpectedNcas, NczVerification, discover_expected_ncas, verify_decoded_ncz,
+    },
 };
 use anyhow::{Context, Result, bail};
 use byteorder::{LittleEndian, WriteBytesExt};
@@ -52,7 +55,15 @@ pub fn compress_xci(
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<XczStats> {
-    transform_xci(input, output, Some((keys, options)), cancel, progress, log)
+    transform_xci(
+        input,
+        output,
+        Some((keys, options)),
+        None,
+        cancel,
+        progress,
+        log,
+    )
 }
 
 pub fn decompress_xcz(
@@ -62,7 +73,28 @@ pub fn decompress_xcz(
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<XczStats> {
-    transform_xci(input, output, None, cancel, progress, log)
+    transform_xci(input, output, None, None, cancel, progress, log)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decompress_xcz_verified(
+    input: &Path,
+    output: &Path,
+    expected: &ExpectedNcas,
+    keys: Option<&KeySet>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<XczStats> {
+    transform_xci(
+        input,
+        output,
+        None,
+        Some((expected, keys)),
+        cancel,
+        progress,
+        log,
+    )
 }
 
 pub fn decompress_xcz_repaired(
@@ -74,42 +106,107 @@ pub fn decompress_xcz_repaired(
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<XczStats> {
-    let stats = transform_xci(
+    anyhow::ensure!(
+        !crate::atomic_file::same_file(input, output)?,
+        "XCZ output aliases source"
+    );
+    let expected = discover_expected_ncas(input, hactool, prod_keys, cancel, log)?;
+    let keys = KeySet::load(prod_keys, None).ok();
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let stage = tempfile::Builder::new()
+        .prefix("nsrp_verified_xci_")
+        .tempdir_in(parent)?;
+    let staged = stage.path().join("verified.xci");
+    let stats = decompress_xcz_verified(
         input,
-        output,
-        None,
+        &staged,
+        &expected,
+        keys.as_ref(),
         cancel,
         &mut |p| progress(p * 0.92),
         log,
     )?;
-    crate::ops::compress::repair_legacy_container_headers(
-        output,
+    let repaired = crate::ops::compress::repair_legacy_container_headers_count(
+        &staged,
         true,
         hactool,
         prod_keys,
         cancel,
-        &mut |p| progress(0.92 + p * 0.08),
+        &mut |p| progress(0.92 + p * 0.075),
         log,
     )?;
+    // The historical XCI conversion header covers the entire root.
+    // Recompute it after any verified header repair, before publication.
+    if repaired > 0
+        && let Some(base) = hfs0::find_xci_root_with_header_base(&staged)?.1
+    {
+        refresh_repaired_root_hash(&staged, base, cancel)?;
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&staged)?
+        .sync_all()?;
+    crate::atomic_file::publish_generated_file(&staged, output, cancel)?;
     progress(1.0);
     Ok(stats)
+}
+
+/// Recompute the existing converter's root digest after a staged header
+/// repair. The header's declared hash extent, not physical file length,
+/// determines the exact bytes to hash.
+fn refresh_repaired_root_hash(path: &Path, header: u64, cancel: &AtomicBool) -> Result<()> {
+    use byteorder::ReadBytesExt;
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    file.seek(SeekFrom::Start(header + 0x130))?;
+    let _declared_root = file.read_u64::<LittleEndian>()?;
+    let root_at = hfs0::find_xci_root(path)?.base;
+    let mut left = file.read_u64::<LittleEndian>()?;
+    anyhow::ensure!(
+        root_at
+            .checked_add(left)
+            .is_some_and(|end| end <= file.metadata().map(|m| m.len()).unwrap_or(0)),
+        "XCI root hash range invalid"
+    );
+    file.seek(SeekFrom::Start(root_at))?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 2 * 1024 * 1024];
+    while left > 0 {
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        let n = left.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n])?;
+        hash.update(&buf[..n]);
+        left -= n as u64;
+    }
+    file.seek(SeekFrom::Start(header + 0x140))?;
+    file.write_all(&hash.finalize())?;
+    file.sync_all()?;
+    Ok(())
 }
 
 fn transform_xci(
     input: &Path,
     output: &Path,
     compress: Option<(&mut KeySet, &XczOptions)>,
+    verification: Option<(&ExpectedNcas, Option<&KeySet>)>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<XczStats> {
+    anyhow::ensure!(
+        !crate::atomic_file::same_file(input, output)?,
+        "XCI/XCZ output aliases source"
+    );
     // Preserve the previous staging implementation for isolated A/B
     // benchmarking and compatibility diagnosis. Normal jobs never create
     // intermediate HFS0 partitions or per-entry NCA/NCZ copies.
     if std::env::var_os("NSRP_XCZ_COMPAT_STAGING").is_some() {
-        return transform_xci_staged(input, output, compress, cancel, progress, log);
+        return transform_xci_staged(input, output, compress, verification, cancel, progress, log);
     }
-    streaming::transform_xci_streamed(input, output, compress, cancel, progress, log)
+    streaming::transform_xci_streamed(input, output, compress, verification, cancel, progress, log)
 }
 
 #[path = "xcz_streaming.rs"]
@@ -119,6 +216,7 @@ fn transform_xci_staged(
     input: &Path,
     output: &Path,
     mut compress: Option<(&mut KeySet, &XczOptions)>,
+    verification: Option<(&ExpectedNcas, Option<&KeySet>)>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
@@ -236,7 +334,7 @@ fn transform_xci_staged(
                             BufWriter::with_capacity(8 * 1024 * 1024, File::create(&path)?);
                         let base_root = root_done;
                         let base_sub = sub_done;
-                        decompress_ncz_region_to_nca(
+                        let decoded = decompress_ncz_region_to_nca(
                             &mut source,
                             file_abs,
                             file_entry.size,
@@ -257,6 +355,27 @@ fn transform_xci_staged(
                             },
                         )?;
                         out.flush()?;
+                        drop(out);
+                        if let Some((expected, keys)) = verification
+                            && let Some(record) = expected.get(&name.to_ascii_lowercase())
+                        {
+                            let mut stage =
+                                fs::OpenOptions::new().read(true).write(true).open(&path)?;
+                            let result = verify_decoded_ncz(
+                                &mut source,
+                                file_abs,
+                                file_entry.size,
+                                &mut stage,
+                                0,
+                                decoded,
+                                record,
+                                keys,
+                                cancel,
+                            )?;
+                            if result != NczVerification::Exact {
+                                log(format!("Verified historical NCZ: {name} ({result:?})"));
+                            }
+                        }
                         stats.ncz_count += 1;
                         log(format!("NCZ 해제: {}", file_entry.name));
                         sub_paths.push((name, path));
