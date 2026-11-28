@@ -84,7 +84,8 @@ pub(crate) fn try_repack_standard_cnmt(
     let Ok(info) = read_extraction_header(&bytes, keys) else {
         return Ok(false);
     };
-    if info.content_type != 1
+    if info.validate_region_size(size).is_err()
+        || info.content_type != 1
         || &info.decrypted_header[0x200..0x204] != b"NCA3"
         || info.sections.is_empty()
     {

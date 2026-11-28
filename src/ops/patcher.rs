@@ -2018,6 +2018,41 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "independent Stage424 synthetic program overlays"]
+    fn stage428_program_new_layouts_publish_without_helper() -> Result<()> {
+        let qa = std::env::current_dir()?.join("_qa");
+        let root = qa.join("stage424_indirect_reference");
+        let temp = tempfile::tempdir()?;
+        let prod = root.join("synthetic.keys");
+        let keys = KeySet::load(&prod, None)?;
+        let cancel = AtomicBool::new(false);
+        let helper = temp.path().join("hactoolnet.exe");
+        fs::write(&helper, b"not executable; native must succeed")?;
+        for case in ["plain_indirect", "skip_hash_type6"] {
+            let out = temp.path().join(case);
+            extract_program(
+                &root.join(format!("{case}.nca")),
+                Some(&qa.join("stage311_ivfc_reference/plain.nca")),
+                Some(&out),
+                None,
+                &helper,
+                &prod,
+                &keys,
+                &cancel,
+            )?;
+            for name in ["a.txt", "empty.bin", "nested/b.bin", "nested/short.txt"] {
+                assert_eq!(
+                    fs::read(out.join(name))?,
+                    fs::read(root.join("expected").join(name))?
+                );
+            }
+        }
+        assert_eq!(fs::read(helper)?, b"not executable; native must succeed");
+        println!("STAGE428_PROGRAM paths=2 files=8 helper_required=false");
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "independent Stage334 synthetic plain metadata fixture"]
     fn stage397_program_integrity_failure_cannot_fall_back() -> Result<()> {
         let reference = std::env::current_dir()?.join("_qa/stage334_metadata_edit_reference");

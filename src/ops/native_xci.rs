@@ -41,7 +41,7 @@ const GAME_INFO_PRESET: &[u8] = include_bytes!("../../bin/game_info_preset.ini")
 
 /// Accept only the bundled preset's exact values. A harmless UTF-8 BOM,
 /// LF/CRLF conversion, key ordering or outer whitespace must not require
-/// an external builder. Reject duplicates and unknown sections/keys.
+/// an external builder. Reject conflicting duplicates and unknown keys.
 fn preset_fields(bytes: &[u8]) -> Option<BTreeMap<(String, String), String>> {
     if bytes.len() > 16 * 1024 {
         return None;
@@ -56,7 +56,7 @@ fn preset_fields(bytes: &[u8]) -> Option<BTreeMap<(String, String), String>> {
         let line = raw.trim();
         // Stage402 independent hacbuild references: full-line comments,
         // case-insensitive names and quoted decimal values are equivalent.
-        // Inline comments and conflicting/duplicate fields are not guessed.
+        // Inline comments and conflicting fields are not guessed.
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
             continue;
         }
@@ -86,13 +86,16 @@ fn preset_fields(bytes: &[u8]) -> Option<BTreeMap<(String, String), String>> {
         } else {
             value.to_owned()
         };
-        if name.is_empty()
-            || value.is_empty()
-            || fields
-                .insert((section.as_ref()?.clone(), name), normalized)
-                .is_some()
-        {
+        if name.is_empty() || value.is_empty() {
             return None;
+        }
+        let key = (section.as_ref()?.clone(), name);
+        match fields.entry(key) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(normalized);
+            }
+            std::collections::btree_map::Entry::Occupied(v) if v.get() == &normalized => {}
+            _ => return None,
         }
     }
     (sections.len() == 2).then_some(fields)
@@ -1623,6 +1626,7 @@ mod tests {
             "hash_comment",
             "mixed_case",
             "quoted_numeric",
+            "duplicate_identical",
         ] {
             let work = root.join(case);
             let preset = fs::read(work.join("game_info.ini"))?;
@@ -1655,10 +1659,14 @@ mod tests {
             }
             println!("STAGE403_PRESET case={case} exact_paths=3");
         }
-        for case in ["semicolon_inline", "duplicate_identical"] {
-            let p = fs::read(root.join(case).join("game_info.ini"))?;
-            assert!(!is_default_game_info(&p));
-        }
+        let p = fs::read(root.join("semicolon_inline/game_info.ini"))?;
+        assert!(!is_default_game_info(&p));
+        let default = std::str::from_utf8(GAME_INFO_PRESET)?;
+        assert!(!is_default_game_info(
+            default
+                .replace("KEKIndex=0", "KEKIndex=0\nKEKIndex=1")
+                .as_bytes()
+        ));
         Ok(())
     }
 

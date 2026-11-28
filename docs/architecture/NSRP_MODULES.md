@@ -304,3 +304,54 @@ GameCard_Info fields and other unqualified presets remain conservative
 fallback cases. SparseStorage and combined type-6 layouts remain
 unqualified; independent valid layout fixtures are still required.
 No new key handling or proprietary game extraction is introduced here.
+
+
+## Stage 411-440: independently qualified sparse and historical read paths
+
+The read-only NCA reader now handles a bounded single-section, rights-free
+NCA3 SparseStorage layout with ordinary plain/CTR data and the standard
+authenticated PFS0 or IVFC hierarchy. The mapping parser validates the
+root, all leaf starts/ends, record counts, monotonic logical coverage,
+physical extents and metadata separation before reading. Adjacent physical
+runs and zero holes are coalesced. Physical mapping is applied before the
+existing virtual-position section transform. The map is bounded to one
+million records and 64 MiB of metadata, with a 64 GiB logical-size limit.
+Compact archives may have a larger logical extent than their physical
+length; only the read-only header entry point admits this case after the
+separate physical region validation. Raw-copy/normalization/repack header
+bounds stay strict. No arbitrary sparse/metadata-hash, multi-section or
+compression combination is inferred from these observations.
+
+Independent synthetic fixtures produced with Python and compared to the
+pinned LibHac binary qualify eight sparse layouts (25 extracted files),
+including a six-leaf map with 4,150 records, plus a compact 98,304-byte
+archive with a 4,238,336-byte logical section (4 files). All logical bytes,
+random reads, corruption and cancellation checks passed. Standalone
+compact extraction was also compared within a bounded embedded region.
+The generic metadata, Control and extraction entry points work with an
+inert helper file; no actual external executable is needed on these paths.
+
+Legacy NCA2 independently encrypted FS-header sectors use the observed
+sector-zero tweak. Four plain/CTR PFS0 and RomFS fixtures match LibHac;
+two malformed continuous-tweak variants are rejected. The new read-only
+path checks FS header digests and nonoverlapping, declared extents.
+Legacy raw-writing operations are not broadened.
+
+The authenticated plain indirect overlay now reuses the validated virtual
+mapping reader with an inert clear-span description. It has no CTR-EX
+table and is compared against an independent modified full plain archive
+and LibHac output. The bounded uncompressed Type-6 overlay uses the
+existing validated CTR-EX span flags, verifies the whole IVFC image, and
+matches the independent full-image bytes. LibHac rejected the Type-6
+fixture, so this is source- and synthetic-image qualification, not
+direct LibHac parity. Other Type-6 combinations remain unqualified.
+
+XCI same-value duplicate fields also match hacbuild across all three
+native creation paths. Conflicting duplicate values and changed encrypted
+GameCard_Info fields remain unqualified. This batch does not embed new
+secrets or introduce new proprietary key acquisition paths.
+
+These new paths eliminate helper use for the tested layouts; the four
+LibHac compatibility branches and optional hacbuild branch remain for
+unqualified cases. No new retail-game merge/patch or emulator boot
+claim is made. Performance measurement remains synthetic.

@@ -14,6 +14,7 @@ use crate::{
         pfs0::Pfs0Index,
     },
     keys::KeySet,
+    ops::native_sparse::{SparseMap, supports_sparse, validate_region_for_read},
 };
 use aes::{Aes128, cipher::KeyInit};
 use anyhow::{Context, Result, bail, ensure};
@@ -110,17 +111,10 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
     let mut header = [0u8; NCA_XTS_HEADER_SIZE];
     file.read_exact(&mut header)?;
     let info = read_extraction_header(&header, keys)?;
-    info.validate_region_size(nca_size)?;
+    validate_region_for_read(&info, nca_size)?;
     let mut found = None;
     for section in &info.sections {
         check()?;
-        if section
-            .offset
-            .checked_add(section.size)
-            .is_none_or(|end| end > nca_size)
-        {
-            bail!("NCA section exceeds its container region");
-        }
         // Use the actual hierarchical SHA-256 PartitionFS data-layer
         // descriptor when present. Older simple metadata fixtures may
         // lack the descriptor, so retain their narrowly bounded probes.
@@ -130,9 +124,11 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
         let header_hash = &info.decrypted_header[hash_at..hash_at + 32];
         // Plain CTR cannot interpret sparse/compressed storage or skip-layer
         // hash encryption. Keep those on their explicit compatibility path.
-        if fs[5] != 0
-            || fs[0x100..0x140].iter().any(|b| *b != 0)
-            || fs[0x148..0x200].iter().any(|b| *b != 0)
+        let sparse = supports_sparse(fs, section, &info, nca_size);
+        if !sparse
+            && (fs[5] != 0
+                || fs[0x100..0x140].iter().any(|b| *b != 0)
+                || fs[0x148..0x200].iter().any(|b| *b != 0))
         {
             continue;
         }
@@ -140,18 +136,26 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
             continue;
         }
         let authenticated = partitionfs_integrity_required(fs, header_hash)?;
-        let mut plaintext = match section.encryption_type {
-            1 => SectionReader::new(&mut *file, nca_offset, section, None),
-            3 => SectionReader::new(
-                &mut *file,
-                nca_offset,
-                section,
-                Some(derive_section_key(&info, keys)?),
-            ),
-            2 if supports_xts_partition(fs, section) => SectionReader::new_verified_xts_partition(
-                &mut *file, nca_offset, section, &info, keys, cancel,
-            )?,
-            _ => continue,
+        let mut plaintext = if sparse {
+            SectionReader::new_sparse(
+                &mut *file, nca_offset, nca_size, section, &info, keys, cancel,
+            )?
+        } else {
+            match section.encryption_type {
+                1 => SectionReader::new(&mut *file, nca_offset, section, None),
+                3 => SectionReader::new(
+                    &mut *file,
+                    nca_offset,
+                    section,
+                    Some(derive_section_key(&info, keys)?),
+                ),
+                2 if supports_xts_partition(fs, section) => {
+                    SectionReader::new_verified_xts_partition(
+                        &mut *file, nca_offset, section, &info, keys, cancel,
+                    )?
+                }
+                _ => continue,
+            }
         };
         if authenticated && section.encryption_type != 2 {
             verify_partitionfs_hashes(&mut plaintext, fs, section.size, cancel)?;
@@ -227,6 +231,7 @@ pub(crate) struct SectionReader<'a, R: Read + Seek> {
     section: &'a NcaSection,
     section_key: Option<[u8; 16]>,
     plain_prefix: u64,
+    sparse: Option<Box<SparseMap>>,
     xts: Option<Box<XtsSectionState>>,
     position: u64,
 }
@@ -320,9 +325,31 @@ impl<'a, R: Read + Seek> SectionReader<'a, R> {
             section,
             section_key,
             plain_prefix: 0,
+            sparse: None,
             xts: None,
             position: 0,
         }
+    }
+
+    pub(crate) fn new_sparse(
+        file: &'a mut R,
+        nca_base: u64,
+        nca_size: u64,
+        section: &'a NcaSection,
+        info: &NcaInfo,
+        keys: &KeySet,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        let key = derive_section_key(info, keys)?;
+        let sparse = SparseMap::open(file, nca_base, nca_size, section, info, &key, cancel)?;
+        let mut reader = Self::new(
+            file,
+            nca_base,
+            section,
+            (section.encryption_type == 3).then_some(key),
+        );
+        reader.sparse = Some(Box::new(sparse));
+        Ok(reader)
     }
 
     pub(crate) fn new_verified_xts_partition(
@@ -582,8 +609,12 @@ impl<R: Read + Seek> Read for SectionReader<'_, R> {
             .nca_base
             .checked_add(nca_position)
             .ok_or_else(|| std::io::Error::other("NCA read offset overflow"))?;
-        self.file.seek(SeekFrom::Start(file_position))?;
-        let actual = self.file.read(&mut buf[..count])?;
+        let actual = if let Some(map) = self.sparse.as_ref() {
+            map.read_raw(self.file, self.nca_base, self.position, &mut buf[..count])?
+        } else {
+            self.file.seek(SeekFrom::Start(file_position))?;
+            self.file.read(&mut buf[..count])?
+        };
         if let Some(key) = self.section_key {
             let clear = self
                 .plain_prefix

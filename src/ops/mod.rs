@@ -14,6 +14,7 @@ pub mod native_meta;
 pub mod native_nca_builder;
 pub mod native_repack;
 pub mod native_romfs;
+pub(crate) mod native_sparse;
 pub(crate) mod native_xci;
 pub(crate) mod ncz_integrity;
 pub(crate) mod nsz_xci;

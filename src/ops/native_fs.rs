@@ -29,6 +29,7 @@ use crate::{
         native_repack::{
             IvfcLevel, ivfc_levels, verify_ivfc, verify_ivfc_reader, verify_ivfc_reader_parallel,
         },
+        native_sparse::{supports_sparse, validate_region_for_read},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -210,20 +211,13 @@ fn unpack_nca_region_selected(
     let mut header = [0u8; NCA_XTS_HEADER_SIZE];
     file.read_exact(&mut header)?;
     let info = read_extraction_header(&header, keys)?;
-    info.validate_region_size(nca_size)?;
+    validate_region_for_read(&info, nca_size)?;
     ensure!(!info.sections.is_empty(), "NCA has no filesystem sections");
     // Refuse unsupported mixed sections *before* extracting any files.
     // In update Programs, an ExeFS section often precedes a BKTR RomFS:
     // extracting ExeFS first would just waste time before fallback.
     for section in &info.sections {
         ensure_not_cancelled(cancel)?;
-        ensure!(
-            section
-                .offset
-                .checked_add(section.size)
-                .is_some_and(|end| end <= nca_size),
-            "NCA section exceeds file"
-        );
         let start = 0x400 + section.index * 0x200;
         let fs = &info.decrypted_header[start..start + 0x200];
         if (!want_romfs && fs[2] == 0) || (!want_exefs && fs[2] == 1) {
@@ -239,19 +233,14 @@ fn unpack_nca_region_selected(
             "NCA has a filesystem section requiring legacy fallback"
         );
         let hash_at = 0x280 + section.index * 32;
-        validate_standard_storage(fs, section, &info.decrypted_header[hash_at..hash_at + 32])?;
+        if !supports_sparse(fs, section, &info, nca_size) {
+            validate_standard_storage(fs, section, &info.decrypted_header[hash_at..hash_at + 32])?;
+        }
     }
     let mut stats = NativeFsStats::default();
 
     for section in &info.sections {
         ensure_not_cancelled(cancel)?;
-        ensure!(
-            section
-                .offset
-                .checked_add(section.size)
-                .is_some_and(|end| end <= nca_size),
-            "NCA section is outside file"
-        );
         let fs_offset = 0x400 + section.index * 0x200;
         let fs_header = &info.decrypted_header[fs_offset..fs_offset + 0x200];
         if (!want_romfs && fs_header[2] == 0) || (!want_exefs && fs_header[2] == 1) {
@@ -267,7 +256,17 @@ fn unpack_nca_region_selected(
                 || skip_hash_romfs_prefix(fs_header, section).is_some(),
             "NCA filesystem encryption requires legacy fallback"
         );
-        let mut reader = if crypt_type == 5 {
+        let mut reader = if supports_sparse(fs_header, section, &info, nca_size) {
+            SectionReader::new_sparse(
+                &mut file,
+                nca_base,
+                nca_size,
+                section,
+                &info,
+                keys,
+                Some(cancel),
+            )?
+        } else if crypt_type == 5 {
             SectionReader::new_skip_hash_romfs(&mut file, nca_base, section, &info, keys)?
         } else if crypt_type == 2 && supports_xts_romfs(fs_header, section) {
             SectionReader::new_xts_romfs(&mut file, nca_base, section, &info, keys)?
@@ -302,9 +301,17 @@ fn unpack_nca_region_selected(
     Ok(stats)
 }
 
+fn qualified_indirect_overlay(fs: &[u8], section: &NcaSection) -> bool {
+    section.encryption_type == 4
+        || (section.encryption_type == 1
+            && crate::formats::bktr::plain_indirect_extent(fs, section.size).is_some())
+        || (section.encryption_type == 6
+            && crate::formats::bktr::supports_skip_hash_indirect(fs, section.size))
+}
+
 /// Base/update overlays are decoded on demand. The virtual IVFC image never
-/// needs to be materialized to disk. Unsupported AES-CTR-EX skip-layer-hash
-/// and uncommon filesystem layouts fail closed to the LibHac fallback.
+/// needs to be materialized to disk. Only qualified indirect and skip-layer
+/// layouts are accepted; other combinations retain compatibility fallback.
 pub fn unpack_patched_nca(
     patch_path: &Path,
     base_path: &Path,
@@ -332,11 +339,11 @@ pub fn unpack_patched_nca(
     crate::formats::nca::validate_extraction_fs_hashes(&patch_info)?;
     patch_info.validate_region_size(patch_size)?;
     // A complete replacement filesystem is independent of the base.
-    if !patch_info
-        .sections
-        .iter()
-        .any(|section| section.encryption_type == 4)
-    {
+    if !patch_info.sections.iter().any(|section| {
+        let fs = &patch_info.decrypted_header
+            [0x400 + section.index * 0x200..0x600 + section.index * 0x200];
+        qualified_indirect_overlay(fs, section)
+    }) {
         return unpack_nca_selected(patch_path, output, keys, cancel, want_romfs, want_exefs);
     }
     let mut base = crate::atomic_file::open_stable_input(base_path)?;
@@ -382,13 +389,14 @@ pub fn unpack_patched_nca(
         );
         let fs = &patch_info.decrypted_header
             [0x400 + section.index * 0x200..0x600 + section.index * 0x200];
+        let overlay = qualified_indirect_overlay(fs, section);
         ensure!(
             matches!((fs[2], fs[3]), (0, 3) | (1, 2))
                 && fs[4] == section.encryption_type
-                && matches!(section.encryption_type, 1 | 3 | 4),
+                && (matches!(section.encryption_type, 1 | 3) || overlay),
             "Patch NCA section type requires legacy fallback"
         );
-        if section.encryption_type != 4 {
+        if !overlay {
             let hash_at = 0x280 + section.index * 32;
             validate_standard_storage(
                 fs,
@@ -396,13 +404,17 @@ pub fn unpack_patched_nca(
                 &patch_info.decrypted_header[hash_at..hash_at + 32],
             )?;
         }
-        if section.encryption_type == 4 {
+        if overlay {
             ensure!(fs[2] == 0 && fs[3] == 3, "BKTR section is not RomFS IVFC");
             let hash_at = 0x280 + section.index * 0x20;
             crate::integrity::require_match(
                 patch_info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
                 "BKTR filesystem header SHA256 does not match NCA section descriptor",
             )?;
+            ensure!(
+                !has_patch_section,
+                "Multiple indirect RomFS overlays require compatibility validation"
+            );
             has_patch_section = true;
         }
     }
@@ -417,7 +429,15 @@ pub fn unpack_patched_nca(
             .is_some_and(|v| v <= base_size),
         "Base NCA RomFS exceeds the file"
     );
-    let patch_key = derive_section_key(&patch_info, keys)?;
+    let patch_key = if patch_info
+        .sections
+        .iter()
+        .any(|s| matches!(s.encryption_type, 3 | 4 | 6))
+    {
+        derive_section_key(&patch_info, keys)?
+    } else {
+        [0; 16]
+    };
     let base_key = match base_romfs.encryption_type {
         1 => None,
         3 => Some(derive_section_key(&base_info, keys)?),
@@ -429,7 +449,7 @@ pub fn unpack_patched_nca(
         ensure_not_cancelled(cancel)?;
         let fs = &patch_info.decrypted_header
             [0x400 + section.index * 0x200..0x600 + section.index * 0x200];
-        if section.encryption_type == 4 {
+        if qualified_indirect_overlay(fs, section) {
             if !want_romfs {
                 continue;
             }
@@ -440,16 +460,16 @@ pub fn unpack_patched_nca(
             // All verification and extraction workers reuse the validated
             // immutable map with independent source handles.
             let reader_template = reader.shared_template(base_path, patch_path)?;
-            if compressed_base {
+            if compressed_base || section.encryption_type != 4 {
                 ensure!(
                     fs[0xc8..0xe8].iter().any(|&b| b != 0),
-                    "Compressed base BKTR overlay requires authenticated IVFC"
+                    "Qualified indirect overlay requires authenticated IVFC"
                 );
                 let workers = num_cpus::get().min(4);
                 verify_ivfc_reader_parallel(&mut reader, fs, virtual_size, cancel, workers, || {
                     reader_template.open()
                 })
-                .context("Compressed base BKTR overlay physical IVFC")?;
+                .context("Indirect overlay physical IVFC")?;
                 reader_template.validate_sources()?;
             }
             if fs[0x178..0x1a0].iter().any(|byte| *byte != 0) {
@@ -2138,6 +2158,92 @@ mod tests {
         );
         assert_eq!(fs::read(source)?, original);
         println!("STAGE365_SKIP_HASH clear_encrypted_boundary=4 extracted=4 corruption_rejected=3");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent Stage424 synthetic full indirect/skip-layer references"]
+    fn stage425_authenticated_indirect_and_type6_matrix() -> Result<()> {
+        let qa = std::env::current_dir()?.join("_qa");
+        let root = qa.join("stage424_indirect_reference");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let base = qa.join("stage311_ivfc_reference/plain.nca");
+        let base_bytes = fs::read(&base)?;
+        let cancel = AtomicBool::new(false);
+        let temp = tempfile::tempdir()?;
+        let logical = fs::read(root.join("logical.bin"))?;
+        for (case, typ) in [
+            ("ordinary_bktr", 4),
+            ("plain_indirect", 1),
+            ("skip_hash_type6", 6),
+        ] {
+            let source = root.join(format!("{case}.nca"));
+            let bytes = fs::read(&source)?;
+            let out = temp.path().join(case);
+            let stats = unpack_patched_nca(&source, &base, &out, &keys, &cancel, true, false)?;
+            assert_eq!(stats.romfs_files, 4);
+            for name in ["a.txt", "empty.bin", "nested/b.bin", "nested/short.txt"] {
+                assert_eq!(
+                    fs::read(out.join("romfs").join(name))?,
+                    fs::read(root.join("expected").join(name))?
+                );
+                if typ != 6 {
+                    assert_eq!(
+                        fs::read(out.join("romfs").join(name))?,
+                        fs::read(root.join(format!("{case}_libhac")).join(name))?
+                    );
+                }
+            }
+            let base_info = decrypt_header(&base_bytes, &keys)?;
+            let patch_info = decrypt_header(&bytes, &keys)?;
+            let sec = &patch_info.sections[0];
+            let fs_header = &patch_info.decrypted_header[0x400..0x600];
+            let patch_key = if typ == 1 {
+                [0; 16]
+            } else {
+                derive_section_key(&patch_info, &keys)?
+            };
+            let mut reader = BktrVirtualReader::open(
+                &base,
+                &source,
+                &base_info.sections[0],
+                sec,
+                fs_header,
+                None,
+                patch_key,
+            )?;
+            let mut decoded = Vec::new();
+            reader.read_to_end(&mut decoded)?;
+            assert_eq!(decoded, logical);
+            if typ != 4 {
+                for (i, offset) in [
+                    sec.offset,
+                    sec.offset + 0x3000,
+                    sec.offset + read_u64(fs_header, 0x100)? + 4,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let mut bad = bytes.clone();
+                    bad[offset as usize] ^= 1;
+                    let path = temp.path().join(format!("{case}-bad-{i}.nca"));
+                    fs::write(&path, bad)?;
+                    let dest = temp.path().join(format!("{case}-rejected-{i}"));
+                    assert!(
+                        unpack_patched_nca(&path, &base, &dest, &keys, &cancel, true, false)
+                            .is_err()
+                    );
+                    assert!(!dest.exists());
+                }
+            }
+            assert_eq!(fs::read(&source)?, bytes);
+            println!(
+                "STAGE425_INDIRECT case={case} files=4 logical_exact=true helper_parity={} corruption_rejected={}",
+                typ != 6,
+                if typ == 4 { 0 } else { 3 }
+            );
+        }
+        assert_eq!(fs::read(base)?, base_bytes);
         Ok(())
     }
 

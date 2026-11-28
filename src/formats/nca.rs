@@ -84,6 +84,10 @@ pub struct CryptoSpan {
 }
 
 pub fn decrypt_header(encrypted_header: &[u8], keys: &KeySet) -> Result<NcaInfo> {
+    parse_decrypted_header(decode_header_bytes(encrypted_header, keys)?, false)
+}
+
+fn decode_header_bytes(encrypted_header: &[u8], keys: &KeySet) -> Result<Vec<u8>> {
     if encrypted_header.len() < NCA_XTS_HEADER_SIZE {
         bail!("NCA header is too short");
     }
@@ -99,7 +103,7 @@ pub fn decrypt_header(encrypted_header: &[u8], keys: &KeySet) -> Result<NcaInfo>
         bail!("NCA magic mismatch");
     }
 
-    parse_decrypted_header(header)
+    Ok(header)
 }
 
 /// Explicit read-only compatibility for already decrypted NCA3 headers.
@@ -109,15 +113,41 @@ pub fn decrypt_header(encrypted_header: &[u8], keys: &KeySet) -> Result<NcaInfo>
 /// has a matching nonzero digest and the declared extents are bounded.
 pub(crate) fn read_extraction_header(data: &[u8], keys: &KeySet) -> Result<NcaInfo> {
     if data.get(0x200..0x204) != Some(b"NCA3") {
-        let info = decrypt_header(data, keys)?;
+        let mut header = decode_header_bytes(data, keys)?;
+        // NCA2 stores each FS header as an independent XTS sector with
+        // its own sector-zero tweak. NCA3 uses continuous sector numbers.
+        // Only the read-only entry point admits this historical layout;
+        // no normalization or archive writer behavior changes.
+        if &header[0x200..0x204] == b"NCA2" {
+            let header_key = keys
+                .prod_key("header_key")
+                .context("header_key unavailable")?;
+            for at in (0x400..NCA_XTS_HEADER_SIZE).step_by(0x200) {
+                header[at..at + 0x200].copy_from_slice(&data[at..at + 0x200]);
+                nca_xts_transform(&mut header[at..at + 0x200], header_key, false)?;
+            }
+        }
+        let info = parse_decrypted_header(header, true)?;
         validate_extraction_fs_hashes(&info)?;
+        if &info.decrypted_header[0x200..0x204] == b"NCA2" {
+            ensure!(!info.sections.is_empty(), "Legacy NCA2 has no sections");
+            for sec in &info.sections {
+                let fs_at = 0x400 + sec.index * 0x200;
+                let hash_at = 0x280 + sec.index * 32;
+                let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
+                crate::integrity::require_match(
+                    info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
+                    "NCA2 filesystem header digest mismatch",
+                )?;
+            }
+        }
         return Ok(info);
     }
     ensure!(
         data.len() >= NCA_XTS_HEADER_SIZE,
         "Clear NCA3 header truncated"
     );
-    let info = parse_decrypted_header(data[..NCA_XTS_HEADER_SIZE].to_vec())?;
+    let info = parse_decrypted_header(data[..NCA_XTS_HEADER_SIZE].to_vec(), true)?;
     ensure!(!info.sections.is_empty(), "Clear NCA3 has no sections");
     let declared = u64::from_le_bytes(info.decrypted_header[0x208..0x210].try_into()?);
     ensure!(
@@ -157,7 +187,7 @@ pub(crate) fn validate_extraction_fs_hashes(info: &NcaInfo) -> Result<()> {
     Ok(())
 }
 
-fn parse_decrypted_header(header: Vec<u8>) -> Result<NcaInfo> {
+fn parse_decrypted_header(header: Vec<u8>, read_only_sparse: bool) -> Result<NcaInfo> {
     let content_type = header[0x205];
     let key_area_index = header[0x207];
     let key_generation = header[0x206].max(header[0x220]);
@@ -211,10 +241,22 @@ fn parse_decrypted_header(header: Vec<u8>) -> Result<NcaInfo> {
                 && extents.windows(2).all(|w| w[0].1 <= w[1].0),
             "NCA3 sections overlap or alias the header"
         );
+        // Sparse descriptors carry virtual section extents that can
+        // exceed the physical archive length. Only the read-only header
+        // entry point may defer this bound to the qualified sparse parser.
+        // All raw-copy, normalization and repacking callers stay strict.
+        let compact_sparse = read_only_sparse && sections.len() == 1 && {
+            let at = 0x400 + sections[0].index * 0x200;
+            let fs = &header[at..at + 0x200];
+            let digest_at = 0x280 + sections[0].index * 32;
+            &fs[0x158..0x15c] == b"BKTR"
+                && fs[0x170..0x172].iter().any(|&b| b != 0)
+                && header[digest_at..digest_at + 32] == Sha256::digest(fs)[..]
+        };
         ensure!(
             declared == 0
                 || (declared >= NCA_XTS_HEADER_SIZE as u64
-                    && extents.last().is_none_or(|e| e.1 <= declared)),
+                    && (compact_sparse || extents.last().is_none_or(|e| e.1 <= declared))),
             "NCA3 section exceeds declared content size"
         );
     }

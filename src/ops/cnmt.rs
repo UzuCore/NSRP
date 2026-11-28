@@ -1158,6 +1158,53 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "independent synthetic sparse and NCA2 workflow references"]
+    fn stage419_metadata_and_control_native_without_helper() -> Result<()> {
+        let qa = std::env::current_dir()?.join("_qa");
+        let sparse = qa.join("stage422_sparse_extended");
+        let old = qa.join("stage414_legacy_header_reference");
+        let temp = tempfile::tempdir()?;
+        let prod = temp.path().join("prod.keys");
+        fs::copy(sparse.join("synthetic.keys"), &prod)?;
+        let helper = temp.path().join("hactoolnet.exe");
+        fs::write(&helper, b"not executable; native must succeed")?;
+        let cancel = AtomicBool::new(false);
+        let expected = fs::read(qa.join("stage334_metadata_edit_reference/old.cnmt"))?;
+        for (i, source) in [
+            sparse.join("metadata_plain.nca"),
+            sparse.join("metadata_ctr.nca"),
+            old.join("meta_nca2_reset.nca"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = temp.path().join(format!("meta-{i}"));
+            let result =
+                parse_cnmt_nca_file(&source, "fixture.cnmt.nca", &out, &helper, &prod, &cancel)?;
+            assert_eq!(result.raw, expected);
+            assert!(
+                !out.exists(),
+                "No plaintext helper staging on native success"
+            );
+        }
+        let out = temp.path().join("control");
+        extract_control_romfs(
+            &sparse.join("control_plain.nca"),
+            &out,
+            &helper,
+            &prod,
+            &cancel,
+        )?;
+        assert_eq!(
+            fs::read(out.join("control.nacp"))?,
+            fs::read(sparse.join("expected_control.nacp"))?
+        );
+        assert_eq!(fs::read(&helper)?, b"not executable; native must succeed");
+        println!("STAGE419_WORKFLOWS metadata=3 control=1 helper_required=false");
+        Ok(())
+    }
+
+    #[test]
     fn stage386_compatibility_output_requires_unique_bounded_metadata() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();

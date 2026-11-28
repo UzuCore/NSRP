@@ -751,6 +751,46 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "independent compact synthetic sparse NCA"]
+    fn stage428_general_extract_compact_sparse_without_helper() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage426_compact_sparse");
+        let temp = tempfile::tempdir()?;
+        let prod = temp.path().join("prod.keys");
+        fs::copy(root.join("synthetic.keys"), &prod)?;
+        let helper = temp.path().join("hactoolnet.exe");
+        fs::write(&helper, b"not executable; native must succeed")?;
+        let source = root.join("compact.nca");
+        let package = temp.path().join("fixture.nsp");
+        crate::formats::pfs0::build_from_paths(&[("fixture.nca".into(), source)], &package)?;
+        let out = temp.path().join("output");
+        let result = extract(
+            &package,
+            &out,
+            &temp.path().join("work"),
+            &helper,
+            &prod,
+            &ExtractOptions::default(),
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &mut |_| {},
+        )?;
+        assert!(!result.is_empty());
+        let expected = fs::read(root.join("libhac/a.txt"))?;
+        let mut matches = 0;
+        for file in walkdir::WalkDir::new(&out).follow_links(false) {
+            let file = file?;
+            if file.file_type().is_file() && file.file_name() == "a.txt" {
+                assert_eq!(fs::read(file.path())?, expected);
+                matches += 1;
+            }
+        }
+        assert_eq!(matches, 1);
+        assert_eq!(fs::read(&helper)?, b"not executable; native must succeed");
+        println!("STAGE428_GENERAL_EXTRACT compact_sparse=true helper_required=false");
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "independent Stage334 synthetic plain metadata fixture"]
     fn stage398_general_extract_keeps_raw_after_integrity_failure() -> Result<()> {
         let reference = std::env::current_dir()?.join("_qa/stage334_metadata_edit_reference");

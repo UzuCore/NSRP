@@ -243,6 +243,100 @@ pub struct BktrRelocationTable {
     pub entries: Vec<BktrRelocationEntry>,
 }
 
+/// The independently qualified plain indirect layout has a single
+/// relocation tree after the patch payload and no crypto table or other
+/// extension. Only authenticated standard IVFC overlays use this path.
+pub(crate) fn plain_indirect_extent(fs: &[u8], section_size: u64) -> Option<(u64, u64)> {
+    if fs.len() != 0x200
+        || fs[2..6] != [0, 3, 1, 0]
+        || &fs[8..12] != b"IVFC"
+        || fs[0x10..0x14] != 32u32.to_le_bytes()
+        || fs[0xc8..0xe8].iter().all(|&b| b == 0)
+        || fs[0x120..0x200].iter().any(|&b| b != 0)
+        || &fs[0x110..0x114] != b"BKTR"
+        || LittleEndian::read_u32(&fs[0x114..0x118]) != 1
+        || fs[0x11c..0x120].iter().any(|&b| b != 0)
+    {
+        return None;
+    }
+    let offset = LittleEndian::read_u64(&fs[0x100..0x108]);
+    let size = LittleEndian::read_u64(&fs[0x108..0x110]);
+    let count = LittleEndian::read_u32(&fs[0x118..0x11c]) as usize;
+    let buckets = count.div_ceil((NODE_SIZE - NODE_HEADER_SIZE) / RELOC_ENTRY_SIZE);
+    if !(1..=1_000_000).contains(&count)
+        || buckets > (NODE_SIZE - NODE_HEADER_SIZE) / 8
+        || size != (1 + buckets) as u64 * NODE_SIZE as u64
+        || offset == 0
+        || !offset.is_multiple_of(0x200)
+        || offset.checked_add(size) != Some(section_size)
+    {
+        return None;
+    }
+    Some((offset, size))
+}
+
+/// Type-6 qualification is limited to the authenticated unsalted IVFC
+/// layout with explicit CTR-EX clear/encrypted span flags. The two lookup
+/// tables retain the ordinary section CTR representation. No sparse or
+/// compressed combination is enabled by this predicate.
+pub(crate) fn supports_skip_hash_indirect(fs: &[u8], section_size: u64) -> bool {
+    fs.len() == 0x200
+        && fs[2..6] == [0, 3, 6, 0]
+        && &fs[8..12] == b"IVFC"
+        && fs[0x10..0x14] == 32u32.to_le_bytes()
+        && fs[0xc8..0xe8].iter().any(|&b| b != 0)
+        && fs[0x148..0x200].iter().all(|&b| b == 0)
+        && &fs[0x110..0x114] == b"BKTR"
+        && &fs[0x130..0x134] == b"BKTR"
+        && LittleEndian::read_u32(&fs[0x114..0x118]) == 1
+        && LittleEndian::read_u32(&fs[0x134..0x138]) == 1
+        && fs[0x11c..0x120].iter().all(|&b| b == 0)
+        && fs[0x13c..0x140].iter().all(|&b| b == 0)
+        && patch_table_ranges(fs, section_size).is_ok()
+}
+
+pub(crate) fn collect_plain_indirect<R: Read + Seek>(
+    reader: &mut R,
+    nca_base: u64,
+    nca_size: u64,
+    section_offset: u64,
+    section_size: u64,
+    fs: &[u8],
+) -> Result<(BktrRelocationTable, BktrSectionInfo)> {
+    let (offset, size) =
+        plain_indirect_extent(fs, section_size).context("Unsupported plain indirect geometry")?;
+    ensure!(
+        section_offset
+            .checked_add(section_size)
+            .is_some_and(|e| e <= nca_size),
+        "Plain indirect section exceeds input"
+    );
+    let count = LittleEndian::read_u32(&fs[0x118..0x11c]) as usize;
+    let buckets = count.div_ceil((NODE_SIZE - NODE_HEADER_SIZE) / RELOC_ENTRY_SIZE);
+    let mut tree = vec![0; usize::try_from(size)?];
+    let at = nca_base
+        .checked_add(section_offset)
+        .and_then(|v| v.checked_add(offset))
+        .context("Plain indirect offset overflow")?;
+    reader.seek(SeekFrom::Start(at))?;
+    reader.read_exact(&mut tree)?;
+    let relocation = parse_relocation_tree(&tree, count, buckets, NODE_SIZE, offset)?;
+    // A validated inert clear mapping cannot invoke AES. The relocation
+    // reader can share its existing bounded virtual I/O path.
+    let crypto = BktrSectionInfo {
+        section_offset,
+        section_size,
+        bktr_offset: offset,
+        secure_value: 0,
+        entries: vec![AesCtrExEntry {
+            offset: 0,
+            encrypted: false,
+            generation: 0,
+        }],
+    };
+    Ok((relocation, crypto))
+}
+
 /// Decode the on-disk BKTR indirect (relocation) table. The table itself is
 /// encrypted with the regular NCA AES-CTR counter, not the per-subsection
 /// AES-CTR-EX counter used by the patched data region.
@@ -307,6 +401,17 @@ pub fn collect_relocations_from_reader<R: Read + Seek>(
     let ctr = normal_section_counter(fs_header);
     nca_ctr_xcrypt_range(&mut tree, section_key, &ctr, section_offset + tree_offset)?;
 
+    parse_relocation_tree(&tree, total_count, bucket_count, node_bytes, tree_offset)
+}
+
+fn parse_relocation_tree(
+    tree: &[u8],
+    total_count: usize,
+    bucket_count: usize,
+    node_bytes: usize,
+    tree_offset: u64,
+) -> Result<BktrRelocationTable> {
+    let per_node = (NODE_SIZE - NODE_HEADER_SIZE) / RELOC_ENTRY_SIZE;
     let actual_buckets = LittleEndian::read_u32(&tree[4..8]) as usize;
     let virtual_size = LittleEndian::read_u64(&tree[8..16]);
     if LittleEndian::read_u32(&tree[0..4]) != 0

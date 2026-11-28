@@ -1,0 +1,666 @@
+//! Bounded standalone SparseStorage for the independently qualified
+//! single-section NCA3 layouts. This is an original reader of the observed
+//! packed mapping records, not an imported third-party implementation.
+//! Physical remapping precedes ordinary section decryption; the caller
+//! must authenticate the complete resulting PFS0/IVFC image before use.
+
+use crate::{
+    crypto::nca_ctr_xcrypt_range,
+    formats::nca::{NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection},
+    integrity::require_match,
+};
+use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{self, Read, Seek, SeekFrom},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+const NODE: usize = 0x4000;
+const PER_LEAF: usize = (NODE - 16) / 20;
+const MAX_ENTRIES: usize = 1_000_000;
+const MAX_TREE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_VIRTUAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("bounded record"))
+}
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("bounded record"))
+}
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    ensure!(
+        !cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
+        "operation cancelled"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    start: u64,
+    end: u64,
+    physical: Option<u64>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SparseMap {
+    spans: Vec<Span>,
+    size: u64,
+    physical_base: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SparseLayout {
+    offset: u64,
+    bytes: usize,
+    count: usize,
+    generation: u16,
+    physical_base: u64,
+}
+
+fn layout(fs: &[u8], section: &NcaSection, info: &NcaInfo, nca_size: u64) -> Option<SparseLayout> {
+    if fs.len() != 0x200
+        || &info.decrypted_header[0x200..0x204] != b"NCA3"
+        || info.sections.len() != 1
+        || info.rights_id.iter().any(|&x| x != 0)
+        || fs[5] != 0
+        || !matches!(fs[4], 1 | 3)
+        || fs[4] != section.encryption_type
+        || fs[0x100..0x140].iter().any(|&x| x != 0)
+        || fs[0x172..0x200].iter().any(|&x| x != 0)
+        || &fs[0x158..0x15c] != b"BKTR"
+        || u32_at(fs, 0x15c) != 1
+        || u32_at(fs, 0x164) != 0
+    {
+        return None;
+    }
+    // Only fully authenticated, independently exercised logical images.
+    let integrity = match (fs[2], fs[3]) {
+        (1, 2) => u32_at(fs, 0x2c) == 2 && fs[8..40].iter().any(|&x| x != 0),
+        (0, 3) => {
+            &fs[8..12] == b"IVFC"
+                && u32_at(fs, 0x10) == 32
+                && fs[0xc8..0xe8].iter().any(|&x| x != 0)
+        }
+        _ => false,
+    };
+    if !integrity {
+        return None;
+    }
+    let hash_at = 0x280 + section.index * 32;
+    if info.decrypted_header[hash_at..hash_at + 32] != Sha256::digest(fs)[..] {
+        return None;
+    }
+    let count = u32_at(fs, 0x160) as usize;
+    if !(1..=MAX_ENTRIES).contains(&count) {
+        return None;
+    }
+    let leaves = count.div_ceil(PER_LEAF);
+    if leaves > (NODE - 16) / 8 {
+        return None;
+    }
+    let bytes = (1 + leaves).checked_mul(NODE)?;
+    let offset = u64_at(fs, 0x148);
+    let physical_base = u64_at(fs, 0x168);
+    let generation = u16::from_le_bytes(fs[0x170..0x172].try_into().ok()?);
+    let declared = u64_at(&info.decrypted_header, 0x208);
+    let end = physical_base
+        .checked_add(offset)?
+        .checked_add(bytes as u64)?;
+    if bytes > MAX_TREE_BYTES
+        || u64_at(fs, 0x150) != bytes as u64
+        || generation == 0
+        || physical_base != section.offset
+        || physical_base < NCA_XTS_HEADER_SIZE as u64
+        || !offset.is_multiple_of(16)
+        || offset == 0
+        || declared == 0
+        || end > declared
+        || declared > nca_size
+        || end > nca_size
+        || section.size == 0
+        || section.size > MAX_VIRTUAL_BYTES
+    {
+        return None;
+    }
+    Some(SparseLayout {
+        offset,
+        bytes,
+        count,
+        generation,
+        physical_base,
+    })
+}
+
+pub(crate) fn supports_sparse(
+    fs: &[u8],
+    section: &NcaSection,
+    info: &NcaInfo,
+    nca_size: u64,
+) -> bool {
+    layout(fs, section, info, nca_size).is_some()
+}
+
+/// The ordinary raw-section bound is still mandatory everywhere else.
+/// A compact standalone sparse archive has an independently bounded
+/// physical map and a larger virtual section length.
+pub(crate) fn validate_region_for_read(info: &NcaInfo, nca_size: u64) -> Result<()> {
+    if &info.decrypted_header[0x200..0x204] == b"NCA2" {
+        let declared = u64_at(&info.decrypted_header, 0x208);
+        let mut extents = info
+            .sections
+            .iter()
+            .map(|s| (s.offset, s.offset + s.size))
+            .collect::<Vec<_>>();
+        extents.sort_unstable();
+        ensure!(
+            declared >= NCA_XTS_HEADER_SIZE as u64
+                && declared <= nca_size
+                && extents
+                    .first()
+                    .is_some_and(|e| e.0 >= NCA_XTS_HEADER_SIZE as u64)
+                && extents.last().is_some_and(|e| e.1 <= declared)
+                && extents.windows(2).all(|w| w[0].1 <= w[1].0),
+            "Legacy NCA2 read extent invalid"
+        );
+    }
+    if info.sections.len() == 1 {
+        let section = &info.sections[0];
+        let at = 0x400 + section.index * 0x200;
+        let fs = &info.decrypted_header[at..at + 0x200];
+        if supports_sparse(fs, section, info, nca_size) {
+            return Ok(());
+        }
+    }
+    info.validate_region_size(nca_size)
+}
+
+impl SparseMap {
+    pub(crate) fn open<R: Read + Seek>(
+        reader: &mut R,
+        nca_base: u64,
+        nca_size: u64,
+        section: &NcaSection,
+        info: &NcaInfo,
+        key: &[u8; 16],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        check_cancel(cancel)?;
+        let at = 0x400 + section.index * 0x200;
+        let fs = &info.decrypted_header[at..at + 0x200];
+        let l =
+            layout(fs, section, info, nca_size).context("Unsupported standalone sparse layout")?;
+        let tree_at = l
+            .physical_base
+            .checked_add(l.offset)
+            .context("Sparse tree position overflow")?;
+        let absolute = nca_base
+            .checked_add(tree_at)
+            .context("Sparse input position overflow")?;
+        let mut tree = vec![0; l.bytes];
+        reader.seek(SeekFrom::Start(absolute))?;
+        let mut counter = section.counter;
+        counter[4..8].copy_from_slice(&(u32::from(l.generation) << 16).to_be_bytes());
+        // Bounded, cancel-aware metadata reads. Do not expose key bytes.
+        for (i, chunk) in tree.chunks_mut(1024 * 1024).enumerate() {
+            check_cancel(cancel)?;
+            reader.read_exact(chunk)?;
+            nca_ctr_xcrypt_range(chunk, key, &counter, tree_at + i as u64 * 1024 * 1024)?;
+        }
+        Self::parse(
+            &tree,
+            l.count,
+            section.size,
+            l.offset,
+            l.physical_base,
+            cancel,
+        )
+    }
+
+    fn parse(
+        tree: &[u8],
+        count: usize,
+        size: u64,
+        physical_limit: u64,
+        physical_base: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        check_cancel(cancel)?;
+        ensure!(
+            (1..=MAX_ENTRIES).contains(&count) && size > 0,
+            "Invalid sparse mapping size"
+        );
+        let leaves = count.div_ceil(PER_LEAF);
+        ensure!(
+            leaves <= (NODE - 16) / 8 && tree.len() == (1 + leaves) * NODE,
+            "Unsupported sparse tree extent"
+        );
+        require_match(
+            u32_at(tree, 0) == 0 && u32_at(tree, 4) as usize == leaves && u64_at(tree, 8) == size,
+            "Sparse mapping root extent mismatch",
+        )?;
+        let mut spans: Vec<Span> = Vec::with_capacity(count);
+        let mut leaf_start = 0;
+        for index in 0..leaves {
+            check_cancel(cancel)?;
+            let at = (index + 1) * NODE;
+            let leaf = &tree[at..at + NODE];
+            let n = (count - index * PER_LEAF).min(PER_LEAF);
+            let leaf_end = u64_at(leaf, 8);
+            require_match(
+                u32_at(leaf, 0) as usize == index
+                    && u32_at(leaf, 4) as usize == n
+                    && leaf_end > leaf_start
+                    && leaf_end <= size
+                    && u64_at(tree, 16 + index * 8) == leaf_start,
+                "Sparse mapping leaf extent mismatch",
+            )?;
+            for i in 0..n {
+                check_cancel(cancel)?;
+                let record = 16 + i * 20;
+                let start = u64_at(leaf, record);
+                let physical = u64_at(leaf, record + 8);
+                let storage = u32_at(leaf, record + 16);
+                let end = if i + 1 < n {
+                    u64_at(leaf, record + 20)
+                } else {
+                    leaf_end
+                };
+                require_match(
+                    (i != 0 || start == leaf_start)
+                        && start < end
+                        && end <= leaf_end
+                        && spans.last().is_none_or(|p| p.end == start)
+                        && storage <= 1
+                        && physical <= i64::MAX as u64,
+                    "Sparse mapping entry mismatch",
+                )?;
+                let physical = if storage == 0 {
+                    require_match(
+                        physical
+                            .checked_add(end - start)
+                            .is_some_and(|p| p <= physical_limit),
+                        "Sparse mapping aliases metadata or exceeds data region",
+                    )?;
+                    Some(physical)
+                } else {
+                    None
+                };
+                // Coalesce contiguous physical spans and consecutive
+                // holes. A read never needs to seek for every tiny record.
+                if let Some(last) = spans.last_mut()
+                    && last.end == start
+                    && match (last.physical, physical) {
+                        (None, None) => true,
+                        (Some(p), Some(q)) => p.checked_add(last.end - last.start) == Some(q),
+                        _ => false,
+                    }
+                {
+                    last.end = end;
+                } else {
+                    spans.push(Span {
+                        start,
+                        end,
+                        physical,
+                    });
+                }
+            }
+            leaf_start = leaf_end;
+        }
+        require_match(
+            leaf_start == size
+                && spans.first().is_some_and(|s| s.start == 0)
+                && spans.last().is_some_and(|s| s.end == size),
+            "Sparse mapping coverage mismatch",
+        )?;
+        Ok(Self {
+            spans,
+            size,
+            physical_base,
+        })
+    }
+
+    /// Read one validated raw span, zero-filling holes. The higher layer
+    /// applies any ordinary section transform using the virtual position.
+    pub(crate) fn read_raw<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        nca_base: u64,
+        position: u64,
+        buf: &mut [u8],
+    ) -> io::Result<usize> {
+        if position >= self.size || buf.is_empty() {
+            return Ok(0);
+        }
+        let i = self.spans.partition_point(|s| s.start <= position);
+        let span = self
+            .spans
+            .get(
+                i.checked_sub(1)
+                    .ok_or_else(|| io::Error::other("Sparse map gap"))?,
+            )
+            .ok_or_else(|| io::Error::other("Sparse map gap"))?;
+        if position >= span.end {
+            return Err(io::Error::other("Sparse map gap"));
+        }
+        let n = (span.end - position).min(buf.len() as u64) as usize;
+        if let Some(p) = span.physical {
+            let at = nca_base
+                .checked_add(self.physical_base)
+                .and_then(|v| v.checked_add(p))
+                .and_then(|v| v.checked_add(position - span.start))
+                .ok_or_else(|| io::Error::other("Sparse read overflow"))?;
+            reader.seek(SeekFrom::Start(at))?;
+            reader.read_exact(&mut buf[..n])?;
+        } else {
+            buf[..n].fill(0);
+        }
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        formats::nca::read_extraction_header,
+        keys::KeySet,
+        ops::{
+            native_fs::unpack_nca_selected,
+            native_meta::{SectionReader, read_cnmt_from_nca_bytes, read_cnmt_from_nca_region},
+        },
+    };
+    use std::{fs, io::Cursor, path::Path};
+    fn compare_tree(out: &Path, reference: &Path) -> Result<usize> {
+        fn tree(root: &Path) -> Result<std::collections::BTreeMap<std::path::PathBuf, [u8; 32]>> {
+            let mut m = std::collections::BTreeMap::new();
+            for f in walkdir::WalkDir::new(root).follow_links(false) {
+                let f = f?;
+                if f.file_type().is_file() {
+                    let mut file = fs::File::open(f.path())?;
+                    let mut digest = Sha256::new();
+                    io::copy(&mut file, &mut digest)?;
+                    m.insert(
+                        f.path().strip_prefix(root)?.to_path_buf(),
+                        digest.finalize().into(),
+                    );
+                }
+            }
+            Ok(m)
+        }
+        let expected = tree(reference)?;
+        assert!(!expected.is_empty());
+        assert_eq!(tree(out)?, expected);
+        Ok(expected.len())
+    }
+
+    #[test]
+    fn stage427_sparse_map_bounds_coalescing_and_zero_fill() -> Result<()> {
+        let mut tree = vec![0u8; 2 * NODE];
+        let put = |b: &mut [u8], at: usize, n: u64| b[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        tree[4..8].copy_from_slice(&1u32.to_le_bytes());
+        put(&mut tree, 8, 12);
+        tree[NODE + 4..NODE + 8].copy_from_slice(&4u32.to_le_bytes());
+        put(&mut tree, NODE + 8, 12);
+        for (i, (v, p, storage)) in [(0u64, 0u64, 0u32), (3, 3, 0), (6, 0, 1), (9, 6, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let at = NODE + 16 + i * 20;
+            put(&mut tree, at, v);
+            put(&mut tree, at + 8, p);
+            tree[at + 16..at + 20].copy_from_slice(&storage.to_le_bytes());
+        }
+        let map = SparseMap::parse(&tree, 4, 12, 9, 0, None)?;
+        assert_eq!(map.spans.len(), 3);
+        let mut source = Cursor::new(b"abcdefghi");
+        let mut actual = Vec::new();
+        let mut pos = 0;
+        while pos < 12 {
+            let mut buf = [0u8; 5];
+            let n = map.read_raw(&mut source, 0, pos, &mut buf)?;
+            actual.extend_from_slice(&buf[..n]);
+            pos += n as u64;
+        }
+        assert_eq!(actual, b"abcdef\0\0\0ghi");
+        let mut bad = tree.clone();
+        put(&mut bad, NODE + 16 + 8, 9);
+        assert!(SparseMap::parse(&bad, 4, 12, 9, 0, None).is_err());
+        put(&mut tree, 16, 1);
+        assert!(SparseMap::parse(&tree, 4, 12, 9, 0, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent Stage414/415 legacy header references"]
+    fn stage416_legacy_nca2_reference_matrix() -> Result<()> {
+        let qa = std::env::current_dir()?.join("_qa");
+        let plain = qa.join("stage414_legacy_header_reference");
+        let ctr = qa.join("stage415_legacy_ctr_reference");
+        let keys = KeySet::load(&plain.join("synthetic.keys"), None)?;
+        let cancel = AtomicBool::new(false);
+        let tmp = tempfile::tempdir()?;
+        let expected = fs::read(qa.join("stage334_metadata_edit_reference/old.cnmt"))?;
+        let mut files = 0;
+        for (root, case, part) in [
+            (&plain, "meta_nca2_reset", "section0"),
+            (&plain, "romfs_nca2_reset", "romfs"),
+            (&ctr, "meta_nca2_ctr", "section0"),
+            (&ctr, "romfs_nca2_ctr", "romfs"),
+        ] {
+            let path = root.join(format!("{case}.nca"));
+            let original = fs::read(&path)?;
+            let out = tmp.path().join(case);
+            let stat = unpack_nca_selected(&path, &out, &keys, &cancel, true, true)?;
+            let count = compare_tree(&out.join(part), &root.join(format!("{case}_libhac")))?;
+            assert_eq!(stat.total(), count);
+            files += count;
+            if part == "section0" {
+                assert_eq!(read_cnmt_from_nca_bytes(&original, &keys)?, expected);
+            }
+            assert_eq!(fs::read(&path)?, original);
+            println!("STAGE416_NCA2 case={case} files={count} exact=true");
+        }
+        for case in ["meta_nca2_continuous", "romfs_nca2_continuous"] {
+            let source = plain.join(format!("{case}.nca"));
+            let dest = tmp.path().join(case);
+            assert!(unpack_nca_selected(&source, &dest, &keys, &cancel, true, true).is_err());
+            assert!(!dest.exists());
+        }
+        println!("STAGE416_NCA2_MATRIX cases=4 matched_files={files} bad_header_rejected=2");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent Stage426 compact sparse fixture"]
+    fn stage426_compact_sparse_virtual_extent_is_not_physical_extent() -> Result<()> {
+        use crate::formats::nca::decrypt_header;
+        let root = std::env::current_dir()?.join("_qa/stage426_compact_sparse");
+        let path = root.join("compact.nca");
+        let bytes = fs::read(&path)?;
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let cancel = AtomicBool::new(false);
+        let expected = fs::read(root.join("logical.bin"))?;
+        // The write/repack header reader must still reject the out-of-file
+        // logical extent; only the bounded read-only path may accept it.
+        assert!(decrypt_header(&bytes, &keys).is_err());
+        let info = read_extraction_header(&bytes, &keys)?;
+        let sec = &info.sections[0];
+        assert!(sec.offset + sec.size > bytes.len() as u64);
+        assert!(info.validate_region_size(bytes.len() as u64).is_err());
+        validate_region_for_read(&info, bytes.len() as u64)?;
+        assert!(validate_region_for_read(&info, bytes.len() as u64 - 1).is_err());
+        let mut source = Cursor::new(&bytes);
+        let mut reader = SectionReader::new_sparse(
+            &mut source,
+            0,
+            bytes.len() as u64,
+            sec,
+            &info,
+            &keys,
+            Some(&cancel),
+        )?;
+        let mut actual = Vec::new();
+        reader.read_to_end(&mut actual)?;
+        assert_eq!(actual, expected);
+        let temp = tempfile::tempdir()?;
+        let out = temp.path().join("direct");
+        let stats = unpack_nca_selected(&path, &out, &keys, &cancel, true, false)?;
+        assert_eq!(stats.romfs_files, 4);
+        assert_eq!(compare_tree(&out.join("romfs"), &root.join("libhac"))?, 4);
+        // The same NCA inside a larger container must not read its suffix
+        // or treat a container's total size as the NCA's physical size.
+        let embedded = temp.path().join("embedded.bin");
+        let mut blob = vec![0xa5; 0x200];
+        blob.extend_from_slice(&bytes);
+        blob.extend([0x69; 0x1000]);
+        fs::write(&embedded, &blob)?;
+        let out = temp.path().join("embedded");
+        let stats = crate::ops::native_fs::unpack_nca_region(
+            &embedded,
+            0x200,
+            bytes.len() as u64,
+            &out,
+            &keys,
+            &cancel,
+        )?;
+        assert_eq!(stats.romfs_files, 4);
+        assert_eq!(compare_tree(&out.join("romfs"), &root.join("libhac"))?, 4);
+        let rejected = temp.path().join("truncated");
+        assert!(
+            crate::ops::native_fs::unpack_nca_region(
+                &embedded,
+                0x200,
+                bytes.len() as u64 - 1,
+                &rejected,
+                &keys,
+                &cancel
+            )
+            .is_err()
+        );
+        assert!(!rejected.exists());
+        assert_eq!(fs::read(&path)?, bytes);
+        println!(
+            "STAGE426_COMPACT physical_bytes={} virtual_bytes={} files=4 embedded_exact=true strict_writer_rejected=true truncated_rejected=true",
+            bytes.len(),
+            sec.size
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independently generated synthetic sparse NCA references"]
+    fn stage422_sparse_reference_native_parity_and_fail_closed() -> Result<()> {
+        let qa = std::env::current_dir()?.join("_qa");
+        let root = qa.join("stage420_sparse_reference");
+        let extended = qa.join("stage422_sparse_extended");
+        let keys = KeySet::load(&extended.join("synthetic.keys"), None)?;
+        let cancel = AtomicBool::new(false);
+        let temp = tempfile::tempdir()?;
+        let mut total = 0;
+        for (case, root, part) in [
+            ("identity", &root, "romfs"),
+            ("permuted", &root, "romfs"),
+            ("holes", &root, "romfs"),
+            ("metadata_plain", &extended, "section0"),
+            ("metadata_ctr", &extended, "section0"),
+            ("romfs_ctr", &extended, "romfs"),
+            ("romfs_multileaf", &extended, "romfs"),
+            ("control_plain", &extended, "romfs"),
+        ] {
+            let path = root.join(format!("{case}.nca"));
+            let bytes = fs::read(&path)?;
+            let info = read_extraction_header(&bytes[..NCA_XTS_HEADER_SIZE], &keys)?;
+            let sec = &info.sections[0];
+            let logical = if root == &extended {
+                fs::read(root.join(format!("{case}.logical")))?
+            } else {
+                fs::read(qa.join("stage311_ivfc_reference/section.bin"))?
+            };
+            let mut source = Cursor::new(&bytes);
+            let mut reader = SectionReader::new_sparse(
+                &mut source,
+                0,
+                bytes.len() as u64,
+                sec,
+                &info,
+                &keys,
+                Some(&cancel),
+            )?;
+            let mut got = Vec::new();
+            reader.read_to_end(&mut got)?;
+            assert_eq!(got, logical);
+            // Independent random access, including cross-span and end reads.
+            let mut seed = 12345u64;
+            for _ in 0..127 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let at = seed % sec.size;
+                let n = (sec.size - at).min(777) as usize;
+                reader.seek(SeekFrom::Start(at))?;
+                let mut buf = vec![0; n];
+                reader.read_exact(&mut buf)?;
+                assert_eq!(buf, logical[at as usize..at as usize + n]);
+            }
+            let dest = temp.path().join(case);
+            let stats = unpack_nca_selected(&path, &dest, &keys, &cancel, true, true)?;
+            let files = compare_tree(&dest.join(part), &root.join(format!("{case}_libhac")))?;
+            assert_eq!(stats.total(), files);
+            total += files;
+            if part == "section0" {
+                let expected = fs::read(qa.join("stage334_metadata_edit_reference/old.cnmt"))?;
+                assert_eq!(read_cnmt_from_nca_bytes(&bytes, &keys)?, expected);
+                assert_eq!(
+                    read_cnmt_from_nca_region(&path, 0, bytes.len() as u64, &keys)?,
+                    expected
+                );
+            }
+            assert_eq!(fs::read(&path)?, bytes);
+            println!(
+                "STAGE422_SPARSE case={case} files={files} logical_exact=true random_reads=127"
+            );
+        }
+        // Flip mapped payload and encrypted mapping-root bytes. No output
+        // may be published before the full authenticated image is verified.
+        let path = root.join("identity.nca");
+        let bytes = fs::read(path)?;
+        let info = read_extraction_header(&bytes[..NCA_XTS_HEADER_SIZE], &keys)?;
+        let sec = &info.sections[0];
+        let f = &info.decrypted_header[0x400..0x600];
+        let tree_at = sec.offset + u64_at(f, 0x148);
+        for (i, at) in [
+            sec.offset,
+            sec.offset + 0x3000,
+            tree_at + 4,
+            tree_at + NODE as u64 + 16 + 8,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut corrupt = bytes.clone();
+            corrupt[at as usize] ^= 1;
+            let source = temp.path().join(format!("bad-{i}.nca"));
+            fs::write(&source, corrupt)?;
+            let dest = temp.path().join(format!("rejected-{i}"));
+            let err = unpack_nca_selected(&source, &dest, &keys, &cancel, true, true).unwrap_err();
+            assert!(crate::integrity::is_mismatch(&err));
+            assert!(!dest.exists());
+        }
+        let canceled = AtomicBool::new(true);
+        assert!(
+            unpack_nca_selected(
+                &root.join("identity.nca"),
+                &temp.path().join("canceled"),
+                &keys,
+                &canceled,
+                true,
+                true
+            )
+            .is_err()
+        );
+        println!(
+            "STAGE422_SPARSE_MATRIX cases=8 matched_files={total} corruption_rejected=4 precancel=true"
+        );
+        Ok(())
+    }
+}

@@ -203,9 +203,17 @@ impl BktrVirtualReader {
         patch_key: [u8; 16],
     ) -> Result<Self> {
         let started = Instant::now();
+        let plain = patch_section.encryption_type == 1
+            && crate::formats::bktr::plain_indirect_extent(patch_fs_header, patch_section.size)
+                .is_some();
+        let skip = patch_section.encryption_type == 6
+            && crate::formats::bktr::supports_skip_hash_indirect(
+                patch_fs_header,
+                patch_section.size,
+            );
         ensure!(
             matches!(base_section.encryption_type, 1 | 3)
-                && matches!(patch_section.encryption_type, 4),
+                && (patch_section.encryption_type == 4 || plain || skip),
             "unsupported BKTR base/patch section crypto"
         );
         if base_section.encryption_type == 3 && base_key.is_none() {
@@ -228,36 +236,48 @@ impl BktrVirtualReader {
                     .is_some_and(|v| v <= patch_size),
             "BKTR NCA section exceeds physical file"
         );
-        // Newer BKTR lookup trees carry an independent authenticated
-        // metadata IVFC. Verify every lookup block before trusting either
-        // mapping table. Legacy sections without the layer remain supported.
-        verify_patch_metadata_integrity(
-            &mut patch,
-            0,
-            patch_size,
-            patch_section.offset,
-            patch_section.size,
-            patch_fs_header,
-            &patch_key,
-        )?;
-        let relocation = collect_relocations_from_reader(
-            &mut patch,
-            0,
-            patch_size,
-            patch_section.offset,
-            patch_section.size,
-            patch_fs_header,
-            &patch_key,
-        )?;
-        let crypto = collect_from_reader(
-            &mut patch,
-            0,
-            patch_size,
-            patch_section.offset,
-            patch_section.size,
-            patch_fs_header,
-            &patch_key,
-        )?;
+        let (relocation, crypto) = if plain {
+            crate::formats::bktr::collect_plain_indirect(
+                &mut patch,
+                0,
+                patch_size,
+                patch_section.offset,
+                patch_section.size,
+                patch_fs_header,
+            )?
+        } else {
+            // Newer BKTR lookup trees carry an independent authenticated
+            // metadata IVFC. Verify every lookup block before trusting either
+            // mapping table. Legacy sections without the layer remain supported.
+            verify_patch_metadata_integrity(
+                &mut patch,
+                0,
+                patch_size,
+                patch_section.offset,
+                patch_section.size,
+                patch_fs_header,
+                &patch_key,
+            )?;
+            let relocation = collect_relocations_from_reader(
+                &mut patch,
+                0,
+                patch_size,
+                patch_section.offset,
+                patch_section.size,
+                patch_fs_header,
+                &patch_key,
+            )?;
+            let crypto = collect_from_reader(
+                &mut patch,
+                0,
+                patch_size,
+                patch_section.offset,
+                patch_section.size,
+                patch_fs_header,
+                &patch_key,
+            )?;
+            (relocation, crypto)
+        };
         ensure!(
             relocation.virtual_size > 0
                 && !relocation.entries.is_empty()
