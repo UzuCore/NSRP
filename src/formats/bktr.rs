@@ -302,6 +302,7 @@ pub fn collect_relocations_from_reader<R: Read + Seek>(
         );
     }
     let mut entries = Vec::with_capacity(total_count);
+    let mut previous_end = 0u64;
     for bucket in 0..bucket_count {
         let start = node_bytes + bucket * NODE_SIZE;
         let leaf = &tree[start..start + NODE_SIZE];
@@ -310,8 +311,9 @@ pub fn collect_relocations_from_reader<R: Read + Seek>(
         let bucket_end = LittleEndian::read_i64(&leaf[8..16]);
         if leaf_index != bucket as i32
             || count <= 0
-            || count as usize > per_node
+            || count as usize != (total_count - bucket * per_node).min(per_node)
             || bucket_end < 0
+            || bucket_end as u64 <= previous_end
             || bucket_end as u64 > virtual_size
         {
             bail!("BKTR relocation leaf is invalid: bucket={bucket}");
@@ -324,14 +326,19 @@ pub fn collect_relocations_from_reader<R: Read + Seek>(
             if v < 0 || source < 0 || source_index > 1 {
                 bail!("BKTR relocation entry invalid bucket={bucket} entry={i}");
             }
+            if (i == 0 && v as u64 != previous_end) || v >= bucket_end {
+                bail!("BKTR relocation entry outside leaf bounds: bucket={bucket} entry={i}");
+            }
             entries.push(BktrRelocationEntry {
                 virtual_offset: v as u64,
                 source_offset: source as u64,
                 from_patch: source_index == 1,
             });
         }
+        previous_end = bucket_end as u64;
     }
-    if entries.len() != total_count
+    if previous_end != virtual_size
+        || entries.len() != total_count
         || entries.first().map(|entry| entry.virtual_offset) != Some(0)
         || entries
             .last()
@@ -541,7 +548,10 @@ fn parse_entry_storage(data: &[u8], total_entry_count: usize) -> Result<Vec<AesC
         if node_index != set_index as i32 {
             bail!("BKTR entry set index 불일치: {node_index} != {set_index}");
         }
-        if node_count <= 0 || node_count as usize > max_per_node {
+        if node_count <= 0
+            || node_count as usize
+                != (total_entry_count - set_index * max_per_node).min(max_per_node)
+        {
             bail!("BKTR entry set count 범위 오류: {node_count}");
         }
         let entry_base = set_offset + NODE_HEADER_SIZE;
@@ -565,12 +575,6 @@ fn parse_entry_storage(data: &[u8], total_entry_count: usize) -> Result<Vec<AesC
                 encrypted,
                 generation,
             });
-            if entries.len() == total_entry_count {
-                break;
-            }
-        }
-        if entries.len() == total_entry_count {
-            break;
         }
     }
     if entries.len() != total_entry_count {
@@ -769,6 +773,10 @@ mod tests {
         let parsed = collect_from_reader(&mut source, 0, size, 0, size, &fs, &key)?;
         assert_eq!(parsed.entries.len(), count);
         assert_eq!(parsed.entries[per].offset, (per * ENTRY_SIZE) as u64);
+        let mut extra = clear.clone();
+        extra[0x14004..0x14008].copy_from_slice(&2i32.to_le_bytes());
+        nca_ctr_xcrypt_range(&mut extra[0xc000..], &key, &[0u8; 16], 0xc000)?;
+        assert!(collect_from_reader(&mut Cursor::new(extra), 0, size, 0, size, &fs, &key).is_err());
         let mut damaged = clear;
         let first = 0x10000 + NODE_HEADER_SIZE;
         let second = first + ENTRY_SIZE;
@@ -820,6 +828,26 @@ mod tests {
         assert_eq!(parsed.entries.len(), count);
         assert_eq!(parsed.virtual_size, virtual_size);
         assert_eq!(parsed.entries[per].virtual_offset, (per as u64) * 0x10);
+        for (at, end) in [
+            (0x8008, (per as u64) * 0x10 + 1),
+            (0xc008, virtual_size - 1),
+        ] {
+            let mut invalid = clear.clone();
+            invalid[at..at + 8].copy_from_slice(&end.to_le_bytes());
+            nca_ctr_xcrypt_range(&mut invalid[0x4000..0x10000], &key, &[0u8; 16], 0x4000)?;
+            assert!(
+                collect_relocations_from_reader(
+                    &mut Cursor::new(invalid),
+                    0,
+                    size,
+                    0,
+                    size,
+                    &fs,
+                    &key
+                )
+                .is_err()
+            );
+        }
         let mut damaged = clear;
         let next_leaf = 0xc000 + NODE_HEADER_SIZE;
         damaged[next_leaf..next_leaf + 8].copy_from_slice(&0u64.to_le_bytes());

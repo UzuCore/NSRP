@@ -5,7 +5,9 @@
 //! GameCard_Info fixture is not a secret key: it is the constant output of
 //! hacbuild for NSRP's bundled public game_info_preset.ini. We only use it
 //! when the preset fields match. Independently verified update/normal/logo
-//! partitions are supported. Other presets or capacity gaps retain fallback.
+//! partitions are supported. Independently verified public PackageID and
+//! InitialDataHash overrides preserve the bundled encrypted GameCard_Info.
+//! Other presets or capacity gaps retain fallback.
 //!
 //! Just like hacbuild, this creates a *non-retail-signed* card header. It
 //! does not forge a valid Nintendo RSA signature.
@@ -114,6 +116,51 @@ fn verified_card_tier(logical_bytes: u64) -> Option<(u64, u8)> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct VerifiedHeaderPreset {
+    package_id: u64,
+    initial_data_hash: [u8; 32],
+}
+
+/// Only the two independently compared public header fields may differ.
+/// Changing the IV, KEK, or encrypted GameCard_Info remains unsupported.
+fn verified_header_preset(bytes: &[u8]) -> Option<VerifiedHeaderPreset> {
+    if is_default_game_info(bytes) {
+        return Some(VerifiedHeaderPreset {
+            package_id: PACKAGE_ID,
+            initial_data_hash: INITIAL_DATA_HASH,
+        });
+    }
+    let mut fields = preset_fields(bytes)?;
+    let mut default = preset_fields(GAME_INFO_PRESET)?;
+    let package_key = ("XCI_Header".to_owned(), "PackageID".to_owned());
+    let hash_key = ("XCI_Header".to_owned(), "InitialDataHash".to_owned());
+    let package = fields.remove(&package_key)?;
+    let hash = fields.remove(&hash_key)?;
+    default.remove(&package_key)?;
+    default.remove(&hash_key)?;
+    if fields != default || package.is_empty() || !package.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let package_id = package.parse().ok()?;
+    let mut initial_data_hash = [0; 32];
+    let mut parts = hash.split('-');
+    for byte in &mut initial_data_hash {
+        let part = parts.next()?;
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *byte = u8::from_str_radix(part, 16).ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(VerifiedHeaderPreset {
+        package_id,
+        initial_data_hash,
+    })
+}
+
 // Account for the root table, empty partitions, secure index and every
 // alignment byte before accepting the default native layout.
 fn sector_aligned(bytes: u64) -> Result<u64> {
@@ -164,7 +211,7 @@ fn inspect_supported_sources(
     sources: &[XciSource],
     game_info: &[u8],
 ) -> Result<Option<Vec<XciSource>>> {
-    if !is_default_game_info(game_info) {
+    if verified_header_preset(game_info).is_none() {
         return Ok(None);
     }
     let Some(files) = inspect_partition_sources(sources, true)? else {
@@ -245,7 +292,7 @@ fn inspect_supported_layout(
     work_root: &Path,
     game_info: &[u8],
 ) -> Result<Option<PartitionSources>> {
-    if !is_default_game_info(game_info) {
+    if verified_header_preset(game_info).is_none() {
         return Ok(None);
     }
     let mut partitions = Vec::new();
@@ -292,9 +339,7 @@ fn inspect_supported_layout(
         let Some(files) = inspect_partition_sources(&sources, part == "secure")? else {
             return Ok(None);
         };
-        if part == "logo" && files.is_empty() {
-            return Ok(None);
-        }
+
         total = total
             .checked_add(partition_layout_size(
                 files
@@ -349,7 +394,7 @@ fn inspect_virtual_sources(
     sources: &[(String, u64)],
     game_info: &[u8],
 ) -> Result<Option<Vec<usize>>> {
-    if !is_default_game_info(game_info) || sources.is_empty() || sources.len() > 16_384 {
+    if verified_header_preset(game_info).is_none() || sources.is_empty() || sources.len() > 16_384 {
         return Ok(None);
     }
     let mut names = HashSet::new();
@@ -504,13 +549,24 @@ fn finish_partition_hashes(output: &mut File, end: u64, cancel: &AtomicBool) -> 
 
 /// Build inside an exclusively owned staging file, *not* at a user path.
 /// The common XCI publisher validates its secure HFS0 and atomically commits.
+#[cfg(test)]
 pub(crate) fn build_default_xci(
     staged: &Path,
     work_root: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
+    build_verified_xci(staged, work_root, GAME_INFO_PRESET, cancel)
+}
+
+pub(crate) fn build_verified_xci(
+    staged: &Path,
+    work_root: &Path,
+    game_info: &[u8],
+    cancel: &AtomicBool,
+) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    let parts = inspect_supported_layout(work_root, GAME_INFO_PRESET)?
+    let preset = verified_header_preset(game_info).context("Native XCI preset not supported")?;
+    let parts = inspect_supported_layout(work_root, game_info)?
         .context("Native XCI layout not supported")?;
     let names = parts
         .iter()
@@ -522,7 +578,7 @@ pub(crate) fn build_default_xci(
         })
         .collect::<Vec<_>>();
     let mut buffer = vec![0u8; 1024 * 1024];
-    build_partitioned_xci_contents(staged, &names, cancel, |i, j, output| {
+    build_partitioned_xci_contents(staged, &names, preset, cancel, |i, j, output| {
         copy_file_verified(output, &parts[i].1[j], cancel, &mut buffer)
     })
 }
@@ -537,12 +593,14 @@ pub(crate) fn build_default_xci_from_sources(
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
     let files = inspect_supported_sources(sources, game_info)?
         .context("Native XCI source layout not supported")?;
-    build_default_xci_verified_files(staged, &files, cancel)
+    let preset = verified_header_preset(game_info).context("Native XCI preset not supported")?;
+    build_default_xci_verified_files(staged, &files, preset, cancel)
 }
 
 fn build_default_xci_verified_files(
     staged: &Path,
     files: &[XciSource],
+    preset: VerifiedHeaderPreset,
     cancel: &AtomicBool,
 ) -> Result<()> {
     let names = files
@@ -552,7 +610,7 @@ fn build_default_xci_verified_files(
     // Reuse one heap buffer for all NCA ranges instead of allocating a
     // BufReader and a second 1 MiB buffer for every individual entry.
     let mut buffer = vec![0u8; 1024 * 1024];
-    build_default_xci_streamed_contents(staged, &names, cancel, |index, output| {
+    build_default_xci_streamed_contents(staged, &names, preset, cancel, |index, output| {
         copy_file_verified(output, &files[index], cancel, &mut buffer)
     })
 }
@@ -577,7 +635,8 @@ where
         .iter()
         .map(|index| sources[*index].0.clone())
         .collect::<Vec<_>>();
-    build_default_xci_streamed_contents(staged, &names, cancel, |sorted_index, out| {
+    let preset = verified_header_preset(game_info).context("Native XCI preset not supported")?;
+    build_default_xci_streamed_contents(staged, &names, preset, cancel, |sorted_index, out| {
         let original_index = ordered[sorted_index];
         let expected_size = sources[original_index].1;
         let start = out.stream_position()?;
@@ -598,6 +657,7 @@ where
 fn build_default_xci_streamed_contents<F>(
     staged: &Path,
     secure_names: &[String],
+    preset: VerifiedHeaderPreset,
     cancel: &AtomicBool,
     mut write_entry: F,
 ) -> Result<()>
@@ -609,12 +669,15 @@ where
         ("normal".into(), vec![]),
         ("secure".into(), secure_names.to_vec()),
     ];
-    build_partitioned_xci_contents(staged, &parts, cancel, |_, i, file| write_entry(i, file))
+    build_partitioned_xci_contents(staged, &parts, preset, cancel, |_, i, file| {
+        write_entry(i, file)
+    })
 }
 
 fn build_partitioned_xci_contents<F>(
     staged: &Path,
     parts: &[(String, Vec<String>)],
+    preset: VerifiedHeaderPreset,
     cancel: &AtomicBool,
     mut write_entry: F,
 ) -> Result<()>
@@ -685,13 +748,13 @@ where
     header[0x104..0x108].copy_from_slice(&secure_sector.to_le_bytes());
     header[0x108..0x10c].fill(0xff);
     header[0x10d] = card_size_code;
-    header[0x110..0x118].copy_from_slice(&PACKAGE_ID.to_le_bytes());
+    header[0x110..0x118].copy_from_slice(&preset.package_id.to_le_bytes());
     header[0x118..0x11c].copy_from_slice(&last_sector.to_le_bytes());
     header[0x120..0x130].copy_from_slice(&GAMECARD_IV);
     header[0x130..0x138].copy_from_slice(&ROOT_OFFSET.to_le_bytes());
     header[0x138..0x140].copy_from_slice(&ROOT_HASH_SIZE.to_le_bytes());
     header[0x140..0x160].copy_from_slice(&root_hash);
-    header[0x160..0x180].copy_from_slice(&INITIAL_DATA_HASH);
+    header[0x160..0x180].copy_from_slice(&preset.initial_data_hash);
     header[0x180..0x184].copy_from_slice(&1u32.to_le_bytes());
     header[0x184..0x188].copy_from_slice(&2u32.to_le_bytes());
     header[0x18c..0x190].copy_from_slice(&secure_sector.to_le_bytes());
@@ -756,6 +819,127 @@ where
 mod tests {
     use super::*;
     use std::io::BufReader;
+
+    #[test]
+    fn stage184_verified_preset_and_empty_logo_match_independent_hacbuild() -> Result<()> {
+        // SHA256 of bytes 0x100..EOF from five independently generated
+        // hacbuild v1.1 cards. Only its random unsigned filler is excluded.
+        let temp = tempfile::tempdir()?;
+        let work = temp.path().join("work");
+        for partition in ["update", "normal", "secure"] {
+            fs::create_dir_all(work.join(partition))?;
+        }
+        let name = "00000000000000000000000000000001.nca";
+        let data: Vec<u8> = (0..=255u8).chain(0..=255u8).chain([1]).collect();
+        let source = work.join("secure").join(name);
+        fs::write(&source, &data)?;
+        let default = std::str::from_utf8(GAME_INFO_PRESET)?;
+        let cases = [
+            (
+                "default",
+                default.to_owned(),
+                "d40a9ff016d673541cb92e3e49ac9dad24110531e76c1f27410be527988dd140",
+            ),
+            (
+                "package",
+                default.replace("10492310773436918493", "123456789"),
+                "8477a9fdd5d888827b99516de17c7b7733e57fb74e29e2fbf060dc5cd9d83b31",
+            ),
+            (
+                "hash",
+                default.replace("09-47-C7-9D", "01-02-03-04"),
+                "9a33b4c15f8c8ccb4f6de79f959a8902b81f71a39afae24336e736bdb52268c6",
+            ),
+            (
+                "both",
+                default
+                    .replace("10492310773436918493", "0")
+                    .replace("09-47-C7-9D", "FF-FE-FD-FC"),
+                "39c946ec294b5b286202c53358c8a7db77cc79efa9b7641187712f7e85a1c743",
+            ),
+            (
+                "empty_logo",
+                default.to_owned(),
+                "69b03356e6006ff229bbbc236ed4129cdda0aa3efa77f9b03d4c3ed231c3a685",
+            ),
+        ];
+        let cancel = AtomicBool::new(false);
+        let entries = vec![(name.to_owned(), data.len() as u64)];
+        let sources = vec![XciSource {
+            name: name.to_owned(),
+            path: source.clone(),
+            offset: 0,
+            length: data.len() as u64,
+        }];
+        for (case, ini, expected) in cases {
+            if case == "empty_logo" {
+                fs::create_dir(work.join("logo"))?;
+            }
+            let ini = ini.as_bytes();
+            let path = temp.path().join(format!("{case}.xci"));
+            let size = planned_partitioned_layout_size(&work, ini)?.context("preset rejected")?;
+            build_verified_xci(&path, &work, ini, &cancel)?;
+            let bytes = fs::read(&path)?;
+            assert_eq!(bytes.len() as u64, size);
+            assert_eq!(
+                hex::encode(Sha256::digest(&bytes[0x100..])),
+                expected,
+                "{case}"
+            );
+            if case != "empty_logo" {
+                let direct = temp.path().join(format!("{case}-direct.xci"));
+                build_default_xci_from_sources(&direct, &sources, ini, &cancel)?;
+                assert_eq!(
+                    hex::encode(Sha256::digest(&fs::read(direct)?[0x100..])),
+                    expected
+                );
+                let virtual_path = temp.path().join(format!("{case}-virtual.xci"));
+                build_default_xci_from_virtual_sources(
+                    &virtual_path,
+                    &entries,
+                    ini,
+                    &cancel,
+                    |_, out| {
+                        out.write_all(&data)?;
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(
+                    hex::encode(Sha256::digest(&fs::read(virtual_path)?[0x100..])),
+                    expected
+                );
+            }
+        }
+        assert_eq!(fs::read(source)?, data);
+        Ok(())
+    }
+
+    #[test]
+    fn stage184_preset_rejects_unverified_or_malformed_fields() -> Result<()> {
+        let default = std::str::from_utf8(GAME_INFO_PRESET)?;
+        let entries = vec![("test.nca".to_owned(), 513)];
+        for (from, to) in [
+            ("KEKIndex=0", "KEKIndex=1"),
+            ("6A-6C-CA-77", "01-02-03-04"),
+            ("Version=4778801821143285351", "Version=0"),
+            ("10492310773436918493", "18446744073709551616"),
+            ("10492310773436918493", "-1"),
+            ("09-47-C7-9D", "09-47-C7"),
+            ("09-47-C7-9D", "GG-47-C7-9D"),
+        ] {
+            let changed = default.replace(from, to);
+            assert_ne!(changed, default);
+            assert!(
+                !supports_virtual_sources(&entries, changed.as_bytes())?,
+                "{to}"
+            );
+        }
+        assert!(!supports_virtual_sources(
+            &entries,
+            format!("{default}\nCUPID=1").as_bytes()
+        )?);
+        Ok(())
+    }
 
     #[test]
     fn stage123_equivalent_preset_formatting_uses_native_layout() -> Result<()> {

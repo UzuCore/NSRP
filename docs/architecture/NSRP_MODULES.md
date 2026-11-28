@@ -39,12 +39,12 @@ history/QA in the parent workspace is **not** part of the GitHub source.
 
 | Operation | Native path | Compatibility path retained |
 | --- | --- | --- |
-| CNMT inspection | Bounded NCA/NCZ region reader, declared PartitionFS data-layer bounds | hactool / LibHac for unsupported metadata storage |
-| Ordinary Program extraction | Selective RomFS/ExeFS reader in `native_fs.rs`; bounded standalone CompressionStorage with matching FS header digest | hactool / LibHac for unsupported sparse, indirect, crypto and metadata storage |
-| BKTR Program extraction | Native-first at every base size; ExeFS-only skips unrelated base RomFS; verified overlays and supported compressed storage; per-reader mapping hints | LibHac for unsupported variants, including unverified compressed-base composition; large-ROM performance equivalence pending |
+| CNMT inspection | Bounded NCA/NCZ region reader, declared PartitionFS data-layer bounds; rights-free NCA3 XTS two-layer SHA256 PartitionFS with full digest verification | hactool / LibHac for unsupported metadata storage |
+| Ordinary Program extraction | Selective RomFS/ExeFS reader in `native_fs.rs`; bounded standalone CompressionStorage with matching FS header digest; verified XTS PartitionFS reads | hactool / LibHac for unsupported sparse, indirect, crypto and metadata storage |
+| BKTR Program extraction | Native-first at every base size; ExeFS-only skips unrelated base RomFS; verified overlays and supported compressed storage; per-reader mapping hints; exact leaf counts and contiguous relocation bounds | LibHac for unsupported variants, including unverified compressed-base composition; large-ROM performance equivalence pending |
 | Control metadata and RomFS | Native NCA region reader | hactool / LibHac for unsupported sections |
 | CNMT payload edits | Standard SHA256 PartitionFS in native_cnmt_edit.rs; select unique CNMT across standard sections, verify selected hierarchy and exact payload, preserve other sections byte-identically | hactool / LibHac for unrecognized layouts, not for a failed integrity check on a supported layout |
-| Default XCI packaging | Native direct or virtual streaming, including one to three secure NCAs; default-preset update/normal/secure/logo layouts, sector-padded short-entry hashes, full child-index root hashes verified on readback; exact preflight | hacbuild only in profiles with legacy-xci-builder |
+| Default XCI packaging | Native direct or virtual streaming; default-preset update/normal/secure/logo layouts including empty logo, verified public `PackageID` and `InitialDataHash` overrides, sector-padded short-entry hashes, full child-index root hashes verified on readback; exact preflight | hacbuild for unverified presets and capacity boundaries, only in profiles with legacy-xci-builder |
 
 The default compatibility build retains all three helpers. The two-tool QA
 profile (--no-default-features --features legacy-nca-tools) excludes hacbuild.

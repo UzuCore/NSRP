@@ -19,7 +19,7 @@ use crate::{
         container::{self, ContainerEntry},
         native_bktr::BktrVirtualReader,
         native_compressed::{CompressedBktrReader, validate_standalone_compressed_layout},
-        native_meta::SectionReader,
+        native_meta::{SectionReader, supports_xts_partition},
         native_repack::{IvfcLevel, ivfc_levels, verify_ivfc},
     },
 };
@@ -193,9 +193,10 @@ fn unpack_nca_region_selected(
             continue;
         }
         ensure!(
-            matches!(fs[4], 1 | 3)
+            (matches!(fs[4], 1 | 3)
                 && fs[4] == section.encryption_type
-                && matches!((fs[2], fs[3]), (0, 3) | (1, 2)),
+                && matches!((fs[2], fs[3]), (0, 3) | (1, 2)))
+                || supports_xts_partition(fs, section),
             "NCA has a filesystem section requiring legacy fallback"
         );
         let hash_at = 0x280 + section.index * 32;
@@ -221,13 +222,25 @@ fn unpack_nca_region_selected(
         // Encryption type 5/6 and BKTR require a layer-aware reader.
         // The plain AES-CTR reader must NEVER be used for those sections.
         ensure!(
-            matches!(crypt_type, 1 | 3) && crypt_type == section.encryption_type,
+            (matches!(crypt_type, 1 | 3) && crypt_type == section.encryption_type)
+                || supports_xts_partition(fs_header, section),
             "NCA filesystem encryption requires legacy fallback"
         );
-        let key = (crypt_type == 3)
-            .then(|| derive_section_key(&info, keys))
-            .transpose()?;
-        let mut reader = SectionReader::new(&mut file, nca_base, section, key);
+        let mut reader = if crypt_type == 2 {
+            SectionReader::new_verified_xts_partition(
+                &mut file,
+                nca_base,
+                section,
+                &info,
+                keys,
+                Some(cancel),
+            )?
+        } else {
+            let key = (crypt_type == 3)
+                .then(|| derive_section_key(&info, keys))
+                .transpose()?;
+            SectionReader::new(&mut file, nca_base, section, key)
+        };
         extract_section(
             &mut reader,
             fs_header,
@@ -1795,6 +1808,137 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn stage188_xts_partitionfs_extracts_and_rejects_corruption() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let payload = (0..0x12035usize)
+            .map(|i| (i * 7 % 251) as u8)
+            .collect::<Vec<_>>();
+        let src = temp.path().join("fixture.cnmt");
+        fs::write(&src, &payload)?;
+        let pfs_path = temp.path().join("pfs.bin");
+        build_from_paths(&[("fixture.cnmt".into(), src)], &pfs_path)?;
+        let pfs = fs::read(pfs_path)?;
+        let block = 0x2000usize;
+        let hashes = pfs
+            .chunks(block)
+            .flat_map(|b| Sha256::digest(b).to_vec())
+            .collect::<Vec<_>>();
+        let data_at = hashes.len().div_ceil(0x200) * 0x200;
+        let mut section = vec![0; (data_at + pfs.len()).div_ceil(0x200) * 0x200];
+        section[..hashes.len()].copy_from_slice(&hashes);
+        section[data_at..data_at + pfs.len()].copy_from_slice(&pfs);
+        let offset = 0x4000usize;
+        let mut header = [0u8; NCA_XTS_HEADER_SIZE];
+        header[0x200..0x204].copy_from_slice(b"NCA3");
+        header[0x205] = 1;
+        header[0x206] = 1;
+        header[0x208..0x210].copy_from_slice(&((offset + section.len()) as u64).to_le_bytes());
+        header[0x240..0x244].copy_from_slice(&((offset / 0x200) as u32).to_le_bytes());
+        header[0x244..0x248]
+            .copy_from_slice(&(((offset + section.len()) / 0x200) as u32).to_le_bytes());
+        let key: Vec<u8> = (32..64).collect();
+        let mut keys = KeySet::default();
+        keys.prod.insert("header_key".into(), (0..32).collect());
+        keys.prod
+            .insert("key_area_key_application_00".into(), vec![0x31; 16]);
+        for i in 0..2 {
+            let encrypted = aes_ecb_encrypt_block(&key[i * 16..(i + 1) * 16], &[0x31; 16])?;
+            header[0x300 + i * 16..0x310 + i * 16].copy_from_slice(&encrypted);
+        }
+        let fs = &mut header[0x400..0x600];
+        fs[..2].copy_from_slice(&2u16.to_le_bytes());
+        fs[2..6].copy_from_slice(&[1, 2, 2, 0]);
+        fs[8..40].copy_from_slice(&Sha256::digest(&hashes));
+        fs[0x28..0x2c].copy_from_slice(&(block as u32).to_le_bytes());
+        fs[0x2c..0x30].copy_from_slice(&2u32.to_le_bytes());
+        for (at, value) in [(0x38, hashes.len()), (0x40, data_at), (0x48, pfs.len())] {
+            fs[at..at + 8].copy_from_slice(&(value as u64).to_le_bytes());
+        }
+        let digest = Sha256::digest(fs);
+        header[0x280..0x2a0].copy_from_slice(&digest);
+        nca_xts_transform(&mut header, keys.prod_key("header_key").unwrap(), true)?;
+        nca_xts_transform(&mut section, &key, true)?;
+        let mut nca = vec![0; offset];
+        nca[..header.len()].copy_from_slice(&header);
+        nca.extend_from_slice(&section);
+        let source = temp.path().join("fixture.nca");
+        fs::write(&source, &nca)?;
+        let cancel = AtomicBool::new(false);
+        let dest = temp.path().join("normal");
+        assert_eq!(unpack_nca(&source, &dest, &keys, &cancel)?.pfs0_files, 1);
+        assert_eq!(fs::read(dest.join("section0/fixture.cnmt"))?, payload);
+        assert_eq!(
+            crate::ops::native_meta::read_cnmt_from_nca_bytes(&nca, &keys)?,
+            payload
+        );
+        let mut wrapped = vec![0x81; 37];
+        wrapped.extend_from_slice(&nca);
+        let container = temp.path().join("wrapped.bin");
+        fs::write(&container, &wrapped)?;
+        let dest = temp.path().join("region");
+        assert_eq!(
+            unpack_nca_region(&container, 37, nca.len() as u64, &dest, &keys, &cancel)?.pfs0_files,
+            1
+        );
+        assert_eq!(fs::read(dest.join("section0/fixture.cnmt"))?, payload);
+        assert_eq!(fs::read(&source)?, nca);
+        for (idx, pos) in [offset, offset + data_at + 0x205, 0x400]
+            .into_iter()
+            .enumerate()
+        {
+            let mut corrupt = nca.clone();
+            corrupt[pos] ^= 1;
+            let bad = temp.path().join(format!("bad{idx}.nca"));
+            fs::write(&bad, &corrupt)?;
+            let rejected = temp.path().join(format!("rejected{idx}"));
+            assert!(unpack_nca(&bad, &rejected, &keys, &cancel).is_err());
+            assert!(!rejected.exists());
+        }
+        let rejected = temp.path().join("cancelled");
+        assert!(unpack_nca(&source, &rejected, &keys, &AtomicBool::new(true)).is_err());
+        assert!(!rejected.exists());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires independently generated synthetic XTS fixture and LibHac reference"]
+    fn stage189_xts_independent_libhac_reference() -> Result<()> {
+        let root = PathBuf::from(std::env::var("NSRP_STAGE189_XTS_REFERENCE")?);
+        let input = root.join("synthetic.nca");
+        let bytes = fs::read(&input)?;
+        assert_eq!(
+            hex::encode(Sha256::digest(&bytes)),
+            "3de6b533bafa4eddb66fa5df445a260d2711e6ee4b9f1f0648aa38e86caf052e"
+        );
+        let mut keys = KeySet::default();
+        keys.prod.insert("header_key".into(), (0..32).collect());
+        keys.prod
+            .insert("key_area_key_application_00".into(), vec![0x31; 16]);
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        let stats = unpack_nca(&input, temp.path(), &keys, &cancel)?;
+        let elapsed = start.elapsed();
+        assert_eq!(stats.pfs0_files, 2);
+        for name in ["fixture.cnmt", "payload.bin"] {
+            assert_eq!(
+                fs::read(temp.path().join("section0").join(name))?,
+                fs::read(root.join("hactoolnet_verified").join(name))?
+            );
+        }
+        assert_eq!(
+            crate::ops::native_meta::read_cnmt_from_nca_bytes(&bytes, &keys)?,
+            fs::read(root.join("fixture.cnmt"))?
+        );
+        assert_eq!(fs::read(&input)?, bytes);
+        println!(
+            "STAGE189_XTS_INDEPENDENT_PASS files=2 payload_bytes=524437 native_extract_us={}",
+            elapsed.as_micros()
+        );
         Ok(())
     }
 

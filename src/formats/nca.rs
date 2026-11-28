@@ -8,7 +8,7 @@ use crate::{
     },
     keys::KeySet,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
@@ -154,6 +154,26 @@ pub fn derive_section_key(info: &NcaInfo, keys: &KeySet) -> Result<[u8; 16]> {
         bail!("NCA key-area slot 2 is empty");
     }
     aes_ecb_decrypt_block(slot, kaek)
+}
+
+/// A rights-free NCA3 XTS section uses the first two key-area slots.
+/// Title-rights storage and other header generations remain unsupported.
+pub(crate) fn derive_xts_section_key(info: &NcaInfo, keys: &KeySet) -> Result<[u8; 32]> {
+    ensure!(
+        &info.decrypted_header[0x200..0x204] == b"NCA3"
+            && info.rights_id.iter().all(|&b| b == 0)
+            && info.key_area_index <= 2,
+        "unsupported XTS key-area layout"
+    );
+    let kaek = get_kaek(keys, info.key_area_index, info.key_generation.max(1) - 1)?;
+    let mut key = [0; 32];
+    for i in 0..2 {
+        let slot = &info.decrypted_header[0x300 + 16 * i..0x310 + 16 * i];
+        ensure!(slot.iter().any(|&b| b != 0), "XTS key-area slot is empty");
+        key[16 * i..16 * (i + 1)].copy_from_slice(&aes_ecb_decrypt_block(slot, kaek)?);
+    }
+    ensure!(key[..16] != key[16..], "XTS key halves must be distinct");
+    Ok(key)
 }
 
 pub fn recrypt_header(

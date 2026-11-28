@@ -5,19 +5,26 @@
 //! Unsupported section layouts continue through the established tool fallback.
 
 use crate::{
-    crypto::nca_ctr_xcrypt_range,
+    crypto::{nca_ctr_xcrypt_range, nintendo_tweak},
     formats::{
-        nca::{NCA_XTS_HEADER_SIZE, NcaSection, decrypt_header, derive_section_key},
+        nca::{
+            NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, decrypt_header, derive_section_key,
+            derive_xts_section_key,
+        },
         pfs0::Pfs0Index,
     },
     keys::KeySet,
 };
+use aes::{Aes128, cipher::KeyInit};
 use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Cursor, Read, Seek, SeekFrom},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
+use xts_mode::Xts128;
 
 const MAX_CNMT_SIZE: u64 = 16 * 1024 * 1024;
 
@@ -68,12 +75,6 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
         {
             bail!("NCA section exceeds its container region");
         }
-        let section_key = match section.encryption_type {
-            1 => None,
-            3 => Some(derive_section_key(&info, keys)?),
-            _ => continue,
-        };
-        let mut plaintext = SectionReader::new(&mut *file, nca_offset, section, section_key);
         // Use the actual hierarchical SHA-256 PartitionFS data-layer
         // descriptor when present. Older simple metadata fixtures may
         // lack the descriptor, so retain their narrowly bounded probes.
@@ -84,6 +85,19 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
         if fs[0x100..0x140].iter().any(|b| *b != 0) || fs[0x148..0x1d0].iter().any(|b| *b != 0) {
             continue;
         }
+        let mut plaintext = match section.encryption_type {
+            1 => SectionReader::new(&mut *file, nca_offset, section, None),
+            3 => SectionReader::new(
+                &mut *file,
+                nca_offset,
+                section,
+                Some(derive_section_key(&info, keys)?),
+            ),
+            2 if supports_xts_partition(fs, section) => SectionReader::new_verified_xts_partition(
+                &mut *file, nca_offset, section, &info, keys, None,
+            )?,
+            _ => continue,
+        };
         let declared_offset = u64::from_le_bytes(fs[0x40..0x48].try_into()?);
         let declared_size = u64::from_le_bytes(fs[0x48..0x50].try_into()?);
         let mut regions = [
@@ -143,7 +157,27 @@ pub(crate) struct SectionReader<'a, R: Read + Seek> {
     nca_base: u64,
     section: &'a NcaSection,
     section_key: Option<[u8; 16]>,
+    xts: Option<Box<XtsSectionState>>,
     position: u64,
+}
+
+struct XtsSectionState {
+    cipher: Xts128<Aes128>,
+    cached_sector: Option<u64>,
+    sector: [u8; 0x200],
+}
+
+/// Independently verified scope: rights-free NCA3, two-layer SHA256 PFS0,
+/// section-relative 512-byte XTS sectors. Unknown storage is not guessed.
+pub(crate) fn supports_xts_partition(fs: &[u8], section: &NcaSection) -> bool {
+    fs.len() == 0x200
+        && fs[2..6] == [1, 2, 2, 0]
+        && section.encryption_type == 2
+        && section.offset >= NCA_XTS_HEADER_SIZE as u64
+        && section.offset.is_multiple_of(0x200)
+        && section.size.is_multiple_of(0x200)
+        && fs[0x100..0x200].iter().all(|&b| b == 0)
+        && fs[0x2c..0x30] == 2u32.to_le_bytes()
 }
 
 impl<'a, R: Read + Seek> SectionReader<'a, R> {
@@ -158,8 +192,103 @@ impl<'a, R: Read + Seek> SectionReader<'a, R> {
             nca_base,
             section,
             section_key,
+            xts: None,
             position: 0,
         }
+    }
+
+    pub(crate) fn new_verified_xts_partition(
+        file: &'a mut R,
+        nca_base: u64,
+        section: &'a NcaSection,
+        info: &NcaInfo,
+        keys: &KeySet,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        let fs_at = 0x400 + section.index * 0x200;
+        let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
+        let hash_at = 0x280 + section.index * 32;
+        ensure!(
+            supports_xts_partition(fs, section),
+            "unsupported XTS PartitionFS"
+        );
+        ensure!(
+            info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
+            "XTS filesystem header digest mismatch"
+        );
+        let key = derive_xts_section_key(info, keys)?;
+        let cipher = Xts128::new(
+            Aes128::new_from_slice(&key[..16])?,
+            Aes128::new_from_slice(&key[16..])?,
+        );
+        let mut reader = Self::new(file, nca_base, section, None);
+        reader.xts = Some(Box::new(XtsSectionState {
+            cipher,
+            cached_sector: None,
+            sector: [0; 0x200],
+        }));
+        reader.verify_xts_hashes(fs, cancel)?;
+        reader.position = 0;
+        Ok(reader)
+    }
+
+    fn verify_xts_hashes(&mut self, fs: &[u8], cancel: Option<&AtomicBool>) -> Result<()> {
+        let check = || -> Result<()> {
+            ensure!(
+                !cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
+                "operation cancelled"
+            );
+            Ok(())
+        };
+        check()?;
+        let read64 = |at| -> Result<u64> { Ok(u64::from_le_bytes(fs[at..at + 8].try_into()?)) };
+        let block = u32::from_le_bytes(fs[0x28..0x2c].try_into()?) as u64;
+        let hash_at = read64(0x30)?;
+        let hash_len = read64(0x38)?;
+        let data_at = read64(0x40)?;
+        let data_len = read64(0x48)?;
+        ensure!(
+            block.is_power_of_two()
+                && (0x200..=0x100000).contains(&block)
+                && (32..=16 * 1024 * 1024).contains(&hash_len)
+                && data_len >= 16
+                && hash_at
+                    .checked_add(hash_len)
+                    .is_some_and(|end| end <= data_at)
+                && data_at
+                    .checked_add(data_len)
+                    .is_some_and(|end| end <= self.section.size)
+                && data_len
+                    .div_ceil(block)
+                    .checked_mul(32)
+                    .is_some_and(|n| n <= hash_len),
+            "XTS PartitionFS hash geometry is unsupported"
+        );
+        let mut hashes = vec![0; hash_len as usize];
+        self.seek(SeekFrom::Start(hash_at))?;
+        self.read_exact(&mut hashes)?;
+        ensure!(
+            Sha256::digest(&hashes)[..] == fs[8..40],
+            "XTS PartitionFS master digest mismatch"
+        );
+        self.seek(SeekFrom::Start(data_at))?;
+        let mut buffer = vec![0; block as usize];
+        let mut left = data_len;
+        for hash in hashes.as_chunks::<32>().0 {
+            if left == 0 {
+                break;
+            }
+            check()?;
+            let count = left.min(block) as usize;
+            self.read_exact(&mut buffer[..count])?;
+            ensure!(
+                Sha256::digest(&buffer[..count])[..] == *hash,
+                "XTS PartitionFS data digest mismatch"
+            );
+            left -= count as u64;
+        }
+        ensure!(left == 0, "XTS PartitionFS hash coverage incomplete");
+        Ok(())
     }
 }
 
@@ -169,6 +298,54 @@ impl<R: Read + Seek> Read for SectionReader<'_, R> {
             return Ok(0);
         }
         let count = (self.section.size - self.position).min(buf.len() as u64) as usize;
+        if let Some(xts) = self.xts.as_mut() {
+            let base = self
+                .nca_base
+                .checked_add(self.section.offset)
+                .ok_or_else(|| std::io::Error::other("XTS section offset overflow"))?;
+            let mut done = 0usize;
+            while done < count {
+                let sector = self.position / 0x200;
+                let intra = (self.position % 0x200) as usize;
+                let absolute = base
+                    .checked_add(sector * 0x200)
+                    .ok_or_else(|| std::io::Error::other("XTS sector offset overflow"))?;
+                let left = count - done;
+                if intra == 0 && left >= 0x200 {
+                    // Transform all complete sectors directly into the output
+                    // buffer with one read and one expanded key schedule.
+                    let bytes = left & !0x1ff;
+                    self.file.seek(SeekFrom::Start(absolute))?;
+                    self.file.read_exact(&mut buf[done..done + bytes])?;
+                    xts.cipher.decrypt_area(
+                        &mut buf[done..done + bytes],
+                        0x200,
+                        sector as u128,
+                        nintendo_tweak,
+                    );
+                    done += bytes;
+                    self.position += bytes as u64;
+                } else {
+                    if xts.cached_sector != Some(sector) {
+                        xts.cached_sector = None;
+                        self.file.seek(SeekFrom::Start(absolute))?;
+                        self.file.read_exact(&mut xts.sector)?;
+                        xts.cipher.decrypt_area(
+                            &mut xts.sector,
+                            0x200,
+                            sector as u128,
+                            nintendo_tweak,
+                        );
+                        xts.cached_sector = Some(sector);
+                    }
+                    let bytes = left.min(0x200 - intra);
+                    buf[done..done + bytes].copy_from_slice(&xts.sector[intra..intra + bytes]);
+                    done += bytes;
+                    self.position += bytes as u64;
+                }
+            }
+            return Ok(done);
+        }
         let nca_position = self
             .section
             .offset

@@ -38,7 +38,7 @@ pub fn aes_ctr_xcrypt(data: &mut [u8], key: &[u8], iv: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn nintendo_tweak(sector_index: u128) -> Array<u8, aes::cipher::consts::U16> {
+pub(crate) fn nintendo_tweak(sector_index: u128) -> Array<u8, aes::cipher::consts::U16> {
     Array(sector_index.to_be_bytes())
 }
 

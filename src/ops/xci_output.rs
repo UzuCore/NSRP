@@ -284,7 +284,7 @@ pub(crate) fn build_xci_auto_verified(
         fs::create_dir_all(parent)?;
         ensure_disk_space(parent, expected_bytes)?;
         build_xci_verified(output, expected_ncas, cancel, |staged| {
-            native_xci::build_default_xci(staged, work_root, cancel)?;
+            native_xci::build_verified_xci(staged, work_root, game_info, cancel)?;
             ensure!(
                 fs::metadata(staged)?.len() == expected_bytes,
                 "Native XCI partitioned output size mismatch"
