@@ -2005,6 +2005,52 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires independently generated Stage291 synthetic storage descriptors"]
+    fn stage293_unknown_storage_descriptors_are_rejected_before_output() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage291_storage_reference");
+        let rows: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("manifest.json"))?)?;
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let expected = fs::read(
+            root.parent()
+                .unwrap()
+                .join("stage246_nca_reference/fixture.cnmt"),
+        )?;
+        let mut checked = 0;
+        for row in rows.as_array().context("missing storage matrix")? {
+            let case = row["case"].as_str().context("missing case")?;
+            let source = root.join(format!("{case}.nca"));
+            let bytes = fs::read(&source)?;
+            assert_eq!(
+                hex::encode(sha2::Sha256::digest(&bytes)),
+                row["sha256"].as_str().unwrap()
+            );
+            let out = temp.path().join(case);
+            let meta = crate::ops::native_meta::read_cnmt_from_nca_bytes_with_cancel(
+                &bytes,
+                &keys,
+                Some(&cancel),
+            );
+            let result = unpack_nca_selected(&source, &out, &keys, &cancel, false, true);
+            if row["unsupported"] == true {
+                assert!(meta.is_err(), "unsupported metadata: {case}");
+                assert!(result.is_err(), "unsupported storage: {case}");
+                assert!(!out.exists(), "unsupported storage published: {case}");
+            } else {
+                assert_eq!(meta?, expected);
+                assert!(result?.pfs0_files >= 2);
+            }
+            assert_eq!(fs::read(&source)?, bytes);
+            checked += 1;
+            println!("STAGE293_STORAGE {case} PASS");
+        }
+        assert_eq!(checked, 7);
+        Ok(())
+    }
+
+    #[test]
     fn stage188_xts_partitionfs_extracts_and_rejects_corruption() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let payload = (0..0x12035usize)

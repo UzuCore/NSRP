@@ -36,15 +36,47 @@ pub fn read_cnmt_from_nca_region(
     nca_size: u64,
     keys: &KeySet,
 ) -> Result<Vec<u8>> {
+    read_cnmt_from_nca_region_with_cancel(container, nca_offset, nca_size, keys, None)
+}
+
+pub(crate) fn read_cnmt_from_nca_region_with_cancel(
+    container: &Path,
+    nca_offset: u64,
+    nca_size: u64,
+    keys: &KeySet,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>> {
     let mut file = File::open(container)?;
     let container_size = file.metadata()?.len();
-    read_cnmt_from_nca_reader(&mut file, container_size, nca_offset, nca_size, keys)
+    read_cnmt_from_nca_reader(
+        &mut file,
+        container_size,
+        nca_offset,
+        nca_size,
+        keys,
+        cancel,
+    )
 }
 
 /// Decode CNMT from an in-memory metadata NCA without a temporary file.
 pub(crate) fn read_cnmt_from_nca_bytes(data: &[u8], keys: &KeySet) -> Result<Vec<u8>> {
+    read_cnmt_from_nca_bytes_with_cancel(data, keys, None)
+}
+
+pub(crate) fn read_cnmt_from_nca_bytes_with_cancel(
+    data: &[u8],
+    keys: &KeySet,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>> {
     let mut reader = Cursor::new(data);
-    read_cnmt_from_nca_reader(&mut reader, data.len() as u64, 0, data.len() as u64, keys)
+    read_cnmt_from_nca_reader(
+        &mut reader,
+        data.len() as u64,
+        0,
+        data.len() as u64,
+        keys,
+        cancel,
+    )
 }
 
 fn read_cnmt_from_nca_reader<R: Read + Seek>(
@@ -53,7 +85,16 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
     nca_offset: u64,
     nca_size: u64,
     keys: &KeySet,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>> {
+    let check = || -> Result<()> {
+        ensure!(
+            !cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
+            "operation cancelled"
+        );
+        Ok(())
+    };
+    check()?;
     if nca_size < NCA_XTS_HEADER_SIZE as u64 {
         bail!("CNMT NCA header is truncated");
     }
@@ -70,6 +111,7 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
     info.validate_region_size(nca_size)?;
     let mut found = None;
     for section in &info.sections {
+        check()?;
         if section
             .offset
             .checked_add(section.size)
@@ -105,12 +147,12 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
                 Some(derive_section_key(&info, keys)?),
             ),
             2 if supports_xts_partition(fs, section) => SectionReader::new_verified_xts_partition(
-                &mut *file, nca_offset, section, &info, keys, None,
+                &mut *file, nca_offset, section, &info, keys, cancel,
             )?,
             _ => continue,
         };
         if authenticated && section.encryption_type != 2 {
-            verify_partitionfs_hashes(&mut plaintext, fs, section.size, None)?;
+            verify_partitionfs_hashes(&mut plaintext, fs, section.size, cancel)?;
         }
         let declared_offset = u64::from_le_bytes(fs[0x40..0x48].try_into()?);
         let declared_size = u64::from_le_bytes(fs[0x48..0x50].try_into()?);
@@ -133,6 +175,7 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
                 2
             };
         for &(pfs_base, pfs_size) in &regions[..region_count] {
+            check()?;
             if pfs_size < 16 {
                 continue;
             }
@@ -163,12 +206,16 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
                 .context("CNMT payload offset overflow")?;
             plaintext.seek(SeekFrom::Start(data_start))?;
             let mut payload = vec![0u8; entry.size as usize];
-            plaintext.read_exact(&mut payload)?;
+            for chunk in payload.chunks_mut(1024 * 1024) {
+                check()?;
+                plaintext.read_exact(chunk)?;
+            }
             ensure!(found.is_none(), "Ambiguous CNMT across NCA sections");
             found = Some(payload);
             break;
         }
     }
+    check()?;
     found.context("No supported CNMT PartitionFS section was found")
 }
 
@@ -288,6 +335,10 @@ pub(crate) fn verify_partitionfs_hashes<R: Read + Seek>(
     section_size: u64,
     cancel: Option<&AtomicBool>,
 ) -> Result<()> {
+    ensure!(
+        fs.len() == 0x200,
+        "Invalid PartitionFS filesystem header size"
+    );
     let check = || -> Result<()> {
         ensure!(
             !cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
@@ -640,4 +691,56 @@ mod tests {
         assert!(read_cnmt_from_nca_region(&path, 0, u64::MAX, &KeySet::default()).is_err());
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stage294_partitionfs_hash_verification_cancellation_and_bounds() -> Result<()> {
+    struct CancelAfterRead<'a> {
+        cursor: Cursor<Vec<u8>>,
+        cancel: &'a AtomicBool,
+        reads: usize,
+    }
+    impl Read for CancelAfterRead<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            let n = self.cursor.read(buffer)?;
+            if self.reads == 2 {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(n)
+        }
+    }
+    impl Seek for CancelAfterRead<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.cursor.seek(pos)
+        }
+    }
+    let data = vec![0x31; 2 * 1024 * 1024];
+    let hashes = data
+        .chunks(0x1000)
+        .flat_map(|chunk| Sha256::digest(chunk).to_vec())
+        .collect::<Vec<_>>();
+    let mut fs = vec![0; 512];
+    fs[8..40].copy_from_slice(&Sha256::digest(&hashes));
+    fs[0x28..0x2c].copy_from_slice(&0x1000u32.to_le_bytes());
+    fs[0x2c..0x30].copy_from_slice(&2u32.to_le_bytes());
+    fs[0x38..0x40].copy_from_slice(&(hashes.len() as u64).to_le_bytes());
+    fs[0x40..0x48].copy_from_slice(&(hashes.len() as u64).to_le_bytes());
+    fs[0x48..0x50].copy_from_slice(&(data.len() as u64).to_le_bytes());
+    let mut bytes = hashes;
+    bytes.extend_from_slice(&data);
+    let len = bytes.len() as u64;
+    let cancel = AtomicBool::new(false);
+    let mut reader = CancelAfterRead {
+        cursor: Cursor::new(bytes.clone()),
+        cancel: &cancel,
+        reads: 0,
+    };
+    let err = verify_partitionfs_hashes(&mut reader, &fs, len, Some(&cancel)).unwrap_err();
+    assert!(err.to_string().contains("cancelled"));
+    assert!(reader.cursor.position() < len);
+    assert!(verify_partitionfs_hashes(&mut Cursor::new(&bytes), &fs[..64], len, None).is_err());
+    verify_partitionfs_hashes(&mut Cursor::new(&bytes), &fs, len, None)?;
+    Ok(())
 }

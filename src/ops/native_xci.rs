@@ -900,6 +900,77 @@ mod tests {
     use std::io::BufReader;
 
     #[test]
+    #[ignore = "requires independent Stage288 hacbuild references"]
+    fn stage289_partition_matrix_matches_hacbuild() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage288_partition_matrix");
+        let rows: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("results.json"))?)?;
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let mut checked = 0;
+        for row in rows.as_array().context("missing reference matrix")? {
+            assert_eq!(row["status"], "PASS");
+            let case = row["case"].as_str().context("case")?;
+            let work = root.join(case);
+            let preset = fs::read(work.join("game_info.ini"))?;
+            let reference = fs::read(root.join(format!("{case}.xci")))?;
+            let output = temp.path().join(format!("{case}.xci"));
+            if row["native_expected"] == "REJECT_RESERVED_WINDOWS_NAME" {
+                assert!(planned_partitioned_layout_size(&work, &preset).is_err());
+                assert!(build_verified_xci(&output, &work, &preset, &cancel).is_err());
+                assert!(!output.exists());
+                println!("STAGE289_RESERVED_NAME {case} rejected=true");
+                continue;
+            }
+            let planned =
+                planned_partitioned_layout_size(&work, &preset)?.context("unsupported layout")?;
+            assert_eq!(planned, reference.len() as u64);
+            build_verified_xci(&output, &work, &preset, &cancel)?;
+            let bytes = fs::read(&output)?;
+            assert_eq!(
+                hex::encode(Sha256::digest(&reference[0x100..])),
+                row["sha256_after_signature"].as_str().unwrap()
+            );
+            let exact = bytes[0x100..] == reference[0x100..];
+            if case == "many_names" {
+                // As in Stage174, the external builder covers only the first
+                // sector here. Native output deliberately covers the full
+                // 2048-byte secure index; verify both policies independently.
+                let actual = checked_reference_bytes(bytes, true)?;
+                let expected = checked_reference_bytes(reference, false)?;
+                ensure!(
+                    actual == expected,
+                    "unaccounted reference difference: {case}"
+                );
+                assert!(!exact);
+            } else {
+                ensure!(exact, "unaccounted reference difference: {case}");
+            }
+            checked += 1;
+            println!("STAGE289_PARTITION {case} bytes={planned} exact={exact} verified=true");
+        }
+        assert_eq!(checked, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn stage290_all_capacity_transitions_keep_conservative_guard() -> Result<()> {
+        for capacity in [CARD_2GIB, CARD_4GIB, CARD_8GIB, CARD_16GIB, CARD_32GIB] {
+            let lower = capacity - CARD_HEADROOM + 1;
+            let upper = capacity + CARD_HEADROOM;
+            for end in [lower, capacity - 512, capacity, capacity + 512, upper] {
+                assert_eq!(verified_card_tier(end), None);
+            }
+        }
+        // Two verified external outputs exceed 16 GiB, yet have different
+        // card codes. Do not infer a new threshold from total length alone.
+        assert_eq!(verified_card_tier(17179869696), None);
+        assert_eq!(verified_card_tier(17179932672), None);
+        assert_eq!(verified_card_tier(34359738880), None);
+        Ok(())
+    }
+
+    #[test]
     fn stage225_verified_opaque_auxiliary_files_match_hacbuild() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let cancel = AtomicBool::new(false);

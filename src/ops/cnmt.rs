@@ -4,7 +4,9 @@ use crate::{
     ops::{
         container::{ContainerEntry, extract_entry, list_entries},
         native_fs,
-        native_meta::{read_cnmt_from_nca_bytes, read_cnmt_from_nca_region},
+        native_meta::{
+            read_cnmt_from_nca_bytes_with_cancel, read_cnmt_from_nca_region_with_cancel,
+        },
         title_support::nacp_language_records,
     },
     process::run_tool,
@@ -89,9 +91,15 @@ pub(crate) fn read_cnmt_from_container_entry(
             "Compressed CNMT reconstruction length mismatch: {}",
             entry.name
         );
-        read_cnmt_from_nca_bytes(&decoded, keys)?
+        read_cnmt_from_nca_bytes_with_cancel(&decoded, keys, Some(cancel))?
     } else {
-        read_cnmt_from_nca_region(container, entry.offset, entry.size, keys)?
+        read_cnmt_from_nca_region_with_cancel(
+            container,
+            entry.offset,
+            entry.size,
+            keys,
+            Some(cancel),
+        )?
     };
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
     parse_cnmt(&raw, name)
@@ -431,7 +439,7 @@ pub fn extract_and_parse_cnmts(
     Ok(result)
 }
 
-fn extract_and_parse_cnmts_best_effort(
+pub(crate) fn extract_and_parse_cnmts_best_effort(
     container: &Path,
     entries: &[ContainerEntry],
     temp_dir: &Path,
@@ -528,7 +536,13 @@ pub fn parse_cnmt_nca_file(
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
     let native = (|| -> Result<CnmtInfo> {
         let keys = KeySet::load_with_local_title_keys(prod_keys)?;
-        let raw = read_cnmt_from_nca_region(nca_path, 0, fs::metadata(nca_path)?.len(), &keys)?;
+        let raw = read_cnmt_from_nca_region_with_cancel(
+            nca_path,
+            0,
+            fs::metadata(nca_path)?.len(),
+            &keys,
+            Some(cancel),
+        )?;
         parse_cnmt(&raw, nca_name.to_owned())
     })();
     let native_error = match native {

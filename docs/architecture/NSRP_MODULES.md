@@ -170,3 +170,26 @@ preserve source identity stamps and recheck sources after extraction.
 Sparse/unknown extensions remain unsupported. XCI numeric and hex formatting
 equivalence is accepted only for the previously verified preset values.
 The default compatibility profile remains unchanged.
+
+
+## Stage 281-300: split integrity and boundary qualification
+
+Single-entry materialization is now shared by split, merge, patch-input
+and title support. Reconstructed NCZ bytes are staged on the destination
+volume; known CNMT size and digest are checked before publication. Unknown
+digests retain standard decoding only. Metadata discovery keeps readable
+records even if another entry is unavailable. Split resolves canonical
+.cnmt.nca names against actual .cnmt.ncz records, refuses ambiguous
+matches, and propagates cancellation to final PFS0 construction. Metadata
+PartitionFS integrity reads are cancellable during hash and payload reads.
+
+The native XCI capacity guard is unchanged: manual hacbuild construction
+from a sparse synthetic root verified a 32 GiB + 512 byte output with card
+code E2, not evidence that all boundary layouts are safe for native
+promotion. Five mixed partition references were checked; the 23-entry
+secure index retains native full-index hash coverage rather than the
+external builder's first-sector-only coverage. Windows reserved filenames
+remain rejected. Independently mutated synthetic NCA descriptors verify
+rejection of unsupported indirect, sparse, compression and metadata
+layouts before extraction. No real-game or retail-signature qualification
+is claimed.

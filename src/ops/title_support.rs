@@ -1,7 +1,4 @@
-use crate::{
-    formats::ncz_stream::decompress_ncz_region_to_nca, ops::container::ContainerEntry,
-    process::run_tool,
-};
+use crate::{ops::container::ContainerEntry, process::run_tool};
 use anyhow::{Context, Result, bail};
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType};
@@ -9,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs::{self, File},
-    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -386,23 +383,8 @@ pub(crate) fn materialize_entry(
     output: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    if entry.name.to_ascii_lowercase().ends_with(".ncz") {
-        let mut reader = BufReader::with_capacity(8 * 1024 * 1024, File::open(input)?);
-        let mut out = BufWriter::with_capacity(8 * 1024 * 1024, File::create(output)?);
-        decompress_ncz_region_to_nca(
-            &mut reader,
-            entry.offset,
-            entry.size,
-            &mut out,
-            cancel,
-            |_, _| {},
-        )?;
-        out.flush()?;
-        Ok(())
-    } else {
-        let mut reader = BufReader::with_capacity(8 * 1024 * 1024, File::open(input)?);
-        copy_region(&mut reader, entry.offset, entry.size, output, cancel)
-    }
+    crate::ops::ncz_integrity::materialize_entry_verified(input, entry, output, None, None, cancel)
+        .map(|_| ())
 }
 
 pub(crate) fn copy_region<R: Read + Seek>(
@@ -412,24 +394,8 @@ pub(crate) fn copy_region<R: Read + Seek>(
     output: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    if cancel.load(Ordering::Relaxed) {
-        bail!("operation cancelled");
-    }
-    reader.seek(SeekFrom::Start(offset))?;
-    let mut out = BufWriter::with_capacity(8 * 1024 * 1024, File::create(output)?);
-    let mut remaining = size;
-    let mut buf = vec![0u8; 8 * 1024 * 1024];
-    while remaining > 0 {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("operation cancelled");
-        }
-        let take = remaining.min(buf.len() as u64) as usize;
-        reader.read_exact(&mut buf[..take])?;
-        out.write_all(&buf[..take])?;
-        remaining -= take as u64;
-    }
-    out.flush()?;
-    Ok(())
+    let mut scratch = vec![0; 2 * 1024 * 1024];
+    crate::ops::container::copy_region_atomic(reader, offset, size, output, &mut scratch, cancel)
 }
 
 pub(crate) fn sha256_file(path: &Path) -> Result<[u8; 32]> {

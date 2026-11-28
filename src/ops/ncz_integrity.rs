@@ -11,16 +11,16 @@ use crate::{
     },
     keys::KeySet,
     ops::{
-        cnmt::{CnmtInfo, extract_and_parse_cnmts},
-        container::list_entries,
+        cnmt::{CnmtInfo, extract_and_parse_cnmts_best_effort, is_cnmt_container_entry},
+        container::{ContainerEntry, extract_entry, list_entries},
     },
 };
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    fs::File,
-    io::{Read, Seek, SeekFrom},
+    fs::{self, File},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -73,6 +73,7 @@ pub(crate) fn discover_expected_ncas(
     cancel: &AtomicBool,
     log: &mut dyn FnMut(String),
 ) -> Result<ExpectedNcas> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     let entries = list_entries(input, false)?;
     if !entries
         .iter()
@@ -81,8 +82,28 @@ pub(crate) fn discover_expected_ncas(
         return Ok(ExpectedNcas::new());
     }
     let stage = crate::workspace::temp_workspace("nsrp_ncz_integrity_")?;
-    match extract_and_parse_cnmts(input, &entries, stage.path(), hactool, prod_keys, cancel) {
-        Ok(cnmts) => expected_ncas(&cnmts),
+    let meta_count = entries
+        .iter()
+        .filter(|e| is_cnmt_container_entry(&e.name))
+        .count();
+    match extract_and_parse_cnmts_best_effort(
+        input,
+        &entries,
+        stage.path(),
+        hactool,
+        prod_keys,
+        cancel,
+    ) {
+        Ok(cnmts) => {
+            if cnmts.len() != meta_count || cnmts.is_empty() {
+                log(format!(
+                    "NCZ CNMT coverage: {}/{}; entries without a known digest use standard decoding only",
+                    cnmts.len(),
+                    meta_count
+                ));
+            }
+            expected_ncas(&cnmts)
+        }
         Err(err) => {
             ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
             log(format!(
@@ -91,6 +112,94 @@ pub(crate) fn discover_expected_ncas(
             Ok(ExpectedNcas::new())
         }
     }
+}
+
+/// Reconstruct a single entry into a private file on the output volume.
+/// If metadata supplies an expected digest, verify it before publication;
+/// unknown entries retain standard decoding. Raw entries are copied without
+/// changing their content. All failures leave the previous output intact.
+pub(crate) fn materialize_entry_verified(
+    input: &Path,
+    entry: &ContainerEntry,
+    output: &Path,
+    expected: Option<&ExpectedNca>,
+    keys: Option<&KeySet>,
+    cancel: &AtomicBool,
+) -> Result<Option<NczVerification>> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    if !entry.name.to_ascii_lowercase().ends_with(".ncz") {
+        extract_entry(input, entry, output, cancel)?;
+        return Ok(None);
+    }
+    ensure!(
+        !crate::atomic_file::same_file(input, output)?,
+        "NCZ output aliases source"
+    );
+    let mut reader = BufReader::with_capacity(2 * 1024 * 1024, File::open(input)?);
+    let source_len = reader.get_ref().metadata()?.len();
+    ensure!(
+        entry
+            .offset
+            .checked_add(entry.size)
+            .is_some_and(|end| end <= source_len),
+        "NCZ materialization exceeds source bounds"
+    );
+    let size =
+        crate::formats::ncz_stream::reconstructed_nca_size(&mut reader, entry.offset, entry.size)?;
+    if let Some(record) = expected {
+        ensure!(
+            record.size == size,
+            "NCZ reconstructed size differs from CNMT"
+        );
+    }
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    crate::disk_space::ensure_disk_space(parent, size)?;
+    let mut stage = tempfile::Builder::new()
+        .prefix("nsrp_materialize_")
+        .tempfile_in(parent)?;
+    let written = {
+        let mut out = BufWriter::with_capacity(2 * 1024 * 1024, stage.as_file_mut());
+        let written = crate::formats::ncz_stream::decompress_ncz_region_to_nca(
+            &mut reader,
+            entry.offset,
+            entry.size,
+            &mut out,
+            cancel,
+            |_, _| {},
+        )?;
+        out.flush()?;
+        written
+    };
+    ensure!(
+        written == size && stage.as_file().metadata()?.len() == size,
+        "NCZ materialized length mismatch"
+    );
+    let result = expected
+        .map(|record| {
+            verify_decoded_ncz(
+                &mut reader,
+                entry.offset,
+                entry.size,
+                stage.as_file_mut(),
+                0,
+                size,
+                record,
+                keys,
+                cancel,
+            )
+        })
+        .transpose()?;
+    stage.as_file().sync_all()?;
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    stage
+        .persist(output)
+        .map_err(|err| err.error)
+        .context("NCZ atomic materialization failed")?;
+    Ok(result)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +315,121 @@ mod tests {
         },
     };
     use std::fs;
+
+    #[test]
+    fn stage282_partial_metadata_does_not_discard_readable_digests() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let f = crate::ops::cnmt::compressed_tests::fixture(temp.path(), false)?;
+        let prod = temp.path().join("synthetic.keys");
+        let prod_text = f
+            .keys
+            .prod
+            .iter()
+            .map(|(name, bytes)| format!("{name} = {}", hex::encode(bytes)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&prod, prod_text)?;
+        let broken = temp.path().join("broken.ncz");
+        fs::write(&broken, b"not a metadata NCZ")?;
+        let container = temp.path().join("partial.nsz");
+        crate::formats::pfs0::build_from_paths(
+            &[
+                ("a.cnmt.ncz".into(), broken),
+                ("b.cnmt.ncz".into(), f.ncz_path.clone()),
+            ],
+            &container,
+        )?;
+        let mut logs = Vec::new();
+        let cancel = AtomicBool::new(false);
+        let expected = discover_expected_ncas(
+            &container,
+            &temp.path().join("missing/hactool.exe"),
+            &prod,
+            &cancel,
+            &mut |line| logs.push(line),
+        )?;
+        assert_eq!(expected.len(), 3);
+        assert!(logs.iter().any(|line| line.contains("1/2")));
+        assert!(
+            discover_expected_ncas(
+                &container,
+                &temp.path().join("missing/hactool.exe"),
+                &prod,
+                &AtomicBool::new(true),
+                &mut |_| {}
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage284_atomic_materialization_rejects_truncation_alias_and_cancel() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let f = crate::ops::cnmt::compressed_tests::fixture(temp.path(), false)?;
+        let output = temp.path().join("previous.nca");
+        fs::write(&output, b"previous")?;
+        let entry = list_entries(&f.nsz, true)?
+            .into_iter()
+            .find(|e| e.name.ends_with(".ncz"))
+            .context("missing NCZ")?;
+        let wrong = ExpectedNca {
+            size: f.nca.len() as u64 + 1,
+            hash: [1; 32],
+            title_id: None,
+        };
+        assert!(
+            materialize_entry_verified(
+                &f.nsz,
+                &entry,
+                &output,
+                Some(&wrong),
+                None,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+        let mut truncated = entry.clone();
+        truncated.size = 8;
+        assert!(
+            materialize_entry_verified(
+                &f.nsz,
+                &truncated,
+                &output,
+                None,
+                None,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+        assert!(
+            materialize_entry_verified(&f.nsz, &entry, &output, None, None, &AtomicBool::new(true))
+                .is_err()
+        );
+        assert!(
+            materialize_entry_verified(&f.nsz, &entry, &f.nsz, None, None, &AtomicBool::new(false))
+                .is_err()
+        );
+        assert_eq!(fs::read(&output)?, b"previous");
+        let record = ExpectedNca {
+            size: f.nca.len() as u64,
+            hash: Sha256::digest(&f.nca).into(),
+            title_id: None,
+        };
+        assert_eq!(
+            materialize_entry_verified(
+                &f.nsz,
+                &entry,
+                &output,
+                Some(&record),
+                None,
+                &AtomicBool::new(false)
+            )?,
+            Some(NczVerification::Exact)
+        );
+        assert_eq!(fs::read(output)?, f.nca);
+        Ok(())
+    }
 
     #[test]
     fn stage262_cnmt_expected_map_rejects_conflicting_records() -> Result<()> {

@@ -611,22 +611,16 @@ fn materialize_named(
 ) -> Result<()> {
     let entry = resolve_content_entry(&source.entries, name)
         .with_context(|| format!("필수 NCA 누락: {name}"))?;
-    if entry.name.to_ascii_lowercase().ends_with(".ncz") {
-        let mut reader = BufReader::with_capacity(8 * 1024 * 1024, File::open(&source.normalized)?);
-        let mut out = BufWriter::with_capacity(8 * 1024 * 1024, File::create(output)?);
-        crate::formats::ncz_stream::decompress_ncz_region_to_nca(
-            &mut reader,
-            entry.offset,
-            entry.size,
-            &mut out,
-            cancel,
-            |_, _| {},
-        )?;
-        out.flush()?;
-    } else {
-        materialize_raw(&source.normalized, entry, output, cancel)?;
-    }
-    Ok(())
+    let expected = crate::ops::ncz_integrity::expected_ncas(&source.cnmts)?;
+    crate::ops::ncz_integrity::materialize_entry_verified(
+        &source.normalized,
+        entry,
+        output,
+        expected.get(&name.to_ascii_lowercase()),
+        None,
+        cancel,
+    )
+    .map(|_| ())
 }
 
 fn materialize_raw(

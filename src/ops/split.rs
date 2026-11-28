@@ -1,21 +1,18 @@
 use crate::{
-    formats::{
-        ncz_stream::decompress_ncz_region_to_nca,
-        pfs0::{Pfs0Index, build_from_paths},
-    },
+    formats::pfs0::{Pfs0Index, Pfs0Source, build_from_sources},
     keys::KeySet,
     ops::{
         cnmt::{
             ContentMetaType, discover_game_metadata, get_title_from_control_nca,
-            resolve_content_entry, select_latest_by_title,
+            select_latest_by_title,
         },
-        container::ContainerEntry,
+        container::{ContainerEntry, extract_entry},
+        ncz_integrity::{expected_ncas, materialize_entry_verified},
     },
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
-    fs::{self, File},
-    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -51,6 +48,7 @@ pub fn split_package(
     // matching ticket: the resulting NSP would require an unavailable
     // external title key (Eden loader error 0007-0012).
     let repair_keys = KeySet::load(prod_keys, None)?;
+    let expected = expected_ncas(&discovered_cnmts)?;
     let mut cnmts = select_latest_by_title(&discovered_cnmts);
     cnmts.sort_by_key(|c| (meta_order(c.meta_type), c.title_id.clone()));
     if cnmts.is_empty() {
@@ -77,10 +75,17 @@ pub fn split_package(
             .filter(|c| c.meta_type == ContentMetaType::Base)
             .max_by_key(|c| c.version)
         && let Some(control_name) = base.control_nca_name()
-        && let Some(entry) = resolve_content_entry(&entries, &control_name)
+        && let Some(entry) = resolve_unique_entry(&entries, &control_name)?
     {
         let control_path = temp.path().join("control.nca");
-        materialize_entry(input, entry, &control_path, cancel)?;
+        materialize_entry_verified(
+            input,
+            entry,
+            &control_path,
+            expected.get(&control_name.to_ascii_lowercase()),
+            Some(&repair_keys),
+            cancel,
+        )?;
         if let Ok(Some(title)) = get_title_from_control_nca(
             &control_path,
             hactool,
@@ -120,7 +125,7 @@ pub fn split_package(
             .enumerate()
         {
             let path = stage.join(format!("extra_{extra_index}.bin"));
-            materialize_raw(input, entry, &path, cancel)?;
+            extract_entry(input, entry, &path, cancel)?;
             if entry.name.to_ascii_lowercase().ends_with(".tik") && entry.size <= 1024 * 1024 {
                 let ticket = fs::read(&path)?;
                 package_keys.add_ticket_data(&entry.name, &ticket);
@@ -128,21 +133,37 @@ pub fn split_package(
             extras.push((entry.name.clone(), path));
         }
 
-        let meta_entry = entries
-            .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(&info.cnmt_nca_name))
+        let meta_entry = resolve_unique_entry(&entries, &info.cnmt_nca_name)?
             .with_context(|| format!("CNMT NCA 누락: {}", info.cnmt_nca_name))?;
         let meta_path = stage.join("meta.nca");
-        materialize_entry(input, meta_entry, &meta_path, cancel)?;
+        materialize_entry_verified(
+            input,
+            meta_entry,
+            &meta_path,
+            expected.get(&info.cnmt_nca_name.to_ascii_lowercase()),
+            Some(&repair_keys),
+            cancel,
+        )?;
         paths.push((info.cnmt_nca_name.clone(), meta_path));
 
         let mut preserved_ticketless_ncz = 0usize;
         for (content_index, content) in info.contents.iter().enumerate() {
             let wanted = format!("{}.nca", content.nca_id);
-            let entry = resolve_content_entry(&entries, &wanted)
+            let entry = resolve_unique_entry(&entries, &wanted)?
                 .with_context(|| format!("필수 콘텐츠 누락: {wanted}"))?;
             let path = stage.join(format!("content_{content_index}.nca"));
-            materialize_entry(input, entry, &path, cancel)?;
+            materialize_entry_verified(
+                input,
+                entry,
+                &path,
+                expected.get(&wanted.to_ascii_lowercase()),
+                Some(&repair_keys),
+                cancel,
+            )?;
+            ensure!(
+                content.size == 0 || fs::metadata(&path)?.len() == content.size,
+                "Split content size mismatch: {wanted}"
+            );
             if entry.name.to_ascii_lowercase().ends_with(".ncz") && package_keys.title.is_empty() {
                 preserved_ticketless_ncz += 1;
             }
@@ -178,10 +199,17 @@ pub fn split_package(
             info.meta_type.label()
         );
         let output = staged_output.path().join(&output_name);
-        build_from_paths(&paths, &output)?;
+        let sources = paths
+            .iter()
+            .map(|(name, path)| (name.clone(), Pfs0Source::File(path.clone())))
+            .collect::<Vec<_>>();
+        build_from_sources(&sources, &output, cancel)?;
         let built = Pfs0Index::parse(&output)?;
-        for (name, _) in &paths {
-            if built.entry(name).is_none() {
+        for (name, source) in &paths {
+            if built
+                .entry(name)
+                .is_none_or(|entry| fs::metadata(source).map(|m| m.len()).ok() != Some(entry.size))
+            {
                 bail!("분할 결과 검증 실패: {name} 누락");
             }
         }
@@ -237,52 +265,24 @@ fn available_split_output_dir(output_dir: &Path, original_stem: &str) -> Result<
     bail!("분할 결과 폴더 이름을 더 이상 생성할 수 없습니다");
 }
 
-fn materialize_entry(
-    input: &Path,
-    entry: &ContainerEntry,
-    output: &Path,
-    cancel: &AtomicBool,
-) -> Result<()> {
-    if entry.name.to_ascii_lowercase().ends_with(".ncz") {
-        let mut source = BufReader::with_capacity(8 * 1024 * 1024, File::open(input)?);
-        let mut out = BufWriter::with_capacity(8 * 1024 * 1024, File::create(output)?);
-        decompress_ncz_region_to_nca(
-            &mut source,
-            entry.offset,
-            entry.size,
-            &mut out,
-            cancel,
-            |_, _| {},
-        )?;
-        out.flush()?;
-        Ok(())
-    } else {
-        materialize_raw(input, entry, output, cancel)
-    }
-}
-
-fn materialize_raw(
-    input: &Path,
-    entry: &ContainerEntry,
-    output: &Path,
-    cancel: &AtomicBool,
-) -> Result<()> {
-    let mut source = BufReader::with_capacity(8 * 1024 * 1024, File::open(input)?);
-    source.seek(SeekFrom::Start(entry.offset))?;
-    let mut out = BufWriter::with_capacity(8 * 1024 * 1024, File::create(output)?);
-    let mut remaining = entry.size;
-    let mut buf = vec![0u8; 8 * 1024 * 1024];
-    while remaining > 0 {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("작업이 중단되었습니다");
-        }
-        let take = remaining.min(buf.len() as u64) as usize;
-        source.read_exact(&mut buf[..take])?;
-        out.write_all(&buf[..take])?;
-        remaining -= take as u64;
-    }
-    out.flush()?;
-    Ok(())
+/// Do not choose an arbitrary physical record when both .nca and .ncz
+/// or multiple partitions provide the same canonical name.
+fn resolve_unique_entry<'a>(
+    entries: &'a [ContainerEntry],
+    wanted: &str,
+) -> Result<Option<&'a ContainerEntry>> {
+    let lower = wanted.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".nca").unwrap_or(&lower);
+    let compressed = format!("{stem}.ncz");
+    let mut matches = entries.iter().filter(|e| {
+        e.name.eq_ignore_ascii_case(wanted) || e.name.eq_ignore_ascii_case(&compressed)
+    });
+    let first = matches.next();
+    ensure!(
+        matches.next().is_none(),
+        "Ambiguous split content: {wanted}"
+    );
+    Ok(first)
 }
 
 fn meta_order(value: ContentMetaType) -> u8 {
@@ -316,6 +316,131 @@ pub fn sanitize_filename(value: &str) -> String {
 mod stage70_split_tests {
     use super::*;
     use crate::{formats::nca, ops::container};
+    use std::{
+        fs::File,
+        io::{Read, Seek, SeekFrom},
+    };
+
+    #[test]
+    fn stage283_split_resolves_compressed_metadata_and_rejects_ambiguity() -> Result<()> {
+        let compressed = ContainerEntry {
+            name: "Base.CNMT.NCZ".into(),
+            offset: 16,
+            size: 32,
+        };
+        assert_eq!(
+            resolve_unique_entry(std::slice::from_ref(&compressed), "base.cnmt.nca")?,
+            Some(&compressed)
+        );
+        let raw = ContainerEntry {
+            name: "base.cnmt.nca".into(),
+            offset: 48,
+            size: 32,
+        };
+        assert!(resolve_unique_entry(&[compressed, raw], "base.cnmt.nca").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stage285_split_compressed_cnmt_stream_and_block_roundtrip() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        for block in [false, true] {
+            let f = crate::ops::cnmt::compressed_tests::fixture(root.path(), block)?;
+            let prod = f.nsz.parent().unwrap().join("synthetic.keys");
+            // This fixture's keyset is generated from fixed dummy bytes.
+            let prod_text = f
+                .keys
+                .prod
+                .iter()
+                .map(|(name, bytes)| format!("{name} = {}", hex::encode(bytes)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            fs::write(&prod, prod_text)?;
+            for input in [&f.nsz, &f.xcz] {
+                let original = fs::read(input)?;
+                let out = tempfile::tempdir_in(root.path())?;
+                let outputs = split_package(
+                    input,
+                    out.path(),
+                    &root.path().join("missing/hactool.exe"),
+                    &prod,
+                    false,
+                    &cancel,
+                    &mut |_| {},
+                    &mut |_| {},
+                )?;
+                assert_eq!(outputs.len(), 1);
+                let idx = Pfs0Index::parse(&outputs[0])?;
+                assert_eq!(idx.entries.len(), 4);
+                let entry = idx
+                    .entry(&f.meta_name)
+                    .context("Reconstructed metadata missing")?;
+                assert_eq!(idx.read_entry(&outputs[0], entry)?, f.nca);
+                for (name, path) in &f.content_paths {
+                    assert_eq!(
+                        idx.read_entry(&outputs[0], idx.entry(name).context("content missing")?)?,
+                        fs::read(path)?
+                    );
+                }
+                assert_eq!(fs::read(input)?, original);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires independent Stage263 synthetic archives"]
+    fn stage285_split_independent_ncz_and_rejected_output_matrix() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage263_ncz_packages");
+        let prod = root.join("synthetic.keys");
+        let missing = root.join("not-installed.exe");
+        let correct = fs::read(
+            root.parent()
+                .unwrap()
+                .join("stage254_ctr_reference/standard.nca"),
+        )?;
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("manifest.json"))?)?;
+        let work = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        for row in manifest.as_array().context("manifest")? {
+            let case = row["case"].as_str().context("case")?;
+            let name = row["name"].as_str().context("name")?;
+            let input = root.join(format!("{case}.nsz"));
+            let original = fs::read(&input)?;
+            let output = work.path().join(case);
+            let prior = output.join(format!("{case} [Split]"));
+            fs::create_dir_all(&prior)?;
+            fs::write(prior.join("keep.txt"), b"previous output")?;
+            let result = split_package(
+                &input,
+                &output,
+                &missing,
+                &prod,
+                false,
+                &cancel,
+                &mut |_| {},
+                &mut |_| {},
+            );
+            if matches!(case, "standard" | "legacy" | "combined") {
+                let paths = result.with_context(|| format!("split {case}"))?;
+                assert_eq!(paths.len(), 1);
+                let index = Pfs0Index::parse(&paths[0])?;
+                assert_eq!(
+                    index.read_entry(&paths[0], index.entry(name).context("content missing")?)?,
+                    correct
+                );
+            } else {
+                assert!(result.is_err(), "Invalid {case} published");
+                assert_eq!(fs::read_dir(&output)?.count(), 1);
+            }
+            assert_eq!(fs::read(prior.join("keep.txt"))?, b"previous output");
+            assert_eq!(fs::read(input)?, original);
+            println!("STAGE285_SPLIT {case} PASS");
+        }
+        Ok(())
+    }
 
     #[test]
     fn stage73_invalid_split_input_never_deletes_existing_user_split_folder() -> Result<()> {

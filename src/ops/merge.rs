@@ -1166,29 +1166,22 @@ fn try_add_content(
     for index in order {
         if let Some(entry) = resolve_content_entry(&sources[index].entries, wanted) {
             let path = dir.join(format!("item_{}", files.len()));
-            materialize_entry(&sources[index].path, entry, &path, cancel)?;
             if entry.name.to_ascii_lowercase().ends_with(".ncz") {
-                let mut source = BufReader::new(File::open(&sources[index].path)?);
-                let mut stage = fs::OpenOptions::new().read(true).write(true).open(&path)?;
-                let decoded = stage.metadata()?.len();
-                verify_decoded_ncz(
-                    &mut source,
-                    entry.offset,
-                    entry.size,
-                    &mut stage,
-                    0,
-                    decoded,
-                    &ExpectedNca {
+                crate::ops::ncz_integrity::materialize_entry_verified(
+                    &sources[index].path,
+                    entry,
+                    &path,
+                    Some(&ExpectedNca {
                         hash: *expected_hash,
                         size: expected_size,
                         title_id: Some(title_id.to_owned()),
-                    },
+                    }),
                     Some(keys),
                     cancel,
                 )
                 .with_context(|| format!("Merge NCZ verification failed: {wanted}"))?;
-                stage.sync_all()?;
             } else {
+                materialize_entry(&sources[index].path, entry, &path, cancel)?;
                 verify_fallback_merge_content(
                     &path,
                     wanted,
@@ -1254,22 +1247,8 @@ fn materialize_entry(
     output: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    if entry.name.to_ascii_lowercase().ends_with(".ncz") {
-        let mut source = BufReader::with_capacity(8 * 1024 * 1024, File::open(input)?);
-        let mut out = BufWriter::with_capacity(8 * 1024 * 1024, File::create(output)?);
-        decompress_ncz_region_to_nca(
-            &mut source,
-            entry.offset,
-            entry.size,
-            &mut out,
-            cancel,
-            |_, _| {},
-        )?;
-        out.flush()?;
-        Ok(())
-    } else {
-        materialize_raw(input, entry, output, cancel)
-    }
+    crate::ops::ncz_integrity::materialize_entry_verified(input, entry, output, None, None, cancel)
+        .map(|_| ())
 }
 
 fn materialize_raw(
