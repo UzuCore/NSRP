@@ -1,18 +1,22 @@
 use crate::{
-    formats::pfs0::{Pfs0Index, Pfs0Source, build_from_sources},
+    atomic_file::{SourceStamp, check_stable_input, open_stable_input},
+    formats::pfs0::{Pfs0Index, build_from_sized_streams},
     keys::KeySet,
     ops::{
         cnmt::{
-            ContentMetaType, discover_game_metadata, get_title_from_control_nca,
+            ContentMetaType, discover_game_metadata_for_split, get_title_from_control_nca,
             select_latest_by_title,
         },
-        container::{ContainerEntry, extract_entry},
-        ncz_integrity::{expected_ncas, materialize_entry_verified},
+        container::ContainerEntry,
+        ncz_integrity::{
+            ExpectedNca, copy_raw_member_verified, expected_ncas, materialize_entry_verified,
+        },
     },
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    fs,
+    fs::{self, File},
+    io::{BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -27,19 +31,24 @@ pub fn split_package(
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<Vec<PathBuf>> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let mut source = BufReader::with_capacity(2 * 1024 * 1024, open_stable_input(input)?);
+    let stamp = SourceStamp::capture(source.get_ref())?;
     fs::create_dir_all(output_dir)?;
     let original_stem = input
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Split");
     let temp = crate::workspace::temp_workspace("nsrp_split_")?;
-    let (entries, discovered_cnmts, legacy_partition_fallback) = discover_game_metadata(
+    let (entries, discovered_cnmts, legacy_partition_fallback) = discover_game_metadata_for_split(
         input,
         &temp.path().join("metadata"),
         hactool,
         prod_keys,
         cancel,
+        log,
     )?;
+    check_stable_input(input, source.get_ref(), &stamp)?;
     if legacy_partition_fallback {
         log("구형 XCI 파티션 배치 감지: 전체 파티션에서 게임 메타데이터를 재탐색합니다".to_owned());
     }
@@ -102,94 +111,108 @@ pub fn split_package(
     progress(0.25);
 
     let mut output_names = Vec::new();
+    let mut scratch = vec![0; 2 * 1024 * 1024];
+    let mut direct_bytes = 0u64;
+    let mut verified_raw_count = 0usize;
+    let mut unverified_content_count = 0usize;
     for (game_index, info) in cnmts.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
-        let stage = temp.path().join(format!("stage_{game_index}"));
-        fs::create_dir_all(&stage)?;
-        let mut paths = Vec::<(String, PathBuf)>::new();
+        check_stable_input(input, source.get_ref(), &stamp)?;
+        // Release each package's NCZ scratch immediately after building its
+        // output; raw members never occupy a separate temporary file.
+        let stage = tempfile::Builder::new()
+            .prefix("nsrp_split_content_")
+            .tempdir_in(temp.path())?;
+        let mut members = Vec::<SplitMember<'_>>::new();
         let mut package_keys = repair_keys.clone();
-
-        // Materialize the package's own tickets first. Only those tickets,
-        // not an unrelated local title.keys database, authorize restoring a
-        // Rights ID to a previously ticketless NCZ header.
         let tid_prefix = info.title_id[..16.min(info.title_id.len())].to_ascii_lowercase();
-        let mut extras = Vec::<(String, PathBuf)>::new();
-        for (extra_index, entry) in entries
+        let extras = entries
             .iter()
             .filter(|e| {
                 let n = e.name.to_ascii_lowercase();
                 (n.ends_with(".tik") || n.ends_with(".cert")) && n.starts_with(&tid_prefix)
             })
-            .enumerate()
-        {
-            let path = stage.join(format!("extra_{extra_index}.bin"));
-            extract_entry(input, entry, &path, cancel)?;
+            .collect::<Vec<_>>();
+        for entry in &extras {
             if entry.name.to_ascii_lowercase().ends_with(".tik") && entry.size <= 1024 * 1024 {
-                let ticket = fs::read(&path)?;
+                check_member_extent(entry, source.get_ref().metadata()?.len())?;
+                source.seek(SeekFrom::Start(entry.offset))?;
+                let mut ticket = vec![0; entry.size as usize];
+                source.read_exact(&mut ticket)?;
                 package_keys.add_ticket_data(&entry.name, &ticket);
             }
-            extras.push((entry.name.clone(), path));
         }
 
         let meta_entry = resolve_unique_entry(&entries, &info.cnmt_nca_name)?
-            .with_context(|| format!("CNMT NCA 누락: {}", info.cnmt_nca_name))?;
-        let meta_path = stage.join("meta.nca");
-        materialize_entry_verified(
+            .with_context(|| format!("Missing CNMT NCA: {}", info.cnmt_nca_name))?;
+        let meta_record = expected.get(&info.cnmt_nca_name.to_ascii_lowercase());
+        members.push(plan_split_member(
             input,
             meta_entry,
-            &meta_path,
-            expected.get(&info.cnmt_nca_name.to_ascii_lowercase()),
-            Some(&repair_keys),
+            &info.cnmt_nca_name,
+            stage.path().join("meta.nca"),
+            meta_record,
+            &repair_keys,
             cancel,
-        )?;
-        paths.push((info.cnmt_nca_name.clone(), meta_path));
+        )?);
 
         let mut preserved_ticketless_ncz = 0usize;
         for (content_index, content) in info.contents.iter().enumerate() {
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
             let wanted = format!("{}.nca", content.nca_id);
             let entry = resolve_unique_entry(&entries, &wanted)?
-                .with_context(|| format!("필수 콘텐츠 누락: {wanted}"))?;
-            let path = stage.join(format!("content_{content_index}.nca"));
-            materialize_entry_verified(
+                .with_context(|| format!("Missing required content: {wanted}"))?;
+            let record = expected.get(&wanted.to_ascii_lowercase());
+            if record.is_none() {
+                unverified_content_count += 1;
+            }
+            let member = plan_split_member(
                 input,
                 entry,
-                &path,
-                expected.get(&wanted.to_ascii_lowercase()),
-                Some(&repair_keys),
+                &wanted,
+                stage.path().join(format!("content_{content_index}.nca")),
+                record,
+                &repair_keys,
                 cancel,
             )?;
             ensure!(
-                content.size == 0 || fs::metadata(&path)?.len() == content.size,
+                content.size == 0 || member.size == content.size,
                 "Split content size mismatch: {wanted}"
             );
-            if entry.name.to_ascii_lowercase().ends_with(".ncz") && package_keys.title.is_empty() {
-                preserved_ticketless_ncz += 1;
-            }
-            if entry.name.to_ascii_lowercase().ends_with(".ncz")
-                && !package_keys.title.is_empty()
-                && crate::formats::nca::restore_legacy_rights_header_region_if_key_available(
-                    &path,
+            if let SplitSource::Staged(path) = &member.source {
+                if package_keys.title.is_empty() {
+                    preserved_ticketless_ncz += 1;
+                } else if crate::formats::nca::restore_legacy_rights_header_region_if_key_available(
+                    path,
                     0,
-                    fs::metadata(&path)?.len(),
+                    member.size,
                     &info.title_id,
                     &content.hash,
                     &package_keys,
-                )?
-            {
-                log(format!("레거시 NCZ rights 헤더 복원: {wanted}"));
+                )? {
+                    log(format!(
+                        "Historical NCZ header restored using package ticket: {wanted}"
+                    ));
+                }
             }
-            paths.push((wanted, path));
+            members.push(member);
         }
-
         if preserved_ticketless_ncz > 0 {
             log(format!(
-                "원본 티켓 없음: {} - NCZ {}개의 기존 무티켓 헤더 유지 (에뮬레이터 호환)",
-                info.title_id, preserved_ticketless_ncz
+                "Preserving {preserved_ticketless_ncz} NCZ headers without package tickets: {}",
+                info.title_id
             ));
         }
-        paths.extend(extras);
+        for entry in extras {
+            members.push(SplitMember {
+                name: entry.name.clone(),
+                size: entry.size,
+                source: SplitSource::Raw(entry),
+                expected: None,
+            });
+        }
 
         let output_name = format!(
             "{} [{}][v{}][{}].nsp",
@@ -199,19 +222,75 @@ pub fn split_package(
             info.meta_type.label()
         );
         let output = staged_output.path().join(&output_name);
-        let sources = paths
+        let names = members
             .iter()
-            .map(|(name, path)| (name.clone(), Pfs0Source::File(path.clone())))
+            .map(|member| member.name.clone())
             .collect::<Vec<_>>();
-        build_from_sources(&sources, &output, cancel)?;
-        let built = Pfs0Index::parse(&output)?;
-        for (name, source) in &paths {
-            if built
-                .entry(name)
-                .is_none_or(|entry| fs::metadata(source).map(|m| m.len()).ok() != Some(entry.size))
-            {
-                bail!("분할 결과 검증 실패: {name} 누락");
+        let sizes = members.iter().map(|member| member.size).collect::<Vec<_>>();
+        let source_len = source.get_ref().metadata()?.len();
+        for member in &members {
+            if let SplitSource::Raw(entry) = member.source {
+                check_member_extent(entry, source_len)?;
             }
+        }
+        build_from_sized_streams(&names, &sizes, &output, cancel, |index, out| {
+            let member = &members[index];
+            match &member.source {
+                SplitSource::Raw(entry) => {
+                    let verification = copy_raw_member_verified(
+                        &mut source,
+                        entry.offset,
+                        entry.size,
+                        out,
+                        member.expected,
+                        Some(&repair_keys),
+                        &mut scratch,
+                        cancel,
+                    )
+                    .with_context(|| format!("Split verification: {}", member.name))?;
+                    if verification.is_some() {
+                        verified_raw_count += 1;
+                    }
+                    direct_bytes = direct_bytes
+                        .checked_add(entry.size)
+                        .context("Split direct byte count overflow")?;
+                }
+                SplitSource::Staged(path) => {
+                    let mut reader = File::open(path)?;
+                    ensure!(
+                        reader.metadata()?.len() == member.size,
+                        "Staged split member changed"
+                    );
+                    // Its full digest was already checked during NCZ
+                    // materialization; do not reject preserved legacy headers.
+                    copy_raw_member_verified(
+                        &mut reader,
+                        0,
+                        member.size,
+                        out,
+                        None,
+                        None,
+                        &mut scratch,
+                        cancel,
+                    )?;
+                }
+            }
+            Ok(())
+        })?;
+        check_stable_input(input, source.get_ref(), &stamp)?;
+        let built = Pfs0Index::parse(&output)?;
+        ensure!(
+            built.entries.len() == members.len(),
+            "Split entry count differs"
+        );
+        for member in &members {
+            ensure!(
+                built
+                    .entry(&member.name)
+                    .is_some_and(|e| e.size == member.size),
+                "Split entry length differs: {}",
+                member.name
+            );
         }
         log(format!(
             "분할 완료: {} v{} {}",
@@ -225,6 +304,12 @@ pub fn split_package(
     if cancel.load(Ordering::Relaxed) {
         bail!("작업이 중단되었습니다");
     }
+    check_stable_input(input, source.get_ref(), &stamp)?;
+    log(format!(
+        "Split direct raw bytes={direct_bytes}; verified raw records={verified_raw_count}; content without expected digest={unverified_content_count}"
+    ));
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    check_stable_input(input, source.get_ref(), &stamp)?;
     let target_output_dir = available_split_output_dir(output_dir, original_stem)?;
     fs::rename(staged_output.path(), &target_output_dir).with_context(|| {
         format!(
@@ -238,6 +323,60 @@ pub fn split_package(
         .collect();
     progress(1.0);
     Ok(outputs)
+}
+
+enum SplitSource<'a> {
+    Raw(&'a ContainerEntry),
+    Staged(PathBuf),
+}
+
+struct SplitMember<'a> {
+    name: String,
+    size: u64,
+    source: SplitSource<'a>,
+    expected: Option<&'a ExpectedNca>,
+}
+
+fn check_member_extent(entry: &ContainerEntry, len: u64) -> Result<()> {
+    ensure!(
+        entry
+            .offset
+            .checked_add(entry.size)
+            .is_some_and(|end| end <= len),
+        "Split source extent out of bounds: {}",
+        entry.name
+    );
+    Ok(())
+}
+
+fn plan_split_member<'a>(
+    input: &Path,
+    entry: &'a ContainerEntry,
+    name: &str,
+    stage: PathBuf,
+    expected: Option<&'a ExpectedNca>,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<SplitMember<'a>> {
+    let (source, size) = if entry.name.to_ascii_lowercase().ends_with(".ncz") {
+        materialize_entry_verified(input, entry, &stage, expected, Some(keys), cancel)?;
+        let len = fs::metadata(&stage)?.len();
+        (SplitSource::Staged(stage), len)
+    } else {
+        (SplitSource::Raw(entry), entry.size)
+    };
+    if let Some(record) = expected {
+        ensure!(
+            record.size == size,
+            "Split planned content size mismatch: {name}"
+        );
+    }
+    Ok(SplitMember {
+        name: name.to_owned(),
+        size,
+        source,
+        expected,
+    })
 }
 
 fn available_split_output_dir(output_dir: &Path, original_stem: &str) -> Result<PathBuf> {
@@ -316,10 +455,309 @@ pub fn sanitize_filename(value: &str) -> String {
 mod stage70_split_tests {
     use super::*;
     use crate::{formats::nca, ops::container};
-    use std::{
-        fs::File,
-        io::{Read, Seek, SeekFrom},
-    };
+
+    #[test]
+    fn stage303_raw_split_hash_and_source_lock_preserve_prior_outputs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let f = crate::ops::cnmt::compressed_tests::fixture(root.path(), false)?;
+        let prod = root.path().join("synthetic.keys");
+        fs::write(
+            &prod,
+            f.keys
+                .prod
+                .iter()
+                .map(|(name, bytes)| format!("{name} = {}", hex::encode(bytes)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        let out = root.path().join("out");
+        let cancel = AtomicBool::new(false);
+        let helper = root.path().join("missing/hactool.exe");
+        let mut logs = Vec::new();
+        let original = fs::read(&f.nsp)?;
+        let paths = split_package(
+            &f.nsp,
+            &out,
+            &helper,
+            &prod,
+            false,
+            &cancel,
+            &mut |_| {},
+            &mut |line| logs.push(line),
+        )?;
+        assert_eq!(paths.len(), 1);
+        let built = Pfs0Index::parse(&paths[0])?;
+        assert_eq!(built.entries.len(), 4);
+        for (name, path) in &f.content_paths {
+            assert_eq!(
+                built.read_entry(&paths[0], built.entry(name).unwrap())?,
+                fs::read(path)?
+            );
+        }
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("verified raw records=3"))
+        );
+        let previous = fs::read(&paths[0])?;
+        assert_eq!(fs::read(&f.nsp)?, original);
+
+        // Same-size content corruption must be rejected even on the raw path.
+        let member = Pfs0Index::parse(&f.nsp)?;
+        let entry = member.entry(&f.content_paths[0].0).unwrap();
+        let mut bad = original.clone();
+        bad[(member.data_start + entry.offset + 17) as usize] ^= 1;
+        fs::write(&f.nsp, &bad)?;
+        assert!(
+            split_package(
+                &f.nsp,
+                &out,
+                &helper,
+                &prod,
+                false,
+                &cancel,
+                &mut |_| {},
+                &mut |_| {}
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&paths[0])?, previous);
+        assert_eq!(fs::read_dir(&out)?.count(), 1);
+        assert_eq!(fs::read(&f.nsp)?, bad);
+
+        // Attempt ordinary same-size mutation during a progress callback.
+        // Windows denies writes; on other targets the stamp check rejects
+        // changed input. Only the synthetic fixture is touched.
+        fs::write(&f.nsp, &original)?;
+        let mut attempted = false;
+        let mut mutation_succeeded = false;
+        let result = split_package(
+            &f.nsp,
+            &out,
+            &helper,
+            &prod,
+            false,
+            &cancel,
+            &mut |p| {
+                if !attempted && (0.25..1.0).contains(&p) {
+                    attempted = true;
+                    mutation_succeeded = fs::write(&f.nsp, &bad).is_ok();
+                }
+            },
+            &mut |_| {},
+        );
+        assert!(attempted);
+        #[cfg(windows)]
+        {
+            assert!(!mutation_succeeded, "stable handle allowed write");
+            assert!(result.is_ok());
+            assert_eq!(fs::read(&f.nsp)?, original);
+        }
+        #[cfg(not(windows))]
+        {
+            if mutation_succeeded {
+                assert!(result.is_err());
+            }
+        }
+        assert_eq!(fs::read(&paths[0])?, previous);
+        Ok(())
+    }
+
+    #[test]
+    fn stage304_cancel_before_split_publication_keeps_previous_folder() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let f = crate::ops::cnmt::compressed_tests::fixture(root.path(), false)?;
+        let prod = root.path().join("synthetic.keys");
+        fs::write(
+            &prod,
+            f.keys
+                .prod
+                .iter()
+                .map(|(name, bytes)| format!("{name} = {}", hex::encode(bytes)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        let out = root.path().join("out");
+        let previous = out.join("plain [Split]");
+        fs::create_dir_all(&previous)?;
+        fs::write(previous.join("keep.txt"), b"unchanged")?;
+        let original = fs::read(&f.nsp)?;
+        let cancel = AtomicBool::new(false);
+        let result = split_package(
+            &f.nsp,
+            &out,
+            &root.path().join("missing.exe"),
+            &prod,
+            false,
+            &cancel,
+            &mut |progress| {
+                if progress > 0.9 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            &mut |_| {},
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(previous.join("keep.txt"))?, b"unchanged");
+        assert_eq!(fs::read_dir(&out)?.count(), 1);
+        assert_eq!(fs::read(&f.nsp)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn stage302_incomplete_primary_metadata_rejects_partial_xcz_split() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let f = crate::ops::cnmt::compressed_tests::fixture(root.path(), false)?;
+        let prod = root.path().join("synthetic.keys");
+        fs::write(
+            &prod,
+            f.keys
+                .prod
+                .iter()
+                .map(|(name, bytes)| format!("{name} = {}", hex::encode(bytes)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        let broken = root.path().join("bad.cnmt.ncz");
+        fs::write(&broken, b"malformed")?;
+        let secure = root.path().join("secure.hfs0");
+        let update = root.path().join("update.hfs0");
+        let root_hfs = root.path().join("root.hfs0");
+        let mut files = f.content_paths.clone();
+        files.push(("bad.cnmt.ncz".into(), broken));
+        crate::formats::hfs0::build_from_paths_layout(&files, &secure, 0x200, 1)?;
+        crate::formats::hfs0::build_from_paths_layout(
+            &[("base.cnmt.nca".into(), f.nca_path)],
+            &update,
+            0x200,
+            1,
+        )?;
+        crate::formats::hfs0::build_from_paths_layout(
+            &[("update".into(), update), ("secure".into(), secure)],
+            &root_hfs,
+            0x200,
+            1,
+        )?;
+        let payload = fs::read(root_hfs)?;
+        let mut image = vec![0u8; 0x200];
+        image[0x100..0x104].copy_from_slice(b"HEAD");
+        image[0x130..0x138].copy_from_slice(&0x200u64.to_le_bytes());
+        image[0x138..0x140].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        image.extend(payload);
+        let input = root.path().join("broken.xcz");
+        fs::write(&input, &image)?;
+        let out = root.path().join("out");
+        let result = split_package(
+            &input,
+            &out,
+            &root.path().join("missing.exe"),
+            &prod,
+            false,
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("primary metadata incomplete")
+        );
+        assert_eq!(fs::read_dir(out)?.count(), 0);
+        assert_eq!(fs::read(input)?, image);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "bounded synthetic split I/O benchmark"]
+    fn stage305_direct_raw_split_avoids_intermediate_write() -> Result<()> {
+        use crate::formats::pfs0::build_from_paths;
+        use sha2::{Digest, Sha256};
+        use std::time::Instant;
+        let root = tempfile::tempdir()?;
+        let bytes = vec![0x63; 32 * 1024 * 1024];
+        let source = root.path().join("raw.nca");
+        fs::write(&source, &bytes)?;
+        let cancel = AtomicBool::new(false);
+        let name = "data.nca".to_owned();
+        let expected = ExpectedNca {
+            hash: Sha256::digest(&bytes).into(),
+            size: bytes.len() as u64,
+            title_id: None,
+        };
+        let legacy_output = root.path().join("staged.nsp");
+        let intermediate = root.path().join("intermediate.nca");
+        let start = Instant::now();
+        fs::copy(&source, &intermediate)?;
+        build_from_paths(&[(name.clone(), intermediate.clone())], &legacy_output)?;
+        let staged_ms = start.elapsed().as_millis();
+        // Compare equivalent integrity work as well as the old unchecked
+        // copy baseline. All three PFS0 outputs must be byte-identical.
+        let staged_verified_output = root.path().join("staged_verified.nsp");
+        let staged_verified_start = Instant::now();
+        let staged_verified_source = root.path().join("staged_verified.nca");
+        fs::copy(&source, &staged_verified_source)?;
+        let mut staged_reader = File::open(&staged_verified_source)?;
+        let mut staged_scratch = vec![0; 2 * 1024 * 1024];
+        build_from_sized_streams(
+            std::slice::from_ref(&name),
+            &[bytes.len() as u64],
+            &staged_verified_output,
+            &cancel,
+            |_, out| {
+                assert!(
+                    copy_raw_member_verified(
+                        &mut staged_reader,
+                        0,
+                        bytes.len() as u64,
+                        out,
+                        Some(&expected),
+                        None,
+                        &mut staged_scratch,
+                        &cancel
+                    )?
+                    .is_some()
+                );
+                Ok(())
+            },
+        )?;
+        let staged_verified_ms = staged_verified_start.elapsed().as_millis();
+        let direct_output = root.path().join("direct.nsp");
+        let start = Instant::now();
+        let mut reader = File::open(&source)?;
+        let mut scratch = vec![0; 2 * 1024 * 1024];
+        build_from_sized_streams(
+            &[name],
+            &[bytes.len() as u64],
+            &direct_output,
+            &cancel,
+            |_, out| {
+                assert!(
+                    copy_raw_member_verified(
+                        &mut reader,
+                        0,
+                        bytes.len() as u64,
+                        out,
+                        Some(&expected),
+                        None,
+                        &mut scratch,
+                        &cancel
+                    )?
+                    .is_some()
+                );
+                Ok(())
+            },
+        )?;
+        let direct_ms = start.elapsed().as_millis();
+        assert_eq!(fs::read(&direct_output)?, fs::read(legacy_output)?);
+        assert_eq!(fs::read(direct_output)?, fs::read(staged_verified_output)?);
+        assert_eq!(fs::read(&source)?, bytes);
+        println!(
+            "STAGE305_SPLIT_BENCH raw_bytes={} staged_ms={staged_ms} staged_verified_ms={staged_verified_ms} direct_verified_ms={direct_ms} avoided_temp_bytes={}",
+            bytes.len(),
+            fs::metadata(intermediate)?.len()
+        );
+        Ok(())
+    }
 
     #[test]
     fn stage283_split_resolves_compressed_metadata_and_rejects_ambiguity() -> Result<()> {

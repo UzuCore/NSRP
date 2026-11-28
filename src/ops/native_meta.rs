@@ -247,6 +247,22 @@ pub(crate) fn supports_xts_partition(fs: &[u8], section: &NcaSection) -> bool {
         && fs[0x2c..0x30] == 2u32.to_le_bytes()
 }
 
+/// Qualified XTS RomFS scope: standard unsalted IVFC, declared master
+/// digest, and no extra storage descriptors. Full IVFC verification is
+/// performed before extracting any file.
+pub(crate) fn supports_xts_romfs(fs: &[u8], section: &NcaSection) -> bool {
+    fs.len() == 0x200
+        && fs[2..6] == [0, 3, 2, 0]
+        && &fs[8..12] == b"IVFC"
+        && fs[0x10..0x14] == 32u32.to_le_bytes()
+        && fs[0xc8..0xe8].iter().any(|&b| b != 0)
+        && section.encryption_type == 2
+        && section.offset >= NCA_XTS_HEADER_SIZE as u64
+        && section.offset.is_multiple_of(0x200)
+        && section.size.is_multiple_of(0x200)
+        && fs[0x100..0x200].iter().all(|&b| b == 0)
+}
+
 impl<'a, R: Read + Seek> SectionReader<'a, R> {
     pub(crate) fn new(
         file: &'a mut R,
@@ -274,11 +290,39 @@ impl<'a, R: Read + Seek> SectionReader<'a, R> {
     ) -> Result<Self> {
         let fs_at = 0x400 + section.index * 0x200;
         let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
-        let hash_at = 0x280 + section.index * 32;
         ensure!(
             supports_xts_partition(fs, section),
             "unsupported XTS PartitionFS"
         );
+        let mut reader = Self::new_xts_section(file, nca_base, section, info, keys)?;
+        verify_partitionfs_hashes(&mut reader, fs, section.size, cancel)?;
+        reader.position = 0;
+        Ok(reader)
+    }
+
+    pub(crate) fn new_xts_romfs(
+        file: &'a mut R,
+        nca_base: u64,
+        section: &'a NcaSection,
+        info: &NcaInfo,
+        keys: &KeySet,
+    ) -> Result<Self> {
+        let fs_at = 0x400 + section.index * 0x200;
+        let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
+        ensure!(supports_xts_romfs(fs, section), "unsupported XTS RomFS");
+        Self::new_xts_section(file, nca_base, section, info, keys)
+    }
+
+    fn new_xts_section(
+        file: &'a mut R,
+        nca_base: u64,
+        section: &'a NcaSection,
+        info: &NcaInfo,
+        keys: &KeySet,
+    ) -> Result<Self> {
+        let fs_at = 0x400 + section.index * 0x200;
+        let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
+        let hash_at = 0x280 + section.index * 32;
         ensure!(
             info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
             "XTS filesystem header digest mismatch"
@@ -294,8 +338,6 @@ impl<'a, R: Read + Seek> SectionReader<'a, R> {
             cached_sector: None,
             sector: [0; 0x200],
         }));
-        verify_partitionfs_hashes(&mut reader, fs, section.size, cancel)?;
-        reader.position = 0;
         Ok(reader)
     }
 }

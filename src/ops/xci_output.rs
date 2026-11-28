@@ -710,6 +710,53 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires independent sparse Stage286/306 capacity references"]
+    fn stage309_sparse_boundary_fallback_preserves_previous_output() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa");
+        let temp = tempfile::tempdir()?;
+        let output = temp.path().join("previous.xci");
+        let old = b"previous verified output";
+        fs::write(&output, old)?;
+        let preset = include_bytes!("../../bin/game_info_preset.ini");
+        let cancel = AtomicBool::new(false);
+        for (folder, case, image_len) in [
+            (
+                "stage286_manual_xci",
+                "32gib_total_plus512",
+                (32u64 << 30) + 512,
+            ),
+            (
+                "stage306_manual_capacity",
+                "32gib_total_minus512",
+                (32u64 << 30) - 512,
+            ),
+        ] {
+            let path = root.join(folder).join(case).join("root.hfs0");
+            let physical_len = fs::metadata(&path)?.len();
+            assert_eq!(physical_len, image_len - 0xf000);
+            let source = native_xci::XciSource {
+                name: "00000000000000000000000000000001.nca".into(),
+                path,
+                offset: 0x800,
+                length: image_len - 0xf800,
+            };
+            let sources = [source];
+            let expected = [(sources[0].name.clone(), sources[0].length)];
+            assert!(!native_xci::supports_sources(&sources, preset)?);
+            assert!(!build_xci_native_sources_verified(
+                &output, &expected, &sources, preset, &cancel
+            )?);
+            assert_eq!(fs::read(&output)?, old);
+            assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+            assert_eq!(fs::metadata(&sources[0].path)?.len(), physical_len);
+            println!(
+                "STAGE309_BOUNDARY {case} image_bytes={image_len} fallback=true previous_preserved=true"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn stage40_storage_full_and_cancellation_after_partial_write_preserve_old_xci() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let output = temp.path().join("existing.xci");

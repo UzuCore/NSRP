@@ -5,6 +5,7 @@
 //! selects the appropriate AES-CTR-EX generation for physical update bytes.
 //! Unsupported layouts are rejected so the LibHac fallback remains safe.
 
+use crate::atomic_file::SourceStamp;
 use crate::formats::{
     bktr::{
         BktrRelocationEntry, BktrRelocationTable, BktrSectionInfo, aes_ctr_ex_counter,
@@ -22,7 +23,7 @@ use std::{
     io::{self, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 type CachedCtr = Ctr128BE<Aes128>;
@@ -60,50 +61,6 @@ pub(crate) fn span_index<T>(
 // read-ahead for short mapped spans, and 2 handles x 4 workers use ~2 MiB
 // instead of the former ~8 MiB of physical reader buffers.
 const READ_BUFFER: usize = 256 * 1024;
-
-/// Bind a parsed mapping to the actual source handles, not just lengths.
-/// Modification time detects normal in-place edits; file IDs detect
-/// same-sized path replacement. This is not a cryptographic snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SourceStamp {
-    length: u64,
-    modified: SystemTime,
-    identity: (u64, u64),
-}
-
-impl SourceStamp {
-    fn capture(file: &File) -> Result<Self> {
-        let meta = file.metadata()?;
-        #[cfg(windows)]
-        let identity = {
-            use std::os::windows::io::AsRawHandle;
-            use windows::Win32::{
-                Foundation::HANDLE,
-                Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
-            };
-            let mut info = BY_HANDLE_FILE_INFORMATION::default();
-            unsafe {
-                GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
-            }
-            (
-                u64::from(info.dwVolumeSerialNumber),
-                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-            )
-        };
-        #[cfg(unix)]
-        let identity = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        };
-        #[cfg(not(any(windows, unix)))]
-        let identity = (0, 0);
-        Ok(Self {
-            length: meta.len(),
-            modified: meta.modified()?,
-            identity,
-        })
-    }
-}
 
 fn read_buffer_capacity() -> usize {
     // Benchmark-only override for independent source I/O A/B. Unknown

@@ -193,3 +193,29 @@ remain rejected. Independently mutated synthetic NCA descriptors verify
 rejection of unsupported indirect, sparse, compression and metadata
 layouts before extraction. No real-game or retail-signature qualification
 is claimed.
+
+
+## Stage 301-320: direct split and verified RomFS scope
+
+Split retains a stable read-only input handle. On Windows that handle denies
+concurrent write/delete sharing; identity, size and modification time are
+checked at discovery, per-package and publication boundaries. This is not a
+cryptographic snapshot. Unchanged members stream directly into the private
+NSP stage, checking known CNMT size/digest during copying; the historical
+header match remains read-only. NCZ scratch belongs to each output package
+and is removed before processing the next. A sized PFS0 stream preflights
+disk capacity and checks each written length. Primary metadata failures
+abort split, while unresolved secondary metadata is logged instead of
+silently discarded. Unknown expected digests are explicitly unverified.
+
+The unsalted IVFC verifier checks bounded disjoint layers, master digest,
+parent hash coverage, complete child blocks including the zero-padded final
+block, and cancellation using bounded batch buffers. Standalone uncompressed
+plain/CTR RomFS with a declared master digest is verified before extraction.
+Independently generated XTS RomFS matching LibHac qualifies a new
+rights-free NCA3, section-relative 512-byte XTS, standard IVFC read-only
+extraction route with authenticated filesystem header and complete hash tree.
+No XTS repack, compressed IVFC chain, Sparse or additional Indirect decoding
+is claimed. The default compatibility profile and the capacity/preset guards
+remain unchanged. The source-lock, raw digest and IVFC changes use only
+synthetic fixtures for qualification.

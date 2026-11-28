@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -220,6 +220,92 @@ pub(crate) fn verify_ivfc(section: &[u8], header: &[u8], levels: &[IvfcLevel]) -
         }
     }
     Ok(true)
+}
+
+/// Verify the already qualified unsalted IVFC hierarchy without loading the
+/// whole section. Each hash level is bounded and disjoint. Read consecutive
+/// child blocks and their parent hashes in batches, including zero-padding
+/// of the final child block, exactly as the fixed-size native repacker does.
+pub(crate) fn verify_ivfc_reader<R: Read + Seek>(
+    reader: &mut R,
+    header: &[u8],
+    storage_len: u64,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    ensure!(
+        header.len() == 0x200 && &header[8..12] == b"IVFC",
+        "Invalid IVFC header"
+    );
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let levels = ivfc_levels(header, storage_len)?;
+    let mut extents = levels
+        .iter()
+        .map(|(off, size, _)| (*off, off + size))
+        .collect::<Vec<_>>();
+    extents.sort_unstable();
+    ensure!(
+        extents.windows(2).all(|w| w[0].1 <= w[1].0),
+        "Overlapping IVFC levels"
+    );
+    let master_size = u32le(header, 0x10)?;
+    ensure!(
+        matches!(master_size, 0 | 32) && header[0xc8..0xe8].iter().any(|&b| b != 0),
+        "IVFC master hash unavailable"
+    );
+    let mut data = vec![0; 1024 * 1024];
+    let (top_offset, top_size, _) = levels[0];
+    let mut hash = Sha256::new();
+    reader.seek(SeekFrom::Start(top_offset))?;
+    let mut left = top_size;
+    while left != 0 {
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        let n = left.min(data.len() as u64) as usize;
+        reader.read_exact(&mut data[..n])?;
+        hash.update(&data[..n]);
+        left -= n as u64;
+    }
+    ensure!(
+        hash.finalize().as_slice() == &header[0xc8..0xe8],
+        "IVFC master digest mismatch"
+    );
+    for pair in levels.windows(2) {
+        let (parent, parent_size, _) = pair[0];
+        let (child, child_size, log) = pair[1];
+        let block = 1usize << log;
+        let count = child_size.div_ceil(block as u64);
+        ensure!(
+            count.checked_mul(32).is_some_and(|n| n <= parent_size),
+            "IVFC parent coverage incomplete"
+        );
+        let per_batch = data.len() / block;
+        let mut expected = vec![0; per_batch * 32];
+        let mut index = 0u64;
+        while index < count {
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            let blocks = (count - index).min(per_batch as u64) as usize;
+            let padded = blocks * block;
+            let offset = index * block as u64;
+            let n = (child_size - offset).min(padded as u64) as usize;
+            reader.seek(SeekFrom::Start(child + offset))?;
+            reader.read_exact(&mut data[..n])?;
+            data[n..padded].fill(0);
+            reader.seek(SeekFrom::Start(parent + index * 32))?;
+            reader.read_exact(&mut expected[..blocks * 32])?;
+            for (bytes, digest) in data[..padded]
+                .chunks_exact(block)
+                .zip(expected[..blocks * 32].as_chunks::<32>().0)
+            {
+                ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+                ensure!(
+                    Sha256::digest(bytes).as_slice() == digest,
+                    "IVFC child block digest mismatch"
+                );
+            }
+            index += blocks as u64;
+        }
+    }
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    Ok(())
 }
 
 pub(crate) fn rebuild_ivfc(

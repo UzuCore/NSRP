@@ -12,6 +12,7 @@ use std::{
         Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::SystemTime,
 };
 
 static USER_FILE_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -82,6 +83,80 @@ pub(crate) fn same_file(source: &Path, destination: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Bind a parsed mapping to the actual source handles, not just lengths.
+/// Modification time detects normal in-place edits; file IDs detect
+/// same-sized path replacement. This is not a cryptographic snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SourceStamp {
+    pub(crate) length: u64,
+    modified: SystemTime,
+    identity: (u64, u64),
+}
+
+impl SourceStamp {
+    pub(crate) fn capture(file: &File) -> Result<Self> {
+        let meta = file.metadata()?;
+        #[cfg(windows)]
+        let identity = {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::{
+                Foundation::HANDLE,
+                Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+            };
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            unsafe {
+                GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
+            }
+            (
+                u64::from(info.dwVolumeSerialNumber),
+                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            )
+        };
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(any(windows, unix)))]
+        let identity = (0, 0);
+        Ok(Self {
+            length: meta.len(),
+            modified: meta.modified()?,
+            identity,
+        })
+    }
+}
+
+/// Hold a read-only handle while a split reads metadata and copies regions.
+/// Windows denies concurrent writes/deletes; the portable identity/mtime
+/// check also catches normal path replacement. Not a cryptographic snapshot.
+pub(crate) fn open_stable_input(path: &Path) -> Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(1); // FILE_SHARE_READ only
+    }
+    let file = opts
+        .open(path)
+        .context("Cannot acquire stable read-only source")?;
+    ensure!(file.metadata()?.is_file(), "Source is not a regular file");
+    Ok(file)
+}
+
+pub(crate) fn check_stable_input(path: &Path, file: &File, stamp: &SourceStamp) -> Result<()> {
+    ensure!(
+        SourceStamp::capture(file)? == *stamp,
+        "Source changed during operation"
+    );
+    ensure!(
+        SourceStamp::capture(&File::open(path)?)? == *stamp,
+        "Source path changed during operation"
+    );
+    Ok(())
 }
 
 /// Move a generated file into place. First try a same-volume rename; on

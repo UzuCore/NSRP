@@ -21,9 +21,9 @@ use crate::{
         native_compressed::{CompressedBktrReader, validate_standalone_compressed_layout},
         native_meta::{
             SectionReader, partitionfs_integrity_required, supports_xts_partition,
-            verify_partitionfs_hashes,
+            supports_xts_romfs, verify_partitionfs_hashes,
         },
-        native_repack::{IvfcLevel, ivfc_levels, verify_ivfc},
+        native_repack::{IvfcLevel, ivfc_levels, verify_ivfc, verify_ivfc_reader},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -83,6 +83,24 @@ fn validate_standard_storage(fs: &[u8], section: &NcaSection, header_hash: &[u8]
         "NCA section has unsupported sparse, indirect or metadata storage"
     );
     partitionfs_integrity_required(fs, header_hash)?;
+    if (fs[2], fs[3]) == (0, 3) && fs[0x178..0x1a0].iter().all(|&b| b == 0) {
+        // A declared digest is not optional. Retain the old all-zero
+        // synthetic/legacy descriptor route without claiming authentication.
+        if header_hash.iter().any(|&b| b != 0) {
+            ensure!(
+                header_hash == Sha256::digest(fs).as_slice(),
+                "RomFS filesystem header digest mismatch"
+            );
+        }
+        let master_size = read_u32(fs, 0x10)?;
+        if master_size != 0 {
+            ensure!(
+                master_size == 32 && fs[0xc8..0xe8].iter().any(|&b| b != 0),
+                "Unsupported or incomplete RomFS master hash"
+            );
+        }
+    }
+
     if fs[0x178..0x1a0].iter().any(|&b| b != 0) {
         ensure!(
             header_hash == Sha256::digest(fs).as_slice(),
@@ -203,7 +221,8 @@ fn unpack_nca_region_selected(
             (matches!(fs[4], 1 | 3)
                 && fs[4] == section.encryption_type
                 && matches!((fs[2], fs[3]), (0, 3) | (1, 2)))
-                || supports_xts_partition(fs, section),
+                || supports_xts_partition(fs, section)
+                || supports_xts_romfs(fs, section),
             "NCA has a filesystem section requiring legacy fallback"
         );
         let hash_at = 0x280 + section.index * 32;
@@ -230,10 +249,13 @@ fn unpack_nca_region_selected(
         // The plain AES-CTR reader must NEVER be used for those sections.
         ensure!(
             (matches!(crypt_type, 1 | 3) && crypt_type == section.encryption_type)
-                || supports_xts_partition(fs_header, section),
+                || supports_xts_partition(fs_header, section)
+                || supports_xts_romfs(fs_header, section),
             "NCA filesystem encryption requires legacy fallback"
         );
-        let mut reader = if crypt_type == 2 {
+        let mut reader = if crypt_type == 2 && supports_xts_romfs(fs_header, section) {
+            SectionReader::new_xts_romfs(&mut file, nca_base, section, &info, keys)?
+        } else if crypt_type == 2 {
             SectionReader::new_verified_xts_partition(
                 &mut file,
                 nca_base,
@@ -750,6 +772,9 @@ fn extract_section<R: Read + Seek>(
                 stats.romfs_files +=
                     extract_romfs(&mut compressed, 0, size, &output.join("romfs"), cancel)?;
             } else {
+                if fs_header[0xc8..0xe8].iter().any(|&b| b != 0) {
+                    verify_ivfc_reader(reader, fs_header, logical_size, cancel)?;
+                }
                 let (offset, size) = ivfc_image_bounds(fs_header, logical_size)?;
                 stats.romfs_files +=
                     extract_romfs(reader, offset, size, &output.join("romfs"), cancel)?;
@@ -1998,6 +2023,95 @@ mod tests {
             crate::ops::native_meta::read_cnmt_from_nca_bytes(
                 &fs::read(root.join("xts_le_header.nca"))?,
                 &keys
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent Stage311 synthetic IVFC and LibHac reference"]
+    fn stage313_independent_ivfc_romfs_and_corruption_matrix() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage311_ivfc_reference");
+        let rows: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("manifest.json"))?)?;
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        for row in rows.as_array().context("missing IVFC references")? {
+            let case = row["case"].as_str().unwrap();
+            assert_eq!(row["libhac_matched"], 4);
+            assert_eq!(row["libhac_exit"], 0);
+            let path = root.join(format!("{case}.nca"));
+            let original = fs::read(&path)?;
+            assert_eq!(
+                hex::encode(Sha256::digest(&original)),
+                row["sha256"].as_str().unwrap()
+            );
+            let out = temp.path().join(case);
+            assert_eq!(
+                unpack_nca_selected(&path, &out, &keys, &cancel, true, false)?.romfs_files,
+                4
+            );
+            for name in ["a.txt", "empty.bin", "nested/b.bin", "nested/short.txt"] {
+                assert_eq!(
+                    fs::read(out.join("romfs").join(name))?,
+                    fs::read(root.join(format!("{case}_libhac")).join(name))?
+                );
+            }
+            let base = row["section_offset"].as_u64().unwrap() as usize;
+            let positions = row["hash_layer_offsets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| base + n.as_u64().unwrap() as usize)
+                .collect::<Vec<_>>();
+            for (i, position) in positions
+                .into_iter()
+                .chain([base + 24576 + row["image_size"].as_u64().unwrap() as usize - 1])
+                .enumerate()
+            {
+                let mut corrupt = original.clone();
+                corrupt[position] ^= 1;
+                let bad = temp.path().join(format!("{case}-{i}.nca"));
+                fs::write(&bad, &corrupt)?;
+                let output = temp.path().join(format!("{case}-rejected-{i}"));
+                assert!(
+                    unpack_nca_selected(&bad, &output, &keys, &cancel, true, false).is_err(),
+                    "corrupt IVFC {case} {i}"
+                );
+                assert!(!output.exists());
+            }
+            assert_eq!(fs::read(path)?, original);
+            println!("STAGE313_IVFC {case} matched=4 rejected_corruption=4");
+        }
+        let section = fs::read(root.join("section.bin"))?;
+        let fs = fs::read(root.join("fs.bin"))?;
+        let levels = ivfc_levels(&fs, section.len() as u64)?;
+        assert!(verify_ivfc(&section, &fs, &levels)?);
+        verify_ivfc_reader(
+            &mut Cursor::new(&section),
+            &fs,
+            section.len() as u64,
+            &cancel,
+        )?;
+        let mut overlap = fs.clone();
+        overlap[0x30..0x38].copy_from_slice(&0u64.to_le_bytes());
+        assert!(
+            verify_ivfc_reader(
+                &mut Cursor::new(&section),
+                &overlap,
+                section.len() as u64,
+                &cancel
+            )
+            .is_err()
+        );
+        assert!(
+            verify_ivfc_reader(
+                &mut Cursor::new(&section),
+                &fs,
+                section.len() as u64,
+                &AtomicBool::new(true)
             )
             .is_err()
         );

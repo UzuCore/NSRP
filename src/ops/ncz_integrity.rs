@@ -93,6 +93,7 @@ pub(crate) fn discover_expected_ncas(
         hactool,
         prod_keys,
         cancel,
+        &mut |entry, reason| log(format!("Skipped CNMT {}: {reason}", entry.name)),
     ) {
         Ok(cnmts) => {
             if cnmts.len() != meta_count || cnmts.is_empty() {
@@ -104,14 +105,78 @@ pub(crate) fn discover_expected_ncas(
             }
             expected_ncas(&cnmts)
         }
-        Err(err) => {
+        Err(_) => {
             ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-            log(format!(
-                "NCZ CNMT verification unavailable; standard decoding only ({err})"
-            ));
+            log("NCZ CNMT verification unavailable; standard decoding only".to_owned());
             Ok(ExpectedNcas::new())
         }
     }
+}
+
+/// Copy an unchanged NCA or auxiliary member directly to a private output.
+/// Hash during the copy, not in another full read. A historical header is
+/// only compared against the written bytes when the exact digest fails.
+pub(crate) fn copy_raw_member_verified<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    size: u64,
+    out: &mut BufWriter<File>,
+    expected: Option<&ExpectedNca>,
+    keys: Option<&KeySet>,
+    scratch: &mut [u8],
+    cancel: &AtomicBool,
+) -> Result<Option<NczVerification>> {
+    ensure!(!scratch.is_empty(), "Empty copy buffer");
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    if let Some(record) = expected {
+        ensure!(
+            record.size == size && record.hash != [0; 32],
+            "Raw content size or digest is invalid"
+        );
+    }
+    let start = out.stream_position()?;
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut digest = expected.map(|_| Sha256::new());
+    let mut left = size;
+    while left != 0 {
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        let n = left.min(scratch.len() as u64) as usize;
+        reader.read_exact(&mut scratch[..n])?;
+        if let Some(hash) = &mut digest {
+            hash.update(&scratch[..n]);
+        }
+        out.write_all(&scratch[..n])?;
+        left -= n as u64;
+    }
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let (Some(record), Some(hash)) = (expected, digest) else {
+        return Ok(None);
+    };
+    if hash.finalize().as_slice() == record.hash {
+        return Ok(Some(NczVerification::Exact));
+    }
+    if let (Some(keys), Some(title)) = (keys, record.title_id.as_deref())
+        && keys.prod_key("header_key").is_some()
+    {
+        out.flush()?;
+        let end = out.stream_position()?;
+        let matched = validate_legacy_ticketless_nca_reader_for_hash(
+            out.get_mut(),
+            start,
+            size,
+            title,
+            &record.hash,
+            keys,
+            cancel,
+        );
+        out.seek(SeekFrom::Start(end))?;
+        if matched.unwrap_or(false) {
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            return Ok(Some(NczVerification::HistoricalHeader));
+        }
+    }
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    anyhow::bail!("Raw NCA SHA256 does not match CNMT")
 }
 
 /// Reconstruct a single entry into a private file on the output volume.

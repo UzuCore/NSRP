@@ -116,6 +116,40 @@ pub fn discover_game_metadata(
     prod_keys: &Path,
     cancel: &AtomicBool,
 ) -> Result<(Vec<ContainerEntry>, Vec<CnmtInfo>, bool)> {
+    discover_game_metadata_inner(
+        container,
+        temp_dir,
+        hactool,
+        prod_keys,
+        cancel,
+        false,
+        &mut |_| {},
+    )
+}
+
+/// Split must not silently omit a primary game metadata record. System
+/// partitions remain best effort because unreadable system metadata is not
+/// proof of a missing game; report every skipped record to the caller.
+pub(crate) fn discover_game_metadata_for_split(
+    container: &Path,
+    temp_dir: &Path,
+    hactool: &Path,
+    prod_keys: &Path,
+    cancel: &AtomicBool,
+    log: &mut dyn FnMut(String),
+) -> Result<(Vec<ContainerEntry>, Vec<CnmtInfo>, bool)> {
+    discover_game_metadata_inner(container, temp_dir, hactool, prod_keys, cancel, true, log)
+}
+
+fn discover_game_metadata_inner(
+    container: &Path,
+    temp_dir: &Path,
+    hactool: &Path,
+    prod_keys: &Path,
+    cancel: &AtomicBool,
+    strict_primary: bool,
+    log: &mut dyn FnMut(String),
+) -> Result<(Vec<ContainerEntry>, Vec<CnmtInfo>, bool)> {
     let primary_entries = list_entries(container, true)?;
     let primary = extract_and_parse_cnmts(
         container,
@@ -135,7 +169,20 @@ pub fn discover_game_metadata(
         return Ok((primary_entries, primary?, false));
     }
 
-    let primary_cnmts = primary.unwrap_or_default();
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let primary_cnmts = match primary {
+        Ok(cnmts) => cnmts,
+        Err(error)
+            if strict_primary
+                && primary_entries
+                    .iter()
+                    .any(|e| is_cnmt_container_entry(&e.name)) =>
+        {
+            return Err(error)
+                .context("Split primary metadata incomplete; no partial package published");
+        }
+        Err(_) => Vec::new(),
+    };
     let all_entries = list_entries(container, false)?;
     let primary_meta_names = primary_entries
         .iter()
@@ -163,6 +210,7 @@ pub fn discover_game_metadata(
         hactool,
         prod_keys,
         cancel,
+        &mut |entry, reason| log(format!("Skipped secondary CNMT {}: {reason}", entry.name)),
     )?;
     let primary_game_bases = primary_cnmts
         .iter()
@@ -446,6 +494,7 @@ pub(crate) fn extract_and_parse_cnmts_best_effort(
     hactool: &Path,
     prod_keys: &Path,
     cancel: &AtomicBool,
+    report_failure: &mut dyn FnMut(&ContainerEntry, &str),
 ) -> Result<Vec<CnmtInfo>> {
     fs::create_dir_all(temp_dir)?;
     let mut result = Vec::new();
@@ -470,6 +519,7 @@ pub(crate) fn extract_and_parse_cnmts_best_effort(
             .tempdir_in(temp_dir)?;
         let nca_path = stage.path().join("metadata.nca");
         if extract_metadata_nca(container, entry, &nca_path, cancel).is_err() {
+            report_failure(entry, "metadata reconstruction failed");
             continue;
         }
         let out_dir = stage.path().join("parsed");
@@ -478,6 +528,8 @@ pub(crate) fn extract_and_parse_cnmts_best_effort(
             parse_cnmt_nca_file(&nca_path, &nca_name, &out_dir, hactool, prod_keys, cancel)
         {
             result.push(info);
+        } else {
+            report_failure(entry, "metadata parse failed");
         }
     }
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");

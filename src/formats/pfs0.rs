@@ -220,6 +220,38 @@ pub fn build_from_streams<F>(
     names: &[String],
     out_path: &Path,
     cancel: &AtomicBool,
+    write_entry: F,
+) -> Result<()>
+where
+    F: FnMut(usize, &mut BufWriter<File>) -> Result<()>,
+{
+    build_from_streams_inner(names, None, out_path, cancel, write_entry)
+}
+
+/// Known-size stream assembly checks the complete output reservation before
+/// writing and rejects a callback that emits a different length.
+pub(crate) fn build_from_sized_streams<F>(
+    names: &[String],
+    expected_sizes: &[u64],
+    out_path: &Path,
+    cancel: &AtomicBool,
+    write_entry: F,
+) -> Result<()>
+where
+    F: FnMut(usize, &mut BufWriter<File>) -> Result<()>,
+{
+    ensure!(
+        names.len() == expected_sizes.len(),
+        "PFS0 entry length plan mismatch"
+    );
+    build_from_streams_inner(names, Some(expected_sizes), out_path, cancel, write_entry)
+}
+
+fn build_from_streams_inner<F>(
+    names: &[String],
+    expected_sizes: Option<&[u64]>,
+    out_path: &Path,
+    cancel: &AtomicBool,
     mut write_entry: F,
 ) -> Result<()>
 where
@@ -260,6 +292,14 @@ where
 
     let parent = out_path.parent().context("PFS0 출력 디렉터리가 없습니다")?;
     fs::create_dir_all(parent)?;
+    if let Some(sizes) = expected_sizes {
+        let total = sizes
+            .iter()
+            .try_fold(aligned_header as u64, |sum, n| sum.checked_add(*n))
+            .context("PFS0 planned output length overflow")?;
+        ensure_disk_space(parent, total)?;
+    }
+
     // An output name may be submitted twice. Never share a deterministic
     // .partial pathname between concurrent writes and never remove a
     // previously completed output before the new file has been validated.
@@ -288,6 +328,13 @@ where
             let len = after
                 .checked_sub(before)
                 .context("PFS0 출력 위치가 역행했습니다")?;
+            if let Some(sizes) = expected_sizes {
+                ensure!(
+                    len == sizes[index],
+                    "PFS0 stream size differs from plan: {}",
+                    names[index]
+                );
+            }
             total_data = total_data
                 .checked_add(len)
                 .context("PFS0 데이터 크기 오버플로")?;
@@ -508,6 +555,32 @@ pub fn copy_n<R: Read, W: Write>(src: &mut R, dst: &mut W, mut remaining: u64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage304_sized_stream_rejects_wrong_size_and_preserves_old_output() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dest = root.path().join("existing.nsp");
+        fs::write(&dest, b"previous")?;
+        let names = vec!["file.bin".to_owned()];
+        let cancel = AtomicBool::new(false);
+        assert!(
+            build_from_sized_streams(&names, &[4], &dest, &cancel, |_, out| {
+                out.write_all(b"abc")?;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&dest)?, b"previous");
+        assert!(
+            build_from_sized_streams(&names, &[u64::MAX], &dest, &cancel, |_, _| panic!(
+                "size preflight must reject"
+            ))
+            .is_err()
+        );
+        assert_eq!(fs::read(&dest)?, b"previous");
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn bounded_copy_cancellation_after_two_megabytes_is_observed() -> Result<()> {
