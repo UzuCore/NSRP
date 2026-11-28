@@ -258,6 +258,7 @@ pub fn patch_title(
         &meta_path,
         &base.raw,
         &cnmt_data,
+        keys,
         hactool,
         prod_keys,
         None,

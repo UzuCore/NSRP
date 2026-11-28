@@ -1105,33 +1105,9 @@ fn extract_program_staged(
         .unwrap_or_else(|| Path::new("."))
         .join("hactoolnet.exe");
 
-    // A verified compressed BKTR RomFS uses native streaming LZ4/indirect
-    // storage even when the base Program is large. For normal, uncompressed
-    // BKTR keep the existing size-based choice until a faster extraction
-    // benchmark supports switching all sizes to the native implementation.
-    const SMALL_NATIVE_BKTR_BASE: u64 = 64 * 1024 * 1024;
-    let compressed_bktr = (|| -> Result<bool> {
-        let mut encrypted = [0u8; NCA_XTS_HEADER_SIZE];
-        File::open(nca)?.read_exact(&mut encrypted)?;
-        let info = decrypt_header(&encrypted, keys)?;
-        Ok(info.sections.iter().any(|section| {
-            let at = 0x400 + section.index * 0x200;
-            section.encryption_type == 4
-                && info.decrypted_header[at + 0x178..at + 0x1a0]
-                    .iter()
-                    .any(|byte| *byte != 0)
-        }))
-    })()
-    .unwrap_or(false);
-    // Ordinary Programs and ExeFS-only updates can use native extraction.
-    // Keep the measured large, uncompressed BKTR RomFS fallback policy.
-    let try_native = base_nca.is_none_or(|base| {
-        romfs.is_none()
-            || !hactoolnet.is_file()
-            || fs::metadata(base).is_ok_and(|m| m.len() <= SMALL_NATIVE_BKTR_BASE)
-            || compressed_bktr
-    });
-    if try_native {
+    // Native first for all sizes. The legacy reader is a layout fallback,
+    // not a mandatory dependency based solely on a file-size threshold.
+    let native_error = {
         // Stage in an isolated folder so an unsupported layout cannot
         // contaminate the legacy fallback output.
         let native_result = (|| -> Result<()> {
@@ -1185,9 +1161,10 @@ fn extract_program_staged(
             }
             Ok(())
         })();
-        if native_result.is_ok() {
-            return Ok(());
-        }
+        let native_error = match native_result {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
@@ -1199,18 +1176,27 @@ fn extract_program_staged(
             }
             fs::create_dir_all(path)?;
         }
-    }
+        native_error
+    };
 
     // An unsupported BKTR layout must fail closed if the verified LibHac
     // fallback is unavailable. Generic hactool cannot safely overlay BKTR.
-    if base_nca.is_some() && !hactoolnet.is_file() {
-        bail!(
-            "BKTR native extraction is unsupported or failed; LibHac (hactoolnet.exe) fallback is unavailable"
-        );
+    let net_available = cfg!(feature = "legacy-hactoolnet") && hactoolnet.is_file();
+    if base_nca.is_some() && !net_available {
+        return Err(native_error).context("BKTR native extraction is unsupported or failed; LibHac (hactoolnet.exe) fallback is unavailable");
+    }
+    if !cfg!(any(
+        feature = "legacy-hactool",
+        feature = "legacy-hactoolnet"
+    )) {
+        return Err(native_error)
+            .context("Native Program extraction failed; legacy helpers disabled");
     }
 
     // Special storage still uses LibHac, never hactool for BKTR overlays.
-    if base_nca.is_some() && hactoolnet.is_file() {
+    if net_available
+        && (base_nca.is_some() || !cfg!(feature = "legacy-hactool") || !hactool.is_file())
+    {
         for path in [romfs, exefs].into_iter().flatten() {
             let _ = fs::remove_dir_all(path);
             fs::create_dir_all(path)?;
@@ -1248,13 +1234,15 @@ fn extract_program_staged(
         args.extend([OsString::from("--exefsdir"), path.as_os_str().to_owned()]);
     }
     args.push(nca.as_os_str().to_owned());
-    let tool = run_tool(hactool, args, nca.parent(), cancel)?;
+    let tool = run_tool(hactool, args, nca.parent(), cancel);
     let has_files = requested_program_outputs_complete(romfs, exefs, cancel);
-    if tool.success() && has_files {
+    if tool.as_ref().is_ok_and(|out| out.success()) && has_files {
         return Ok(());
     }
 
-    if hactoolnet.is_file() {
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+
+    if net_available {
         for path in [romfs, exefs].into_iter().flatten() {
             let _ = fs::remove_dir_all(path);
             fs::create_dir_all(path)?;
@@ -1274,10 +1262,11 @@ fn extract_program_staged(
         }
     }
 
-    if !tool.success() {
-        bail!("NCA 추출 실패: {}", tool.combined());
-    }
-    bail!("NCA 추출 결과가 비어 있습니다")
+    let detail = match tool {
+        Ok(out) => out.combined(),
+        Err(error) => format!("{error:#}"),
+    };
+    Err(native_error).context(format!("NCA extraction failed or incomplete: {detail}"))
 }
 
 fn extract_program_with_hactoolnet(
@@ -1846,6 +1835,7 @@ fn patch_one_cnmt(
         &meta_path,
         &meta.info.raw,
         &new_cnmt,
+        keys,
         hactool,
         prod_keys,
         title_key.as_ref().map(|k| k.as_slice()),
@@ -2043,6 +2033,22 @@ mod tests {
         )?;
         assert_eq!(
             fs::read(exefs.join("main.npdm"))?,
+            b"stage82 synthetic ExeFS"
+        );
+        // The selected update ExeFS is independent of the base RomFS.
+        let update_output = root.path().join("update-selected");
+        extract_program(
+            &nca,
+            Some(&root.path().join("unavailable-base.nca")),
+            None,
+            Some(&update_output),
+            &root.path().join("no-tools/hactool.exe"),
+            &root.path().join("no-prod.keys"),
+            &keys,
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(
+            fs::read(update_output.join("main.npdm"))?,
             b"stage82 synthetic ExeFS"
         );
         assert_eq!(fs::read(nca)?, data);

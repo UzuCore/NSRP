@@ -6,6 +6,7 @@ pub mod convert;
 pub mod extract;
 pub mod merge;
 pub(crate) mod native_bktr;
+pub(crate) mod native_cnmt_edit;
 pub(crate) mod native_compressed;
 pub mod native_control_resize;
 pub mod native_fs;

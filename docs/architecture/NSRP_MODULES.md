@@ -41,9 +41,9 @@ history/QA in the parent workspace is **not** part of the GitHub source.
 | --- | --- | --- |
 | CNMT inspection | Bounded NCA/NCZ region reader, declared PartitionFS data-layer bounds | hactool / LibHac for unsupported metadata storage |
 | Ordinary Program extraction | Selective RomFS/ExeFS reader in `native_fs.rs` | hactool / LibHac for unsupported filesystems |
-| BKTR Program extraction | Native verified overlays, including ExeFS-only selection and supported compressed storage | LibHac for unsupported variants and the existing large uncompressed RomFS policy |
+| BKTR Program extraction | Native-first at every base size; ExeFS-only skips unrelated base RomFS; verified overlays and supported compressed storage | LibHac for unsupported variants; large-ROM performance equivalence pending |
 | Control metadata and RomFS | Native NCA region reader | hactool / LibHac for unsupported sections |
-| CNMT payload edits | Existing title/patch path | hactool / LibHac plaintext extraction remains |
+| CNMT payload edits | Standard single-section SHA256 PartitionFS in native_cnmt_edit.rs; verify source hierarchy and exact selected payload; same-size rebuild and native readback | hactool / LibHac for unrecognized layouts, not for a failed integrity check on a supported layout |
 | Default XCI packaging | Native direct or virtual streaming, including one to three secure NCAs; exact layout-size preflight | hacbuild only in profiles with legacy-xci-builder |
 
 The default compatibility build retains all three helpers. The two-tool QA

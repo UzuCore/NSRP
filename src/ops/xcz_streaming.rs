@@ -107,7 +107,13 @@ pub(super) fn transform_xci_streamed(
             .data_start
             .checked_add(partition.offset)
             .context("XCI partition offset overflow")?;
-        let Ok(sub) = Hfs0Index::parse_at(&mut source, partition_abs, input_size) else {
+        let Some(sub) = Hfs0Index::read_partition_index(
+            &mut source,
+            partition_abs,
+            partition.size,
+            input_size,
+        )?
+        else {
             continue;
         };
         for entry in &sub.entries {
@@ -193,8 +199,13 @@ pub(super) fn transform_xci_streamed(
                 .data_start
                 .checked_add(partition.offset)
                 .context("XCI 파티션 오프셋 오버플로")?;
-            match Hfs0Index::parse_at(&mut source, partition_abs, input_size) {
-                Ok(sub) => {
+            match Hfs0Index::read_partition_index(
+                &mut source,
+                partition_abs,
+                partition.size,
+                input_size,
+            )? {
+                Some(sub) if !sub.entries.is_empty() => {
                     let mut plans = Vec::<Option<NczPlan>>::with_capacity(sub.entries.len());
                     let mut names = Vec::with_capacity(sub.entries.len());
                     for entry in &sub.entries {
@@ -313,7 +324,7 @@ pub(super) fn transform_xci_streamed(
                         Ok(())
                     })?;
                 }
-                Err(_) => {
+                _ => {
                     // Preserve opaque gamecard partitions byte-for-byte.
                     copy_region(
                         &mut source,

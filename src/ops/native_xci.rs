@@ -17,7 +17,7 @@ use crate::formats::{
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -37,6 +37,51 @@ const SYSTEM_FILL_START: u64 = 0x7000;
 const SYSTEM_FILL_BYTES: usize = 0x8000;
 const GAMECARD_DEFAULT_INFO: &[u8; 0x70] = include_bytes!("default_xci_gamecard_info.bin");
 const GAME_INFO_PRESET: &[u8] = include_bytes!("../../bin/game_info_preset.ini");
+
+/// Accept only the bundled preset's exact values. A harmless UTF-8 BOM,
+/// LF/CRLF conversion, key ordering or outer whitespace must not require
+/// an external builder. Reject duplicates and unknown sections/keys.
+fn preset_fields(bytes: &[u8]) -> Option<BTreeMap<(String, String), String>> {
+    if bytes.len() > 16 * 1024 {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes)
+        .ok()?
+        .trim_start_matches('\u{feff}');
+    let mut fields = BTreeMap::new();
+    let mut sections = HashSet::new();
+    let mut section = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if !matches!(name, "XCI_Header" | "GameCard_Info") || !sections.insert(name) {
+                return None;
+            }
+            section = Some(name);
+            continue;
+        }
+        let (name, value) = line.split_once('=')?;
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty()
+            || value.is_empty()
+            || fields
+                .insert((section?.to_owned(), name.to_owned()), value.to_owned())
+                .is_some()
+        {
+            return None;
+        }
+    }
+    (sections.len() == 2).then_some(fields)
+}
+
+pub(crate) fn is_default_game_info(bytes: &[u8]) -> bool {
+    bytes == GAME_INFO_PRESET
+        || preset_fields(bytes)
+            .is_some_and(|parsed| Some(parsed) == preset_fields(GAME_INFO_PRESET))
+}
 const PACKAGE_ID: u64 = 10_492_310_773_436_918_493;
 const GAMECARD_IV: [u8; 16] = [
     0x6a, 0x6c, 0xca, 0x77, 0x93, 0x17, 0x52, 0x50, 0x4f, 0xf2, 0xa7, 0x48, 0x3c, 0xff, 0x81, 0x8a,
@@ -114,7 +159,7 @@ fn inspect_supported_sources(
     game_info: &[u8],
 ) -> Result<Option<Vec<XciSource>>> {
     // The encrypted default info bytes are valid only for the bundled preset.
-    if game_info != GAME_INFO_PRESET || sources.is_empty() || sources.len() > 16_384 {
+    if !is_default_game_info(game_info) || sources.is_empty() || sources.len() > 16_384 {
         return Ok(None);
     }
     let mut files = Vec::with_capacity(sources.len());
@@ -216,7 +261,7 @@ fn inspect_virtual_sources(
     sources: &[(String, u64)],
     game_info: &[u8],
 ) -> Result<Option<Vec<usize>>> {
-    if game_info != GAME_INFO_PRESET || sources.is_empty() || sources.len() > 16_384 {
+    if !is_default_game_info(game_info) || sources.is_empty() || sources.len() > 16_384 {
         return Ok(None);
     }
     let mut names = HashSet::new();
@@ -503,7 +548,7 @@ where
         "XCI secure header offset mismatch"
     );
     let mut f = File::open(staged)?;
-    let _ = Hfs0Index::parse_at(&mut f, secure_start, end)?;
+    let _ = Hfs0Index::parse_partition_at(&mut f, secure_start, secure.size, end)?;
     Ok(())
 }
 
@@ -511,6 +556,29 @@ where
 mod tests {
     use super::*;
     use std::io::BufReader;
+
+    #[test]
+    fn stage123_equivalent_preset_formatting_uses_native_layout() -> Result<()> {
+        let text = std::str::from_utf8(GAME_INFO_PRESET)?;
+        let reformatted = format!(
+            "\u{feff}{}\n",
+            text.replace("\r\n", "\n").replace('=', " = ")
+        );
+        assert!(is_default_game_info(reformatted.as_bytes()));
+        let changed = reformatted.replace("KEKIndex = 0", "KEKIndex = 1");
+        assert!(!is_default_game_info(changed.as_bytes()));
+        assert!(!is_default_game_info(
+            format!("{reformatted}\nCUPID = 1").as_bytes()
+        ));
+        assert!(!is_default_game_info(
+            format!("{reformatted}\n[unknown]\na=1").as_bytes()
+        ));
+        assert!(supports_virtual_sources(
+            &[("fixture.nca".into(), 8193)],
+            reformatted.as_bytes()
+        )?);
+        Ok(())
+    }
 
     #[test]
     fn stage122_exact_layout_preflight_matches_unaligned_synthetic_images() -> Result<()> {

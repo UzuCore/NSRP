@@ -368,13 +368,21 @@ pub fn extract(
                 )),
                 output_path.as_os_str().to_owned(),
             ];
-            let tool = run_tool(hactool, args, Some(workspace), cancel)?;
+            let tool = run_tool(hactool, args, Some(workspace), cancel);
             // An external tool can fail after producing some files. Never
             // publish those files as a successfully extracted NCA.
-            let mut has_output = tool.success() && unpack_has_output(&unpack_dir);
-            let mut detail = tool.combined();
+            let mut has_output =
+                tool.as_ref().is_ok_and(|out| out.success()) && unpack_has_output(&unpack_dir);
+            let mut detail = match tool {
+                Ok(out) => out.combined(),
+                Err(error) => format!("{error:#}"),
+            };
+            if cancel.load(Ordering::Relaxed) {
+                bail!("작업이 중단되었습니다");
+            }
 
-            if (!tool.success() || !has_output)
+            if !has_output
+                && cfg!(feature = "legacy-hactoolnet")
                 && let Some(parent) = hactool.parent()
                 && parent.join("hactoolnet.exe").is_file()
             {

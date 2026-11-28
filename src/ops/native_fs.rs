@@ -235,11 +235,24 @@ pub fn unpack_patched_nca(
         want_romfs || want_exefs,
         "No patch filesystem was requested"
     );
+    ensure_not_cancelled(cancel)?;
+    // Ordinary update ExeFS does not depend on the base RomFS or BKTR map.
+    if !want_romfs {
+        return unpack_nca_selected(patch_path, output, keys, cancel, false, want_exefs);
+    }
     let mut patch = File::open(patch_path)?;
     let patch_size = patch.metadata()?.len();
     let mut patch_header = [0u8; NCA_XTS_HEADER_SIZE];
     patch.read_exact(&mut patch_header)?;
     let patch_info = decrypt_header(&patch_header, keys)?;
+    // A complete replacement filesystem is independent of the base.
+    if !patch_info
+        .sections
+        .iter()
+        .any(|section| section.encryption_type == 4)
+    {
+        return unpack_nca_selected(patch_path, output, keys, cancel, want_romfs, want_exefs);
+    }
     let mut base = File::open(base_path)?;
     let base_size = base.metadata()?.len();
     let mut base_header = [0u8; NCA_XTS_HEADER_SIZE];
@@ -890,7 +903,8 @@ where
     let total_size = plan
         .files
         .iter()
-        .fold(0u64, |sum, f| sum.saturating_add(f.size));
+        .try_fold(0u64, |sum, f| sum.checked_add(f.size))
+        .context("BKTR RomFS total output size overflow")?;
     ensure_disk_space(output, total_size)?;
     let workers = std::env::var("NSRP_BKTR_BENCH_WORKERS")
         .ok()

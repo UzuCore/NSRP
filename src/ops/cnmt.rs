@@ -22,6 +22,10 @@ use std::{
 /// Only a small metadata NCA may be decoded in memory. This limit is
 /// enforced using the validated NCZ section table *before* allocating.
 const MAX_IN_MEMORY_CNMT_NCA: u64 = 64 * 1024 * 1024;
+// A disk-backed retry can cover larger compressed metadata without turning
+// an untrusted NCZ declaration into unlimited temporary output.
+const MAX_DISK_CNMT_NCA: u64 = 512 * 1024 * 1024;
+const MAX_CNMT_PAYLOAD: u64 = 16 * 1024 * 1024;
 
 #[cfg(test)]
 #[path = "cnmt_compressed_tests.rs"]
@@ -405,15 +409,21 @@ pub fn extract_and_parse_cnmts(
         }
         ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
         let nca_name = canonical_cnmt_nca_name(&entry.name)?;
-        let nca_path = temp_dir.join(&nca_name);
+        let stage = tempfile::Builder::new()
+            .prefix("nsrp_cnmt_retry_")
+            .tempdir_in(temp_dir)?;
+        let nca_path = stage.path().join("metadata.nca");
         extract_metadata_nca(container, entry, &nca_path, cancel)?;
-        let out_dir = temp_dir.join(format!("cnmt_{}", sanitize(&entry.name)));
-        let _ = fs::remove_dir_all(&out_dir);
-        fs::create_dir_all(&out_dir)?;
-        let cnmt_path =
-            extract_cnmt_payload(&nca_path, &nca_name, &out_dir, hactool, prod_keys, cancel)?;
-        let raw = fs::read(&cnmt_path)?;
-        result.push(parse_cnmt(&raw, nca_name)?);
+        // A native in-memory limit is not a reason to launch an external
+        // helper: retry using the bounded, disk-backed native reader first.
+        result.push(parse_cnmt_nca_file(
+            &nca_path,
+            &nca_name,
+            &stage.path().join("parsed"),
+            hactool,
+            prod_keys,
+            cancel,
+        )?);
     }
     if result.is_empty() {
         bail!("cnmt.nca를 찾거나 해석하지 못했습니다");
@@ -447,11 +457,14 @@ fn extract_and_parse_cnmts_best_effort(
             continue;
         }
         ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-        let nca_path = temp_dir.join(format!("meta_{}", sanitize(&entry.name)));
+        let stage = tempfile::Builder::new()
+            .prefix("nsrp_cnmt_retry_")
+            .tempdir_in(temp_dir)?;
+        let nca_path = stage.path().join("metadata.nca");
         if extract_metadata_nca(container, entry, &nca_path, cancel).is_err() {
             continue;
         }
-        let out_dir = temp_dir.join(format!("parsed_{}", sanitize(&entry.name)));
+        let out_dir = stage.path().join("parsed");
         let nca_name = canonical_cnmt_nca_name(&entry.name)?;
         if let Ok(info) =
             parse_cnmt_nca_file(&nca_path, &nca_name, &out_dir, hactool, prod_keys, cancel)
@@ -459,6 +472,7 @@ fn extract_and_parse_cnmts_best_effort(
             result.push(info);
         }
     }
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
     Ok(result)
 }
 
@@ -472,8 +486,17 @@ fn extract_metadata_nca(
 ) -> Result<()> {
     if entry.name.to_ascii_lowercase().ends_with(".ncz") {
         let mut reader = BufReader::with_capacity(1024 * 1024, File::open(container)?);
+        let expected = reconstructed_nca_size(&mut reader, entry.offset, entry.size)?;
+        ensure!(
+            expected <= MAX_DISK_CNMT_NCA,
+            "Compressed metadata exceeds bounded disk retry size"
+        );
+        crate::disk_space::ensure_disk_space(
+            output.parent().context("Metadata output parent missing")?,
+            expected,
+        )?;
         let mut writer = BufWriter::with_capacity(1024 * 1024, File::create(output)?);
-        decompress_ncz_region_to_nca(
+        let written = decompress_ncz_region_to_nca(
             &mut reader,
             entry.offset,
             entry.size,
@@ -482,8 +505,13 @@ fn extract_metadata_nca(
             |_, _| {},
         )?;
         writer.flush()?;
+        ensure!(written == expected, "Disk-backed metadata length mismatch");
         Ok(())
     } else {
+        ensure!(
+            entry.size <= MAX_DISK_CNMT_NCA,
+            "Metadata exceeds bounded disk retry size"
+        );
         extract_entry(container, entry, output, cancel)
     }
 }
@@ -497,18 +525,53 @@ pub fn parse_cnmt_nca_file(
     cancel: &AtomicBool,
 ) -> Result<CnmtInfo> {
     // No temporary plaintext or external process for supported CNMT NCAs.
-    if let Ok(keys) = KeySet::load_with_local_title_keys(prod_keys)
-        && let Ok(raw) =
-            read_cnmt_from_nca_region(nca_path, 0, fs::metadata(nca_path)?.len(), &keys)
-        && let Ok(info) = parse_cnmt(&raw, nca_name.to_owned())
-    {
-        return Ok(info);
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    let native = (|| -> Result<CnmtInfo> {
+        let keys = KeySet::load_with_local_title_keys(prod_keys)?;
+        let raw = read_cnmt_from_nca_region(nca_path, 0, fs::metadata(nca_path)?.len(), &keys)?;
+        parse_cnmt(&raw, nca_name.to_owned())
+    })();
+    let native_error = match native {
+        Ok(info) => return Ok(info),
+        Err(error) => error,
+    };
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    if !cfg!(any(
+        feature = "legacy-hactool",
+        feature = "legacy-hactoolnet"
+    )) {
+        return Err(native_error)
+            .context("Native metadata read failed; compatibility helpers disabled");
     }
-    let _ = fs::remove_dir_all(out_dir);
     fs::create_dir_all(out_dir)?;
-    let cnmt_path = extract_cnmt_payload(nca_path, nca_name, out_dir, hactool, prod_keys, cancel)?;
-    let raw = fs::read(cnmt_path)?;
+    let stage = tempfile::Builder::new()
+        .prefix("nsrp_meta_helper_")
+        .tempdir_in(out_dir)?;
+    let cnmt_path =
+        extract_cnmt_payload(nca_path, nca_name, stage.path(), hactool, prod_keys, cancel)
+            .with_context(|| format!("Native metadata read: {native_error:#}"))?;
+    let raw = read_bounded_cnmt_payload(&cnmt_path)?;
     parse_cnmt(&raw, nca_name.to_owned())
+}
+
+fn read_bounded_cnmt_payload(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file()
+            && !meta.file_type().is_symlink()
+            && (0x20..=MAX_CNMT_PAYLOAD).contains(&meta.len()),
+        "Invalid CNMT payload file size or type"
+    );
+    let mut raw = Vec::with_capacity(meta.len() as usize);
+    File::open(path)?
+        .take(MAX_CNMT_PAYLOAD + 1)
+        .read_to_end(&mut raw)?;
+    ensure!(
+        raw.len() as u64 == meta.len(),
+        "CNMT payload changed during reading"
+    );
+    Ok(raw)
 }
 
 fn extract_cnmt_payload(
@@ -528,17 +591,21 @@ fn extract_cnmt_payload(
         OsString::from(format!("--section0dir={}", out_dir.display())),
         nca_path.as_os_str().to_owned(),
     ];
-    let tool = run_tool(hactool, args, out_dir.parent(), cancel)?;
-    if tool.success()
+    let tool = run_tool(hactool, args, out_dir.parent(), cancel);
+    if tool.as_ref().is_ok_and(|output| output.success())
         && let Some(path) = find_cnmt_payload(out_dir)
     {
         return Ok(path);
     }
-    let mut detail = tool.combined();
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    let mut detail = match tool {
+        Ok(output) => output.combined(),
+        Err(error) => format!("{error:#}"),
+    };
 
     if let Some(parent) = hactool.parent() {
         let hactoolnet = parent.join("hactoolnet.exe");
-        if hactoolnet.is_file() {
+        if cfg!(feature = "legacy-hactoolnet") && hactoolnet.is_file() {
             let _ = fs::remove_dir_all(out_dir);
             fs::create_dir_all(out_dir)?;
             let args = vec![
@@ -584,8 +651,14 @@ pub fn get_nacp_summary_from_control_nca(
     temp_dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<Option<NacpSummary>> {
-    let romfs = temp_dir.join("control_romfs");
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    fs::create_dir_all(temp_dir)?;
+    let stage = tempfile::Builder::new()
+        .prefix("nsrp_control_summary_")
+        .tempdir_in(temp_dir)?;
+    let romfs = stage.path().join("control_romfs");
     if extract_control_romfs(control_nca, &romfs, hactool, prod_keys, cancel).is_err() {
+        ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
         return Ok(None);
     }
     let nacp = walkdir::WalkDir::new(&romfs)
@@ -614,7 +687,65 @@ pub fn extract_control_romfs(
     prod_keys: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let _ = fs::remove_dir_all(romfs);
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    let check_target = || -> Result<bool> {
+        match fs::symlink_metadata(romfs) {
+            Ok(meta) => {
+                ensure!(
+                    meta.is_dir() && !meta.file_type().is_symlink(),
+                    "Control output is not an ordinary directory"
+                );
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    ensure!(
+                        meta.file_attributes() & 0x400 == 0,
+                        "Control output is a reparse point"
+                    );
+                }
+                ensure!(
+                    fs::read_dir(romfs)?.next().is_none(),
+                    "Control output directory is not empty"
+                );
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    };
+    check_target()?;
+    let parent = romfs.parent().context("Control output parent missing")?;
+    fs::create_dir_all(parent)?;
+    let stage = tempfile::Builder::new()
+        .prefix("nsrp_control_publish_")
+        .tempdir_in(parent)?;
+    let staged = stage.path().join("romfs");
+    extract_control_romfs_staged(control_nca, &staged, hactool, prod_keys, cancel)?;
+    ensure!(
+        contains_control_nacp(&staged),
+        "Control result is incomplete"
+    );
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    let existed = check_target()?;
+    if existed {
+        fs::remove_dir(romfs)?;
+    }
+    if let Err(error) = fs::rename(&staged, romfs) {
+        if existed && !romfs.exists() {
+            let _ = fs::create_dir(romfs);
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn extract_control_romfs_staged(
+    control_nca: &Path,
+    romfs: &Path,
+    hactool: &Path,
+    prod_keys: &Path,
+    cancel: &AtomicBool,
+) -> Result<()> {
     fs::create_dir_all(romfs)?;
     if let Ok(keys) = KeySet::load_with_local_title_keys(prod_keys) {
         let parent = romfs.parent().unwrap_or_else(|| Path::new("."));
@@ -622,13 +753,21 @@ pub fn extract_control_romfs(
             .prefix("nsrp_native_control_")
             .tempdir_in(parent)?;
         let staged_romfs = stage.path().join("romfs");
-        if native_fs::unpack_nca(control_nca, stage.path(), &keys, cancel).is_ok()
+        if native_fs::unpack_nca_selected(control_nca, stage.path(), &keys, cancel, true, false)
+            .is_ok()
             && contains_control_nacp(&staged_romfs)
         {
             fs::remove_dir_all(romfs)?;
             fs::rename(staged_romfs, romfs)?;
             return Ok(());
         }
+    }
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    if !cfg!(any(
+        feature = "legacy-hactool",
+        feature = "legacy-hactoolnet"
+    )) {
+        bail!("Native Control extraction failed; legacy helpers disabled");
     }
     // BKTR and unsupported layouts continue through hactool/LibHac.
     let args = vec![
@@ -640,15 +779,19 @@ pub fn extract_control_romfs(
         OsString::from(format!("--romfsdir={}", romfs.display())),
         control_nca.as_os_str().to_owned(),
     ];
-    let tool = run_tool(hactool, args, control_nca.parent(), cancel)?;
-    if tool.success() && contains_control_nacp(romfs) {
+    let tool = run_tool(hactool, args, control_nca.parent(), cancel);
+    if tool.as_ref().is_ok_and(|out| out.success()) && contains_control_nacp(romfs) {
         return Ok(());
     }
-    let mut detail = tool.combined();
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    let mut detail = match tool {
+        Ok(out) => out.combined(),
+        Err(error) => format!("{error:#}"),
+    };
 
     if let Some(parent) = hactool.parent() {
         let hactoolnet = parent.join("hactoolnet.exe");
-        if hactoolnet.is_file() {
+        if cfg!(feature = "legacy-hactoolnet") && hactoolnet.is_file() {
             let _ = fs::remove_dir_all(romfs);
             fs::create_dir_all(romfs)?;
             let mut args = vec![
@@ -689,16 +832,35 @@ pub fn extract_control_romfs(
 }
 
 fn contains_control_nacp(romfs: &Path) -> bool {
-    walkdir::WalkDir::new(romfs)
-        .into_iter()
-        .filter_map(|entry| entry.ok())
-        .any(|entry| {
-            entry.file_type().is_file()
-                && entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("control.nacp"))
-        })
+    let mut count = 0;
+    for item in walkdir::WalkDir::new(romfs) {
+        let Ok(item) = item else { return false };
+        let Ok(meta) = fs::symlink_metadata(item.path()) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !(meta.is_file() || meta.is_dir()) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return false;
+            }
+        }
+        if meta.is_file()
+            && item
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("control.nacp"))
+        {
+            if !(0x3000..=0x100000).contains(&meta.len()) {
+                return false;
+            }
+            count += 1;
+        }
+    }
+    count >= 1
 }
 
 pub fn get_title_from_control_nca(
@@ -907,13 +1069,6 @@ fn is_reasonable_title(value: &str) -> bool {
     !value.chars().any(|c| c.is_control() && c != '\t')
 }
 
-fn sanitize(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
-}
-
 fn first_line(value: &str) -> &str {
     value
         .lines()
@@ -948,6 +1103,44 @@ pub fn select_latest_by_title(cnmts: &[CnmtInfo]) -> Vec<CnmtInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage135_metadata_and_control_failure_preserve_existing_outputs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("malformed.nca");
+        fs::write(&input, b"not an NCA")?;
+        let out = temp.path().join("existing");
+        fs::create_dir(&out)?;
+        fs::write(out.join("keep.bin"), b"preserve this file")?;
+        let missing = temp.path().join("missing/hactool.exe");
+        let missing_keys = temp.path().join("missing.keys");
+        let cancel = AtomicBool::new(false);
+        assert!(
+            parse_cnmt_nca_file(
+                &input,
+                "synthetic.cnmt.nca",
+                &out,
+                &missing,
+                &missing_keys,
+                &cancel
+            )
+            .is_err()
+        );
+        assert!(extract_control_romfs(&input, &out, &missing, &missing_keys, &cancel).is_err());
+        assert_eq!(fs::read(out.join("keep.bin"))?, b"preserve this file");
+        assert_eq!(fs::read_dir(&out)?.count(), 1);
+        assert!(
+            get_nacp_summary_from_control_nca(
+                &input,
+                &missing,
+                &missing_keys,
+                &out,
+                &AtomicBool::new(true)
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn stage99_system_version_does_not_read_adjacent_metadata_or_dlc_fields() -> Result<()> {

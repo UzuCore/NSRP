@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use sha2::{Digest, Sha256};
 use std::{
@@ -27,6 +27,63 @@ pub struct Hfs0Index {
 
 impl Hfs0Index {
     pub fn parse_at<R: Read + Seek>(reader: &mut R, base: u64, file_size: u64) -> Result<Self> {
+        Self::parse_bounded(reader, base, file_size, false, true)
+    }
+
+    /// A nested HFS0 may read only its parent's declared extent, not the
+    /// remainder of the enclosing card. Empty system partitions are valid.
+    pub fn parse_partition_at<R: Read + Seek>(
+        reader: &mut R,
+        base: u64,
+        length: u64,
+        file_size: u64,
+    ) -> Result<Self> {
+        let end = base
+            .checked_add(length)
+            .context("HFS0 partition extent overflow")?;
+        ensure!(
+            end <= file_size,
+            "HFS0 partition exceeds the containing file"
+        );
+        Self::parse_bounded(reader, base, end, true, false)
+    }
+
+    /// Raw partitions are distinct from malformed HFS0 partitions.
+    pub fn read_partition_index<R: Read + Seek>(
+        reader: &mut R,
+        base: u64,
+        length: u64,
+        file_size: u64,
+    ) -> Result<Option<Self>> {
+        ensure!(
+            base.checked_add(length).is_some_and(|end| end <= file_size),
+            "HFS0 partition outside file"
+        );
+        if length < 4 {
+            return Ok(None);
+        }
+        reader.seek(SeekFrom::Start(base))?;
+        let mut magic = [0u8; 4];
+        reader.read_exact(&mut magic)?;
+        if &magic != b"HFS0" {
+            return Ok(None);
+        }
+        Ok(Some(Self::parse_partition_at(
+            reader, base, length, file_size,
+        )?))
+    }
+
+    fn parse_bounded<R: Read + Seek>(
+        reader: &mut R,
+        base: u64,
+        file_size: u64,
+        allow_empty: bool,
+        allow_trimmed_root_padding: bool,
+    ) -> Result<Self> {
+        ensure!(
+            base.checked_add(16).is_some_and(|end| end <= file_size),
+            "HFS0 header outside its bounded region"
+        );
         reader.seek(SeekFrom::Start(base))?;
         let mut magic = [0u8; 4];
         reader.read_exact(&mut magic)?;
@@ -36,9 +93,15 @@ impl Hfs0Index {
         let count = reader.read_u32::<LittleEndian>()?;
         let string_size = reader.read_u32::<LittleEndian>()?;
         let _reserved = reader.read_u32::<LittleEndian>()?;
-        if count == 0 || count > 16_384 || string_size > 64 * 1024 * 1024 {
+        if (!allow_empty && count == 0) || count > 16_384 || string_size > 64 * 1024 * 1024 {
             bail!("비정상 HFS0 헤더");
         }
+        let header_size = 16u64 + u64::from(count) * 64 + u64::from(string_size);
+        ensure!(
+            base.checked_add(header_size)
+                .is_some_and(|end| end <= file_size),
+            "HFS0 index outside its bounded region"
+        );
         let mut raw = vec![0u8; count as usize * 64];
         reader.read_exact(&mut raw)?;
         let mut strings = vec![0u8; string_size as usize];
@@ -78,10 +141,12 @@ impl Hfs0Index {
             let abs_end = abs_start.checked_add(size).context("HFS0 크기 오버플로")?;
             if abs_end > file_size {
                 let overrun = abs_end - file_size;
-                let trimmed_padding = matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "secure" | "normal" | "update" | "logo"
-                ) && overrun <= 0x200
+                let trimmed_padding = allow_trimmed_root_padding
+                    && matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "secure" | "normal" | "update" | "logo"
+                    )
+                    && overrun <= 0x200
                     && abs_start < file_size;
                 if trimmed_padding {
                     size -= overrun;
@@ -97,6 +162,16 @@ impl Hfs0Index {
                 hash,
             });
         }
+        let mut extents = entries
+            .iter()
+            .filter(|entry| entry.size != 0)
+            .map(|entry| (entry.offset, entry.offset + entry.size))
+            .collect::<Vec<_>>();
+        extents.sort_unstable();
+        ensure!(
+            extents.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+            "Overlapping HFS0 payload entries"
+        );
         Ok(Self {
             base,
             data_start,
@@ -177,13 +252,15 @@ pub fn collect_leaf_entries(
         reader: &mut R,
         file_size: u64,
         index: Hfs0Index,
+        depth: usize,
         skip_system: bool,
         visited: &mut HashSet<u64>,
         out: &mut Vec<(String, u64, u64)>,
     ) -> Result<()> {
-        if !visited.insert(index.base) {
-            return Ok(());
-        }
+        ensure!(
+            depth <= 8 && visited.len() < 16_384 && visited.insert(index.base),
+            "HFS0 nested partition traversal limit or duplicate extent"
+        );
         for entry in index.entries {
             let abs = index.data_start + entry.offset;
             let lower = entry.name.to_ascii_lowercase();
@@ -195,13 +272,13 @@ pub fn collect_leaf_entries(
                 || lower.ends_with(".tik")
                 || lower.ends_with(".cert")
             {
+                ensure!(out.len() < 200_000, "HFS0 leaf count limit exceeded");
                 out.push((entry.name, abs, entry.size));
                 continue;
             }
-            if abs + 16 <= file_size
-                && let Ok(sub) = Hfs0Index::parse_at(reader, abs, file_size)
+            if let Some(sub) = Hfs0Index::read_partition_index(reader, abs, entry.size, file_size)?
             {
-                walk(reader, file_size, sub, skip_system, visited, out)?;
+                walk(reader, file_size, sub, depth + 1, skip_system, visited, out)?;
             }
         }
         Ok(())
@@ -210,6 +287,7 @@ pub fn collect_leaf_entries(
         &mut file,
         size,
         root,
+        0,
         skip_system_partitions,
         &mut visited,
         &mut out,
@@ -425,8 +503,75 @@ fn validate_name(name: &str) -> Result<()> {
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
-    use anyhow::ensure;
     use std::fs::OpenOptions;
+
+    #[test]
+    fn stage124_nested_partition_cannot_read_sibling_payload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data.bin");
+        fs::write(&data, [0x77u8; 512])?;
+        let sub = dir.path().join("sub.hfs0");
+        build_from_paths(&[("data.nca".into(), data.clone())], &sub, 0x200)?;
+        let card = dir.path().join("card.xci");
+        let mut f = readwrite(&card)?;
+        f.write_all(&[0u8; 0x200])?;
+        build_to_stream(
+            &["secure".into(), "normal".into()],
+            &mut f,
+            0x200,
+            0x200,
+            &AtomicBool::new(false),
+            |index, out| {
+                if index == 0 {
+                    out.write_all(&fs::read(&sub)?[..0x200])?;
+                } else {
+                    out.write_all(&[0x99; 512])?;
+                }
+                Ok(())
+            },
+        )?;
+        drop(f);
+        assert!(collect_leaf_entries(&card, false).is_err());
+        let root = find_xci_root(&card)?;
+        let mut reader = File::open(&card)?;
+        let secure = root.entry("secure").context("secure missing")?;
+        let at = root.data_start + secure.offset;
+        assert!(
+            Hfs0Index::parse_partition_at(&mut reader, at, secure.size, fs::metadata(&card)?.len())
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage125_header_bounds_overlap_and_empty_partition_are_checked() -> Result<()> {
+        let mut empty = vec![0u8; 512];
+        empty[..4].copy_from_slice(b"HFS0");
+        empty[8..12].copy_from_slice(&496u32.to_le_bytes());
+        assert!(
+            Hfs0Index::parse_partition_at(&mut io::Cursor::new(&empty), 0, 512, 512)?
+                .entries
+                .is_empty()
+        );
+        assert!(Hfs0Index::parse_partition_at(&mut io::Cursor::new(&empty), 0, 16, 512).is_err());
+        let root = tempfile::tempdir()?;
+        let a = root.path().join("a.bin");
+        let b = root.path().join("b.bin");
+        fs::write(&a, [1u8; 32])?;
+        fs::write(&b, [2u8; 32])?;
+        let package = root.path().join("index.bin");
+        build_from_paths(&[("a.nca".into(), a), ("b.nca".into(), b)], &package, 1)?;
+        let mut data = fs::read(package)?;
+        data[80..88].copy_from_slice(&16u64.to_le_bytes());
+        let length = data.len() as u64;
+        assert!(
+            Hfs0Index::parse_at(&mut io::Cursor::new(data), 0, length)
+                .unwrap_err()
+                .to_string()
+                .contains("Overlapping HFS0")
+        );
+        Ok(())
+    }
 
     /// The external Stage57 QA fixture is a *real* NTFS sparse file,
     /// logically 36 GiB but physically <1 MiB. The test reads bounded

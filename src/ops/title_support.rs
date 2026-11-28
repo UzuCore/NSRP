@@ -229,6 +229,7 @@ pub(crate) fn patch_cnmt_nca(
     encrypted_path: &Path,
     old_cnmt: &[u8],
     new_cnmt: &[u8],
+    keys: &crate::keys::KeySet,
     hactool: &Path,
     prod_keys: &Path,
     title_key: Option<&[u8]>,
@@ -237,6 +238,23 @@ pub(crate) fn patch_cnmt_nca(
 ) -> Result<PathBuf> {
     if old_cnmt.len() != new_cnmt.len() {
         bail!("CNMT length changed");
+    }
+    let output = temp_dir.join("new_meta.cnmt.nca");
+    if crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+        encrypted_path,
+        old_cnmt,
+        new_cnmt,
+        &output,
+        keys,
+        cancel,
+    )? {
+        return Ok(output);
+    }
+    if !cfg!(any(
+        feature = "legacy-hactool",
+        feature = "legacy-hactoolnet"
+    )) {
+        bail!("Unsupported native metadata edit layout; legacy helpers are disabled");
     }
     // Each external attempt writes into a private, initially empty folder.
     // Stale files or a failed helper's partial output are never accepted.
@@ -266,7 +284,7 @@ pub(crate) fn patch_cnmt_nca(
         };
         if let Some(parent) = hactool.parent() {
             let hactoolnet = parent.join("hactoolnet.exe");
-            if hactoolnet.is_file() {
+            if cfg!(feature = "legacy-hactoolnet") && hactoolnet.is_file() {
                 if plain_path.exists() {
                     fs::remove_file(&plain_path)?;
                 }
@@ -320,7 +338,6 @@ pub(crate) fn patch_cnmt_nca(
     if cancel.load(Ordering::Relaxed) {
         bail!("operation cancelled");
     }
-    let output = temp_dir.join("new_meta.cnmt.nca");
     let mut staged = tempfile::NamedTempFile::new_in(temp_dir)?;
     staged.write_all(&encrypted)?;
     staged.as_file_mut().sync_all()?;

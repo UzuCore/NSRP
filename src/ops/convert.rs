@@ -43,8 +43,12 @@ CUPID=8650043608759144999\r\n";
 pub(crate) fn game_info_preset_data(resource_dir: &Path) -> Result<Vec<u8>> {
     let preset = resource_dir.join("bin").join("game_info_preset.ini");
     if preset.is_file() {
-        return fs::read(&preset)
-            .with_context(|| format!("game_info_preset.ini 읽기 실패: {}", preset.display()));
+        let bytes = fs::read(&preset)
+            .with_context(|| format!("game_info_preset.ini 읽기 실패: {}", preset.display()))?;
+        if crate::ops::native_xci::is_default_game_info(&bytes) {
+            return Ok(DEFAULT_GAME_INFO_INI.as_bytes().to_vec());
+        }
+        return Ok(bytes);
     }
     Ok(DEFAULT_GAME_INFO_INI.as_bytes().to_vec())
 }

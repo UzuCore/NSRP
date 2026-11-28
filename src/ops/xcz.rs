@@ -152,8 +152,8 @@ fn transform_xci_staged(
         let partition_path = temp
             .path()
             .join(format!("partition_{partition_index}.hfs0"));
-        match Hfs0Index::parse_at(&mut source, abs, input_size) {
-            Ok(sub) => {
+        match Hfs0Index::read_partition_index(&mut source, abs, entry.size, input_size)? {
+            Some(sub) if !sub.entries.is_empty() => {
                 let subdir = temp.path().join(format!("partition_{partition_index}"));
                 fs::create_dir_all(&subdir)?;
                 let mut sub_paths = Vec::<(String, PathBuf)>::new();
@@ -272,7 +272,7 @@ fn transform_xci_staged(
                 }
                 hfs0::build_from_paths_layout(&sub_paths, &partition_path, 0x200, 1)?;
             }
-            Err(_) => {
+            _ => {
                 copy_region(&mut source, abs, entry.size, &partition_path, cancel)?;
             }
         }
@@ -332,7 +332,8 @@ fn collect_xci_ticket_keys<R: Read + Seek>(
 ) -> Result<()> {
     for partition in &root.entries {
         let abs = root.data_start + partition.offset;
-        let Ok(sub) = Hfs0Index::parse_at(source, abs, file_size) else {
+        let Some(sub) = Hfs0Index::read_partition_index(source, abs, partition.size, file_size)?
+        else {
             continue;
         };
         for entry in sub

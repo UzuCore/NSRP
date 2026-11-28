@@ -12,7 +12,7 @@ use crate::{
     },
     keys::KeySet,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::File,
     io::{Cursor, Read, Seek, SeekFrom},
@@ -70,7 +70,7 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
         }
         let section_key = match section.encryption_type {
             1 => None,
-            3 | 5 => Some(derive_section_key(&info, keys)?),
+            3 => Some(derive_section_key(&info, keys)?),
             _ => continue,
         };
         let mut plaintext = SectionReader::new(&mut *file, nca_offset, section, section_key);
@@ -79,6 +79,11 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
         // lack the descriptor, so retain their narrowly bounded probes.
         let fs_at = 0x400 + section.index * 0x200;
         let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
+        // Plain CTR cannot interpret sparse/compressed storage or skip-layer
+        // hash encryption. Keep those on their explicit compatibility path.
+        if fs[0x100..0x140].iter().any(|b| *b != 0) || fs[0x148..0x1d0].iter().any(|b| *b != 0) {
+            continue;
+        }
         let declared_offset = u64::from_le_bytes(fs[0x40..0x48].try_into()?);
         let declared_size = u64::from_le_bytes(fs[0x48..0x50].try_into()?);
         let mut regions = [
@@ -106,13 +111,17 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
             let Ok(pfs) = Pfs0Index::parse_reader(&mut plaintext, pfs_base, pfs_size) else {
                 continue;
             };
-            let Some(entry) = pfs
+            let mut candidates = pfs
                 .entries
                 .iter()
-                .find(|entry| entry.name.to_ascii_lowercase().ends_with(".cnmt"))
-            else {
+                .filter(|entry| entry.name.to_ascii_lowercase().ends_with(".cnmt"));
+            let Some(entry) = candidates.next() else {
                 continue;
             };
+            ensure!(
+                candidates.next().is_none(),
+                "Ambiguous CNMT payloads in PartitionFS"
+            );
             if !(0x20..=MAX_CNMT_SIZE).contains(&entry.size) {
                 bail!("CNMT size is outside the accepted range");
             }
@@ -160,7 +169,11 @@ impl<R: Read + Seek> Read for SectionReader<'_, R> {
             return Ok(0);
         }
         let count = (self.section.size - self.position).min(buf.len() as u64) as usize;
-        let nca_position = self.section.offset + self.position;
+        let nca_position = self
+            .section
+            .offset
+            .checked_add(self.position)
+            .ok_or_else(|| std::io::Error::other("NCA section read offset overflow"))?;
         let file_position = self
             .nca_base
             .checked_add(nca_position)

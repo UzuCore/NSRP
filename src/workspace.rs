@@ -5,9 +5,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg(feature = "legacy-nca-tools")]
+#[cfg(feature = "legacy-hactool")]
 const HACTOOL_EXE: &[u8] = include_bytes!("../bin/hactool.exe");
-#[cfg(feature = "legacy-nca-tools")]
+#[cfg(feature = "legacy-hactoolnet")]
 const HACTOOLNET_EXE: &[u8] = include_bytes!("../bin/hactoolnet.exe");
 #[cfg(feature = "legacy-xci-builder")]
 const HACBUILD_EXE: &[u8] = include_bytes!("../bin/hacbuild.exe");
@@ -140,9 +140,10 @@ fn prepare_embedded_runtime(workspace_root: &Path) -> Result<PathBuf> {
     // Separate profiles so a cached legacy binary cannot accidentally
     // become a dependency of a native-only build.
     let root = workspace_root.join(format!(
-        "runtime-{}-nca{}-xci{}",
+        "runtime-{}-ht{}-hn{}-xci{}",
         env!("CARGO_PKG_VERSION"),
-        u8::from(cfg!(feature = "legacy-nca-tools")),
+        u8::from(cfg!(feature = "legacy-hactool")),
+        u8::from(cfg!(feature = "legacy-hactoolnet")),
         u8::from(cfg!(feature = "legacy-xci-builder")),
     ));
     let bin = root.join("bin");
@@ -152,11 +153,10 @@ fn prepare_embedded_runtime(workspace_root: &Path) -> Result<PathBuf> {
     fs::create_dir_all(&assets)
         .with_context(|| format!("내장 리소스 폴더 생성 실패: {}", assets.display()))?;
 
-    #[cfg(feature = "legacy-nca-tools")]
-    {
-        ensure_embedded_file(&bin.join("hactool.exe"), HACTOOL_EXE)?;
-        ensure_embedded_file(&bin.join("hactoolnet.exe"), HACTOOLNET_EXE)?;
-    }
+    #[cfg(feature = "legacy-hactool")]
+    ensure_embedded_file(&bin.join("hactool.exe"), HACTOOL_EXE)?;
+    #[cfg(feature = "legacy-hactoolnet")]
+    ensure_embedded_file(&bin.join("hactoolnet.exe"), HACTOOLNET_EXE)?;
     #[cfg(feature = "legacy-xci-builder")]
     ensure_embedded_file(&bin.join("hacbuild.exe"), HACBUILD_EXE)?;
     ensure_embedded_file(&bin.join("game_info_preset.ini"), GAME_INFO_PRESET)?;
@@ -270,8 +270,8 @@ mod tests {
             .collect::<BTreeSet<_>>();
         let expected = [
             ("hacbuild.exe", cfg!(feature = "legacy-xci-builder")),
-            ("hactool.exe", cfg!(feature = "legacy-nca-tools")),
-            ("hactoolnet.exe", cfg!(feature = "legacy-nca-tools")),
+            ("hactool.exe", cfg!(feature = "legacy-hactool")),
+            ("hactoolnet.exe", cfg!(feature = "legacy-hactoolnet")),
         ]
         .into_iter()
         .filter(|(_, enabled)| *enabled)

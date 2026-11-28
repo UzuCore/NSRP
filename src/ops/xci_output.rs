@@ -343,7 +343,7 @@ fn validate_xci_payload(path: &Path, expected: &[(String, u64)]) -> Result<()> {
         .data_start
         .checked_add(secure.offset)
         .context("XCI secure partition offset overflow")?;
-    let _ = Hfs0Index::parse_at(&mut reader, secure_at, size)
+    let _ = Hfs0Index::parse_partition_at(&mut reader, secure_at, secure.size, size)
         .context("XCI secure partition HFS0 index invalid")?;
     let all_files = hfs0::collect_leaf_entries(path, false)?;
     let mut found = BTreeMap::<String, Vec<u64>>::new();

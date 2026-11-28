@@ -42,6 +42,14 @@ blocks external helper execution; use it for native-only regression testing,
 not as a claim of complete format coverage. Runtime resource directories are
 separated by profile; older caches are neither reused nor deleted.
 
+The NCA compatibility pair is independently selectable: `legacy-hactool`
+and `legacy-hactoolnet`. `legacy-nca-tools` remains their compatibility
+alias. Test each with `cargo test --locked --no-default-features --features
+legacy-hactool --lib` (or `legacy-hactoolnet`). Ordinary BKTR Program
+extraction is now native-first rather than selected by base file size.
+This prioritizes independence; large real-ROM throughput equivalence
+still needs measurements before a native-only production release.
+
 ```bat
 build.bat
 ```

@@ -10,7 +10,9 @@ build = "build.rs"
 # layouts have independent native equivalence coverage. QA can explicitly
 # build the two-tool native-XCI or zero-tool profile.
 default = ["legacy-nca-tools", "legacy-xci-builder"]
-legacy-nca-tools = []
+legacy-nca-tools = ["legacy-hactool", "legacy-hactoolnet"]
+legacy-hactool = []
+legacy-hactoolnet = []
 legacy-xci-builder = []
 
 [profile.release]

@@ -1,0 +1,233 @@
+//! Same-size metadata edits for the ordinary, integrity-checked SHA256
+//! PartitionFS layout. This reuses the existing NCA reader and crypto
+//! primitives and does not issue, alter, or validate retail signatures.
+//! Unrecognized layouts remain on the compatibility path.
+
+use crate::{
+    crypto::{nca_ctr_xcrypt_range, nca_xts_transform},
+    formats::{
+        nca::{NCA_XTS_HEADER_SIZE, decrypt_header, derive_section_key},
+        pfs0::Pfs0Index,
+    },
+    keys::KeySet,
+    ops::{cnmt::parse_cnmt, native_meta::read_cnmt_from_nca_bytes},
+};
+use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::{Cursor, Read, Write},
+    ops::Range,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+const MAX_META_BYTES: u64 = 64 * 1024 * 1024;
+
+fn range(header: &[u8], at: usize, limit: usize) -> Result<Range<usize>> {
+    let start = usize::try_from(u64::from_le_bytes(header[at..at + 8].try_into()?))?;
+    let size = usize::try_from(u64::from_le_bytes(header[at + 8..at + 16].try_into()?))?;
+    let end = start
+        .checked_add(size)
+        .context("Metadata storage range overflow")?;
+    ensure!(end <= limit, "Metadata storage is outside its section");
+    Ok(start..end)
+}
+
+fn check(cancel: &AtomicBool) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    Ok(())
+}
+
+/// The source payload must match the metadata selected by the caller. The
+/// complete hash table and all data blocks are checked before editing.
+/// Returns false for an unsupported layout, not for corrupt supported data.
+pub(crate) fn try_repack_standard_cnmt(
+    source: &Path,
+    old_cnmt: &[u8],
+    new_cnmt: &[u8],
+    output: &Path,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    check(cancel)?;
+    ensure!(old_cnmt.len() == new_cnmt.len(), "CNMT length changed");
+    ensure!(!output.exists(), "Metadata output already exists");
+    let file = File::open(source)?;
+    let size = file.metadata()?.len();
+    if !(NCA_XTS_HEADER_SIZE as u64..=MAX_META_BYTES).contains(&size) {
+        return Ok(false);
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(MAX_META_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 == size,
+        "Metadata source changed during reading"
+    );
+    let Ok(info) = decrypt_header(&bytes, keys) else {
+        return Ok(false);
+    };
+    if info.content_type != 1
+        || &info.decrypted_header[0x200..0x204] != b"NCA3"
+        || info.sections.len() != 1
+        || info.rights_id.iter().any(|b| *b != 0)
+    {
+        return Ok(false);
+    }
+    let section = &info.sections[0];
+    let fs_at = 0x400 + section.index * 0x200;
+    let mut fs = info.decrypted_header[fs_at..fs_at + 0x200].to_vec();
+    if (fs[2], fs[3]) != (1, 2)
+        || !matches!(fs[4], 1 | 3)
+        || fs[4] != section.encryption_type
+        || fs[5] != 0
+        || fs[0x100..0x140].iter().any(|b| *b != 0)
+        || fs[0x148..0x200].iter().any(|b| *b != 0)
+        || u32::from_le_bytes(fs[0x2c..0x30].try_into()?) != 2
+    {
+        return Ok(false);
+    }
+    let start = usize::try_from(section.offset)?;
+    let end = usize::try_from(
+        section
+            .offset
+            .checked_add(section.size)
+            .context("Metadata section overflow")?,
+    )?;
+    ensure!(
+        start >= NCA_XTS_HEADER_SIZE && end == bytes.len() && start < end,
+        "Metadata section has invalid geometry"
+    );
+    ensure!(
+        u64::from_le_bytes(info.decrypted_header[0x208..0x210].try_into()?) == size,
+        "Metadata declared file size mismatch"
+    );
+    let hash_at = 0x280 + section.index * 32;
+    ensure!(
+        info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(&fs)[..],
+        "Metadata filesystem header integrity mismatch"
+    );
+    let block = u32::from_le_bytes(fs[0x28..0x2c].try_into()?) as usize;
+    if !block.is_power_of_two() || !(0x200..=0x100000).contains(&block) {
+        return Ok(false);
+    }
+    let hashes = range(&fs, 0x30, end - start)?;
+    let pfs = range(&fs, 0x40, end - start)?;
+    ensure!(
+        pfs.len() >= 16
+            && hashes.end <= pfs.start
+            && hashes.len()
+                >= pfs
+                    .len()
+                    .div_ceil(block)
+                    .checked_mul(32)
+                    .context("Metadata hash size overflow")?,
+        "Metadata hash/data layout is invalid"
+    );
+    let key = (section.encryption_type == 3)
+        .then(|| derive_section_key(&info, keys))
+        .transpose()?;
+    let plain = &mut bytes[start..end];
+    if let Some(key) = key.as_ref() {
+        nca_ctr_xcrypt_range(plain, key, &section.counter, section.offset)?;
+    }
+    ensure!(
+        Sha256::digest(&plain[hashes.clone()])[..] == fs[0x08..0x28],
+        "Metadata master hash mismatch"
+    );
+    for (i, chunk) in plain[pfs.clone()].chunks(block).enumerate() {
+        check(cancel)?;
+        let at = hashes.start + i * 32;
+        ensure!(
+            plain[at..at + 32] == Sha256::digest(chunk)[..],
+            "Metadata data-block hash mismatch"
+        );
+    }
+    let index = Pfs0Index::parse_reader(
+        &mut Cursor::new(&*plain),
+        pfs.start as u64,
+        pfs.len() as u64,
+    )?;
+    let mut matches = index
+        .entries
+        .iter()
+        .filter(|entry| entry.name.to_ascii_lowercase().ends_with(".cnmt"));
+    let entry = matches.next().context("Metadata CNMT payload is absent")?;
+    ensure!(
+        matches.next().is_none(),
+        "Ambiguous CNMT payloads in metadata NCA"
+    );
+    ensure!(
+        entry.size == old_cnmt.len() as u64,
+        "Metadata CNMT payload length mismatch"
+    );
+    let at = usize::try_from(
+        index
+            .data_start
+            .checked_add(entry.offset)
+            .context("Metadata payload offset overflow")?,
+    )?;
+    let payload_end = at
+        .checked_add(old_cnmt.len())
+        .context("Metadata payload range overflow")?;
+    ensure!(
+        payload_end <= pfs.end && plain[at..payload_end] == *old_cnmt,
+        "Metadata source payload does not match the selected CNMT"
+    );
+    let old = parse_cnmt(old_cnmt, "source.cnmt.nca")?;
+    let new = parse_cnmt(new_cnmt, "replacement.cnmt.nca")?;
+    ensure!(
+        old.title_id == new.title_id
+            && old.version == new.version
+            && old.meta_type == new.meta_type,
+        "Metadata identity changed unexpectedly"
+    );
+    let mut replacement = new_cnmt.to_vec();
+    // A supported CNMT ends in its own SHA256 digest. Refuse unknown
+    // changed payloads rather than guessing their digest format.
+    if old_cnmt != new_cnmt {
+        let Some(digest_at) = old_cnmt.len().checked_sub(32) else {
+            return Ok(false);
+        };
+        if digest_at < 0x20 || Sha256::digest(&old_cnmt[..digest_at])[..] != old_cnmt[digest_at..] {
+            return Ok(false);
+        }
+        let digest = Sha256::digest(&replacement[..digest_at]);
+        replacement[digest_at..].copy_from_slice(&digest);
+    }
+    plain[at..payload_end].copy_from_slice(&replacement);
+    for i in 0..pfs.len().div_ceil(block) {
+        check(cancel)?;
+        let from = pfs.start + i * block;
+        let to = (from + block).min(pfs.end);
+        let digest = Sha256::digest(&plain[from..to]);
+        let target = hashes.start + i * 32;
+        plain[target..target + 32].copy_from_slice(&digest);
+    }
+    fs[0x08..0x28].copy_from_slice(&Sha256::digest(&plain[hashes]));
+    if let Some(key) = key.as_ref() {
+        nca_ctr_xcrypt_range(plain, key, &section.counter, section.offset)?;
+    }
+    let mut header = info.decrypted_header;
+    header[fs_at..fs_at + 0x200].copy_from_slice(&fs);
+    header[hash_at..hash_at + 32].copy_from_slice(&Sha256::digest(&fs));
+    nca_xts_transform(
+        &mut header,
+        keys.prod_key("header_key")
+            .context("Metadata header key unavailable")?,
+        true,
+    )?;
+    bytes[..NCA_XTS_HEADER_SIZE].copy_from_slice(&header);
+    ensure!(
+        read_cnmt_from_nca_bytes(&bytes, keys)? == replacement,
+        "Native metadata readback mismatch"
+    );
+    check(cancel)?;
+    let parent = output.parent().context("Metadata output parent missing")?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(&bytes)?;
+    staged.as_file_mut().sync_all()?;
+    check(cancel)?;
+    staged.persist_noclobber(output)?;
+    Ok(true)
+}

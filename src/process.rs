@@ -79,14 +79,14 @@ where
         .and_then(|name| name.to_str())
         .unwrap_or_default();
     if !cfg!(any(
-        feature = "legacy-nca-tools",
+        feature = "legacy-hactool",
+        feature = "legacy-hactoolnet",
         feature = "legacy-xci-builder"
     )) {
         bail!("Legacy helper disabled in this build profile: {name}");
     }
-    if (!cfg!(feature = "legacy-nca-tools")
-        && (name.eq_ignore_ascii_case("hactool.exe")
-            || name.eq_ignore_ascii_case("hactoolnet.exe")))
+    if (!cfg!(feature = "legacy-hactool") && name.eq_ignore_ascii_case("hactool.exe"))
+        || (!cfg!(feature = "legacy-hactoolnet") && name.eq_ignore_ascii_case("hactoolnet.exe"))
         || (!cfg!(feature = "legacy-xci-builder") && name.eq_ignore_ascii_case("hacbuild.exe"))
     {
         bail!("Legacy helper disabled in this build profile: {name}");
@@ -200,8 +200,8 @@ mod tests {
         let temp = tempfile::tempdir()?;
         for (name, enabled) in [
             ("hacbuild.exe", cfg!(feature = "legacy-xci-builder")),
-            ("hactool.exe", cfg!(feature = "legacy-nca-tools")),
-            ("hactoolnet.exe", cfg!(feature = "legacy-nca-tools")),
+            ("hactool.exe", cfg!(feature = "legacy-hactool")),
+            ("hactoolnet.exe", cfg!(feature = "legacy-hactoolnet")),
         ] {
             if !enabled {
                 let path = temp.path().join(name);
