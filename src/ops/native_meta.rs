@@ -8,8 +8,8 @@ use crate::{
     crypto::{nca_ctr_xcrypt_range, nintendo_tweak},
     formats::{
         nca::{
-            NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, decrypt_header, derive_section_key,
-            derive_xts_section_key,
+            NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, derive_section_key, derive_xts_section_key,
+            read_extraction_header,
         },
         pfs0::Pfs0Index,
     },
@@ -107,7 +107,7 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
     file.seek(SeekFrom::Start(nca_offset))?;
     let mut header = [0u8; NCA_XTS_HEADER_SIZE];
     file.read_exact(&mut header)?;
-    let info = decrypt_header(&header, keys)?;
+    let info = read_extraction_header(&header, keys)?;
     info.validate_region_size(nca_size)?;
     let mut found = None;
     for section in &info.sections {
@@ -224,6 +224,7 @@ pub(crate) struct SectionReader<'a, R: Read + Seek> {
     nca_base: u64,
     section: &'a NcaSection,
     section_key: Option<[u8; 16]>,
+    plain_prefix: u64,
     xts: Option<Box<XtsSectionState>>,
     position: u64,
 }
@@ -263,6 +264,47 @@ pub(crate) fn supports_xts_romfs(fs: &[u8], section: &NcaSection) -> bool {
         && fs[0x100..0x200].iter().all(|&b| b == 0)
 }
 
+/// Source-qualified standalone AesCtrSkipLayerHash (type 5) IVFC
+/// layout. The hash prefix is clear and the final data layer uses
+/// ordinary absolute-offset CTR. No combined sparse, compressed or
+/// indirect descriptors are accepted here.
+pub(crate) fn skip_hash_romfs_prefix(fs: &[u8], section: &NcaSection) -> Option<u64> {
+    if fs.len() != 0x200
+        || fs[2..6] != [0, 3, 5, 0]
+        || section.encryption_type != 5
+        || &fs[8..12] != b"IVFC"
+        || fs[0x10..0x14] != 32u32.to_le_bytes()
+        || fs[0xc8..0xe8].iter().all(|&b| b == 0)
+        || fs[0x100..0x140].iter().any(|&b| b != 0)
+        || fs[0x148..0x200].iter().any(|&b| b != 0)
+    {
+        return None;
+    }
+    let count = u32::from_le_bytes(fs[0x14..0x18].try_into().ok()?);
+    if !(3..=7).contains(&count) {
+        return None;
+    }
+    let at = 0x18 + (count as usize - 2) * 0x18;
+    let prefix = u64::from_le_bytes(fs[at..at + 8].try_into().ok()?);
+    let len = u64::from_le_bytes(fs[at + 8..at + 16].try_into().ok()?);
+    if prefix == 0
+        || !prefix.is_multiple_of(16)
+        || len < 0x50
+        || prefix.checked_add(len)? > section.size
+    {
+        return None;
+    }
+    for i in 0..count as usize - 2 {
+        let at = 0x18 + i * 0x18;
+        let offset = u64::from_le_bytes(fs[at..at + 8].try_into().ok()?);
+        let size = u64::from_le_bytes(fs[at + 8..at + 16].try_into().ok()?);
+        if size == 0 || offset.checked_add(size)? > prefix {
+            return None;
+        }
+    }
+    Some(prefix)
+}
+
 impl<'a, R: Read + Seek> SectionReader<'a, R> {
     pub(crate) fn new(
         file: &'a mut R,
@@ -275,6 +317,7 @@ impl<'a, R: Read + Seek> SectionReader<'a, R> {
             nca_base,
             section,
             section_key,
+            plain_prefix: 0,
             xts: None,
             position: 0,
         }
@@ -311,6 +354,32 @@ impl<'a, R: Read + Seek> SectionReader<'a, R> {
         let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
         ensure!(supports_xts_romfs(fs, section), "unsupported XTS RomFS");
         Self::new_xts_section(file, nca_base, section, info, keys)
+    }
+
+    pub(crate) fn new_skip_hash_romfs(
+        file: &'a mut R,
+        nca_base: u64,
+        section: &'a NcaSection,
+        info: &NcaInfo,
+        keys: &KeySet,
+    ) -> Result<Self> {
+        let fs_at = 0x400 + section.index * 0x200;
+        let hash_at = 0x280 + section.index * 32;
+        let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
+        ensure!(
+            info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
+            "Skip-layer RomFS header hash mismatch"
+        );
+        let prefix =
+            skip_hash_romfs_prefix(fs, section).context("Unsupported skip-layer RomFS geometry")?;
+        let mut reader = Self::new(
+            file,
+            nca_base,
+            section,
+            Some(derive_section_key(info, keys)?),
+        );
+        reader.plain_prefix = prefix;
+        Ok(reader)
     }
 
     fn new_xts_section(
@@ -514,13 +583,21 @@ impl<R: Read + Seek> Read for SectionReader<'_, R> {
         self.file.seek(SeekFrom::Start(file_position))?;
         let actual = self.file.read(&mut buf[..count])?;
         if let Some(key) = self.section_key {
-            nca_ctr_xcrypt_range(
-                &mut buf[..actual],
-                &key,
-                &self.section.counter,
-                nca_position,
-            )
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let clear = self
+                .plain_prefix
+                .saturating_sub(self.position)
+                .min(actual as u64) as usize;
+            if clear < actual {
+                nca_ctr_xcrypt_range(
+                    &mut buf[clear..actual],
+                    &key,
+                    &self.section.counter,
+                    nca_position
+                        .checked_add(clear as u64)
+                        .ok_or_else(|| std::io::Error::other("CTR position overflow"))?,
+                )
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
         }
         self.position += actual as u64;
         Ok(actual)

@@ -350,8 +350,6 @@ pub fn patch_packages(
             &new_hash,
             new_size,
             options.required_system_version,
-            hactool,
-            prod_keys,
             keys,
             temp.path(),
             cancel,
@@ -365,8 +363,6 @@ pub fn patch_packages(
                 &new_hash,
                 new_size,
                 options.required_system_version,
-                hactool,
-                prod_keys,
                 keys,
                 temp.path(),
                 cancel,
@@ -381,8 +377,6 @@ pub fn patch_packages(
             &new_hash,
             new_size,
             options.required_system_version,
-            hactool,
-            prod_keys,
             keys,
             temp.path(),
             cancel,
@@ -1734,8 +1728,6 @@ fn patch_one_cnmt(
     new_hash: &[u8; 32],
     new_size: u64,
     required_system_version: Option<u64>,
-    hactool: &Path,
-    prod_keys: &Path,
     keys: &KeySet,
     temp_root: &Path,
     cancel: &AtomicBool,
@@ -1761,7 +1753,6 @@ fn patch_one_cnmt(
         new_cnmt[row + 0x20..row + 0x30].copy_from_slice(&new_hash[..16]);
         new_cnmt[row + 0x30..row + 0x36].copy_from_slice(&new_size.to_le_bytes()[..6]);
     }
-    let title_key = title_key_for_nca(&meta_path, keys)?;
     let out_dir = temp_root.join(format!(
         "patched_meta_{}_{}",
         meta.source, meta.info.title_id
@@ -1772,9 +1763,6 @@ fn patch_one_cnmt(
         &meta.info.raw,
         &new_cnmt,
         keys,
-        hactool,
-        prod_keys,
-        title_key.as_ref().map(|k| k.as_slice()),
         &out_dir,
         cancel,
     )

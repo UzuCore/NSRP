@@ -129,21 +129,26 @@ fn verified_card_tier(logical_bytes: u64) -> Option<(u64, u8)> {
 struct VerifiedHeaderPreset {
     package_id: u64,
     initial_data_hash: [u8; 32],
+    kek_index: u8,
 }
 
-/// Only the two independently compared public header fields may differ.
-/// Changing the IV, KEK, or encrypted GameCard_Info remains unsupported.
+/// Independently compared public header fields and byte-sized KEK index may
+/// differ. Changing the IV or encrypted GameCard_Info remains unsupported.
 fn verified_header_preset(bytes: &[u8]) -> Option<VerifiedHeaderPreset> {
     if is_default_game_info(bytes) {
         return Some(VerifiedHeaderPreset {
             package_id: PACKAGE_ID,
             initial_data_hash: INITIAL_DATA_HASH,
+            kek_index: 0,
         });
     }
     let mut fields = preset_fields(bytes)?;
     let mut default = preset_fields(GAME_INFO_PRESET)?;
     let package_key = ("XCI_Header".to_owned(), "PackageID".to_owned());
     let hash_key = ("XCI_Header".to_owned(), "InitialDataHash".to_owned());
+    let kek_key = ("XCI_Header".to_owned(), "KEKIndex".to_owned());
+    let kek_index: u8 = fields.remove(&kek_key)?.parse().ok()?;
+    default.remove(&kek_key)?;
     let package = fields.remove(&package_key)?;
     let hash = fields.remove(&hash_key)?;
     default.remove(&package_key)?;
@@ -167,6 +172,7 @@ fn verified_header_preset(bytes: &[u8]) -> Option<VerifiedHeaderPreset> {
     Some(VerifiedHeaderPreset {
         package_id,
         initial_data_hash,
+        kek_index,
     })
 }
 
@@ -805,6 +811,7 @@ where
     header[0x100..0x104].copy_from_slice(b"HEAD");
     header[0x104..0x108].copy_from_slice(&secure_sector.to_le_bytes());
     header[0x108..0x10c].fill(0xff);
+    header[0x10c] = preset.kek_index;
     header[0x10d] = card_size_code;
     header[0x110..0x118].copy_from_slice(&preset.package_id.to_le_bytes());
     header[0x118..0x11c].copy_from_slice(&last_sector.to_le_bytes());
@@ -1530,7 +1537,7 @@ mod tests {
         }
         // Changed cryptographic fields and empty leaves are still not
         // promoted merely because hacbuild wrote a file.
-        assert!(!supports_virtual_sources(
+        assert!(supports_virtual_sources(
             &entries,
             default.replace("KEKIndex=0", "KEKIndex=255").as_bytes()
         )?);
@@ -1546,11 +1553,60 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires independent Stage268 hacbuild preset references"]
+    fn stage376_kek_index_matches_independent_hacbuild() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage268_preset_reference");
+        let default = std::str::from_utf8(GAME_INFO_PRESET)?;
+        let data = (0..=255u8).chain(0..=255u8).chain([1]).collect::<Vec<_>>();
+        let name = "00000000000000000000000000000001.nca";
+        let temp = tempfile::tempdir()?;
+        let work = temp.path().join("work");
+        for part in ["update", "normal", "secure"] {
+            fs::create_dir_all(work.join(part))?;
+        }
+        let source = work.join("secure").join(name);
+        fs::write(&source, &data)?;
+        let sources = [XciSource {
+            name: name.into(),
+            path: source.clone(),
+            offset: 0,
+            length: data.len() as u64,
+        }];
+        let entries = [(name.to_owned(), data.len() as u64)];
+        let cancel = AtomicBool::new(false);
+        for (case, kek) in [("kek1", 1), ("kek255", 255)] {
+            let preset = default.replace("KEKIndex=0", &format!("KEKIndex={kek}"));
+            let reference = fs::read(root.join(format!("{case}.xci")))?;
+            assert_eq!(reference[0x10c], kek);
+            let staged = temp.path().join(format!("{case}-staged.xci"));
+            let direct = temp.path().join(format!("{case}-direct.xci"));
+            let streamed = temp.path().join(format!("{case}-virtual.xci"));
+            build_verified_xci(&staged, &work, preset.as_bytes(), &cancel)?;
+            build_default_xci_from_sources(&direct, &sources, preset.as_bytes(), &cancel)?;
+            build_default_xci_from_virtual_sources(
+                &streamed,
+                &entries,
+                preset.as_bytes(),
+                &cancel,
+                |_, out| {
+                    out.write_all(&data)?;
+                    Ok(())
+                },
+            )?;
+            for p in [staged, direct, streamed] {
+                assert_eq!(fs::read(p)?[0x100..], reference[0x100..]);
+            }
+            println!("STAGE376_KEK case={case} exact_paths=3");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn stage184_preset_rejects_unverified_or_malformed_fields() -> Result<()> {
         let default = std::str::from_utf8(GAME_INFO_PRESET)?;
         let entries = vec![("test.nca".to_owned(), 513)];
         for (from, to) in [
-            ("KEKIndex=0", "KEKIndex=1"),
+            ("KEKIndex=0", "KEKIndex=256"),
             ("6A-6C-CA-77", "01-02-03-04"),
             ("Version=4778801821143285351", "Version=0"),
             ("10492310773436918493", "18446744073709551616"),

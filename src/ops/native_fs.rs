@@ -3,14 +3,17 @@
 //! This module interprets NCA FS headers, PFS0 and Switch RomFS directly.
 //! Verified BKTR Program overlays and metadata-only Manual updates are
 //! supported, including bounded streaming NCZ-compressed Manual source NCAs. Unknown
-//! BKTR, sparse, compressed or skip-layer-hash storage variants are rejected
+//! BKTR, sparse, compressed or combined skip-layer-hash storage variants are rejected
 //! in favor of the established external-tool fallback, never guessed.
 
 use crate::disk_space::ensure_disk_space;
 use crate::{
     formats::{
         bktr::collect_relocations_from_reader,
-        nca::{NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, decrypt_header, derive_section_key},
+        nca::{
+            NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, decrypt_header, derive_section_key,
+            read_extraction_header,
+        },
         ncz_stream::decompress_ncz_region_to_nca,
         pfs0::Pfs0Index,
     },
@@ -20,8 +23,8 @@ use crate::{
         native_bktr::BktrVirtualReader,
         native_compressed::{CompressedBktrReader, validate_standalone_compressed_layout},
         native_meta::{
-            SectionReader, partitionfs_integrity_required, supports_xts_partition,
-            supports_xts_romfs, verify_partitionfs_hashes,
+            SectionReader, partitionfs_integrity_required, skip_hash_romfs_prefix,
+            supports_xts_partition, supports_xts_romfs, verify_partitionfs_hashes,
         },
         native_repack::{IvfcLevel, ivfc_levels, verify_ivfc, verify_ivfc_reader},
     },
@@ -197,7 +200,7 @@ fn unpack_nca_region_selected(
     file.seek(SeekFrom::Start(nca_base))?;
     let mut header = [0u8; NCA_XTS_HEADER_SIZE];
     file.read_exact(&mut header)?;
-    let info = decrypt_header(&header, keys)?;
+    let info = read_extraction_header(&header, keys)?;
     info.validate_region_size(nca_size)?;
     ensure!(!info.sections.is_empty(), "NCA has no filesystem sections");
     // Refuse unsupported mixed sections *before* extracting any files.
@@ -222,7 +225,8 @@ fn unpack_nca_region_selected(
                 && fs[4] == section.encryption_type
                 && matches!((fs[2], fs[3]), (0, 3) | (1, 2)))
                 || supports_xts_partition(fs, section)
-                || supports_xts_romfs(fs, section),
+                || supports_xts_romfs(fs, section)
+                || skip_hash_romfs_prefix(fs, section).is_some(),
             "NCA has a filesystem section requiring legacy fallback"
         );
         let hash_at = 0x280 + section.index * 32;
@@ -245,15 +249,18 @@ fn unpack_nca_region_selected(
             continue;
         }
         let crypt_type = fs_header[4];
-        // Encryption type 5/6 and BKTR require a layer-aware reader.
-        // The plain AES-CTR reader must NEVER be used for those sections.
+        // Type 5 uses an explicitly validated clear-prefix CTR reader.
+        // Type 6 and other BKTR variants remain outside standalone scope.
         ensure!(
             (matches!(crypt_type, 1 | 3) && crypt_type == section.encryption_type)
                 || supports_xts_partition(fs_header, section)
-                || supports_xts_romfs(fs_header, section),
+                || supports_xts_romfs(fs_header, section)
+                || skip_hash_romfs_prefix(fs_header, section).is_some(),
             "NCA filesystem encryption requires legacy fallback"
         );
-        let mut reader = if crypt_type == 2 && supports_xts_romfs(fs_header, section) {
+        let mut reader = if crypt_type == 5 {
+            SectionReader::new_skip_hash_romfs(&mut file, nca_base, section, &info, keys)?
+        } else if crypt_type == 2 && supports_xts_romfs(fs_header, section) {
             SectionReader::new_xts_romfs(&mut file, nca_base, section, &info, keys)?
         } else if crypt_type == 2 {
             SectionReader::new_verified_xts_partition(
@@ -343,10 +350,13 @@ pub fn unpack_patched_nca(
         base_romfs,
         &base_info.decrypted_header[base_hash_at..base_hash_at + 32],
     )?;
-    ensure!(
-        base_fs[0x178..0x1a0].iter().all(|b| *b == 0),
-        "Compressed base storage requires explicit BKTR composition support"
-    );
+    // The indirect layer references the original raw (decrypted physical)
+    // storage, before the IVFC and CompressionStorage layers. A compressed
+    // base is therefore valid when its own geometry is qualified and the
+    // completed overlay's full physical IVFC hierarchy verifies.
+    // Reference: Atmosphere-libs NcaFileSystemDriver::
+    // OpenIndirectableStorageAsOriginal/CreateStorageByRawStorage.
+    let compressed_base = base_fs[0x178..0x1a0].iter().any(|&b| b != 0);
     let mut has_patch_section = false;
     for section in &patch_info.sections {
         ensure!(
@@ -413,6 +423,15 @@ pub fn unpack_patched_nca(
                 base_path, patch_path, base_romfs, section, fs, base_key, patch_key,
             )?;
             let virtual_size = reader.virtual_size();
+            if compressed_base {
+                ensure!(
+                    fs[0xc8..0xe8].iter().any(|&b| b != 0),
+                    "Compressed base BKTR overlay requires authenticated IVFC"
+                );
+                verify_ivfc_reader(&mut reader, fs, virtual_size, cancel)
+                    .context("Compressed base BKTR overlay physical IVFC")?;
+            }
+
             // All workers decode the same BKTR mappings. Parse and validate
             // them once, then give each worker independent source handles.
             let reader_template = reader.shared_template(base_path, patch_path)?;
@@ -766,6 +785,10 @@ fn extract_section<R: Read + Seek>(
     let files = match (fs_type, hash_type) {
         (0, 3) => {
             if fs_header[0x178..0x1a0].iter().any(|&b| b != 0) {
+                if fs_header[0xc8..0xe8].iter().any(|&b| b != 0) {
+                    verify_ivfc_reader(reader, fs_header, logical_size, cancel)
+                        .context("Compressed RomFS physical IVFC")?;
+                }
                 let mut compressed =
                     CompressedBktrReader::open_standalone(reader, fs_header, logical_size)?;
                 let size = compressed.logical_size();
@@ -2026,6 +2049,76 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent Stage336 type-5 IVFC fixture; no retail data"]
+    fn stage365_skip_layer_romfs_independent_bytes_and_corruption() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa");
+        let reference = root.join("stage336_skip_hash_reference");
+        let keys = KeySet::load(&reference.join("synthetic.keys"), None)?;
+        let source = reference.join("romfs.nca");
+        let original = fs::read(&source)?;
+        let info = decrypt_header(&original, &keys)?;
+        let sec = &info.sections[0];
+        let fs_header = &info.decrypted_header[0x400..0x600];
+        let prefix =
+            skip_hash_romfs_prefix(fs_header, sec).context("type 5 fixture unsupported")?;
+        let decoded = fs::read(root.join("stage311_ivfc_reference/section.bin"))?;
+        let mut cursor = std::io::Cursor::new(&original);
+        let mut reader = SectionReader::new_skip_hash_romfs(&mut cursor, 0, sec, &info, &keys)?;
+        for (offset, len) in [
+            (0, 31),
+            (prefix - 17, 39),
+            (prefix + 7, 117),
+            (sec.size - 19, 19),
+        ] {
+            reader.seek(SeekFrom::Start(offset))?;
+            let mut b = vec![0; len];
+            reader.read_exact(&mut b)?;
+            assert_eq!(b, decoded[offset as usize..offset as usize + len]);
+        }
+        let cancel = AtomicBool::new(false);
+        let tmp = tempfile::tempdir()?;
+        let out = tmp.path().join("good");
+        assert_eq!(
+            unpack_nca_selected(&source, &out, &keys, &cancel, true, false)?.romfs_files,
+            4
+        );
+        let ref_dir = root.join("stage311_ivfc_reference/ctr_libhac");
+        for name in ["a.txt", "empty.bin", "nested/b.bin", "nested/short.txt"] {
+            assert_eq!(
+                fs::read(out.join("romfs").join(name))?,
+                fs::read(ref_dir.join(name))?
+            );
+        }
+        for (i, offset) in [sec.offset, sec.offset + prefix + 9, sec.offset + prefix - 1]
+            .into_iter()
+            .enumerate()
+        {
+            let mut bad = original.clone();
+            bad[offset as usize] ^= 1;
+            let bad_path = tmp.path().join(format!("bad-{i}.nca"));
+            let dest = tmp.path().join(format!("rejected-{i}"));
+            fs::write(&bad_path, &bad)?;
+            assert!(unpack_nca_selected(&bad_path, &dest, &keys, &cancel, true, false).is_err());
+            assert!(!dest.exists());
+        }
+        // Type-5 PartitionFS is not in this qualification.
+        assert!(
+            unpack_nca_selected(
+                &reference.join("pfs.nca"),
+                &tmp.path().join("unsupported"),
+                &keys,
+                &cancel,
+                true,
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(source)?, original);
+        println!("STAGE365_SKIP_HASH clear_encrypted_boundary=4 extracted=4 corruption_rejected=3");
         Ok(())
     }
 

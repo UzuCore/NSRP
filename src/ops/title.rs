@@ -254,17 +254,7 @@ pub fn patch_title(
     cnmt_data[row..row + 0x20].copy_from_slice(&new_hash);
     cnmt_data[row + 0x20..row + 0x30].copy_from_slice(new_id);
     cnmt_data[row + 0x30..row + 0x36].copy_from_slice(&new_size.to_le_bytes()[..6]);
-    let new_meta = patch_cnmt_nca(
-        &meta_path,
-        &base.raw,
-        &cnmt_data,
-        keys,
-        hactool,
-        prod_keys,
-        None,
-        temp.path(),
-        cancel,
-    )?;
+    let new_meta = patch_cnmt_nca(&meta_path, &base.raw, &cnmt_data, keys, temp.path(), cancel)?;
     progress(0.64);
 
     // Keep the private normalized snapshot, but stream its unchanged

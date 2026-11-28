@@ -55,9 +55,6 @@ fn stage130_standard_metadata_edit_and_integrity_without_helpers() -> Result<()>
         &old,
         &replacement,
         &keys,
-        &temp.path().join("no-tools/hactool.exe"),
-        &temp.path().join("unused.keys"),
-        None,
         temp.path(),
         &cancel,
     )?;
@@ -105,6 +102,70 @@ fn stage130_standard_metadata_edit_and_integrity_without_helpers() -> Result<()>
         .is_err()
     );
     assert!(!rejected.exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires independently generated Stage334 metadata references"]
+fn stage367_clear_header_edit_and_legacy_xor_corruption() -> Result<()> {
+    use crate::ops::native_meta::read_cnmt_from_nca_bytes;
+    let root = std::env::current_dir()?.join("_qa/stage334_metadata_edit_reference");
+    let keys = KeySet::load(&root.join("synthetic.keys"), Some(&root.join("title.keys")))?;
+    let old = fs::read(root.join("old.cnmt"))?;
+    let requested = fs::read(root.join("requested.cnmt"))?;
+    let expected = fs::read(root.join("expected.cnmt"))?;
+    let cancel = AtomicBool::new(false);
+    let temp = tempfile::tempdir()?;
+    let clear = root.join("plain_clear_header.nca");
+    let original = fs::read(&clear)?;
+    assert_eq!(read_cnmt_from_nca_bytes(&original, &keys)?, old);
+    let dest = temp.path().join("edited-clear.nca");
+    assert!(crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+        &clear, &old, &requested, &dest, &keys, &cancel
+    )?);
+    let mut expected_file = fs::read(root.join("plain.expected.nca"))?;
+    nca_xts_transform(
+        &mut expected_file[..NCA_XTS_HEADER_SIZE],
+        keys.prod_key("header_key").unwrap(),
+        false,
+    )?;
+    assert_eq!(fs::read(&dest)?, expected_file);
+    assert_eq!(read_cnmt_from_nca_bytes(&expected_file, &keys)?, expected);
+    let mut header_bad = original.clone();
+    header_bad[0x408] ^= 1;
+    assert!(read_cnmt_from_nca_bytes(&header_bad, &keys).is_err());
+
+    // Reproduce the old external plaintext/XOR writer without calling an
+    // external process: use the exact payload offset in the independent
+    // plain reference. It did not rebuild CNMT or filesystem hash layers,
+    // and even applying CTR-style XOR to XTS ciphertext is incorrect.
+    let at = original
+        .windows(old.len())
+        .position(|x| x == old)
+        .context("Missing independent payload offset")?;
+    for case in ["plain", "ctr", "xts", "managed_ctr"] {
+        let source = root.join(format!("{case}.nca"));
+        let original = fs::read(&source)?;
+        let mut legacy = original.clone();
+        for i in 0..old.len() {
+            legacy[at + i] ^= old[i] ^ requested[i];
+        }
+        assert!(
+            read_cnmt_from_nca_bytes(&legacy, &keys).is_err(),
+            "Old unchecked XOR output was accepted: {case}"
+        );
+        let out = temp.path().join(format!("native-{case}.nca"));
+        assert!(crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+            &source, &old, &requested, &out, &keys, &cancel
+        )?);
+        assert_eq!(
+            fs::read(out)?,
+            fs::read(root.join(format!("{case}.expected.nca")))?
+        );
+        assert_eq!(fs::read(source)?, original);
+        println!("STAGE367_EDIT case={case} native_exact=true legacy_xor_rejected=true");
+    }
+    println!("STAGE367_CLEAR_HEADER exact=true corrupt_rejected=true");
     Ok(())
 }
 

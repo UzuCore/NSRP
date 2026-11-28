@@ -43,7 +43,7 @@ history/QA in the parent workspace is **not** part of the GitHub source.
 | Ordinary Program extraction | Selective RomFS/ExeFS reader in `native_fs.rs`; bounded standalone CompressionStorage with matching FS header digest; verified XTS PartitionFS reads | LibHac for unsupported sparse, indirect, crypto and metadata storage |
 | BKTR Program extraction | Native-first at every base size; ExeFS-only skips unrelated base RomFS; verified overlays and supported compressed storage; per-reader mapping and physical-cursor hints; exact leaf counts and contiguous relocation bounds | LibHac for unsupported variants, including unverified compressed-base composition; large-ROM performance equivalence pending |
 | Control metadata and RomFS | Native NCA region reader | LibHac for unsupported sections |
-| CNMT payload edits | Standard SHA256 PartitionFS in native_cnmt_edit.rs; select unique CNMT across standard sections, verify selected hierarchy and exact payload, preserve other sections byte-identically | LibHac for unrecognized layouts, not for a failed integrity check on a supported layout |
+| CNMT payload edits | Standard SHA256 PartitionFS in native_cnmt_edit.rs; select unique CNMT across standard sections, verify selected hierarchy and exact payload, preserve other sections byte-identically | No external edit fallback; unqualified layouts fail without publishing a modified archive |
 | Default XCI packaging | Native direct or virtual streaming; verified nonempty .bin/.dat auxiliary files including secure with an NCA, system .tik/.cert/.bin/.dat; empty logo, verified public `PackageID` and `InitialDataHash` overrides, physical leaf-sector and complete child-index hash readback; exact preflight | hacbuild for unverified presets and historical layouts, only in explicit legacy-xci-builder profiles |
 
 Stage 350 retires hactool from all build profiles and runtime launches.
@@ -233,3 +233,36 @@ unqualified custom presets. Standard CNMT edit accepts independently
 verified plain, CTR, XTS and rights-managed CTR layouts, preserving the
 original rights and storage geometry. No arbitrary Sparse/Indirect or
 skip-layer-hash support is claimed without matching reference outputs.
+
+## Stage 351-380: metadata edit integrity and narrower compatibility gaps
+
+The external plaintext/XOR CNMT editor has been retired. It did not
+rebuild the affected digest hierarchy. Four independent standard metadata
+fixtures demonstrate exact native edit output and rejection of the previous
+XOR result. Authenticated clear NCA3 headers are supported for extraction
+and same-size CNMT edits; header representation is preserved. Unknown edit
+layouts fail rather than publishing unverified data.
+
+Standalone type-5 RomFS uses a separately validated clear hash prefix
+and encrypted data layer. The full IVFC hierarchy is checked before file
+extraction. Independent synthetic bytes qualify this bounded path; the
+pinned LibHac binary did not process this reference. Arbitrary type-6,
+SparseStorage and combined unknown extensions remain outside this scope.
+The format investigation used Atmosphere-libs revision
+75c688910baf76c0f5e62a3a7fe90bc0dc7f70a1; the requested pinned LibHac
+source revision remained unavailable.
+
+XCI KEKIndex accepts an explicit byte value, with independent hacbuild
+references at 1 and 255 matching all three native output paths. Other
+unqualified preset changes and out-of-scope layouts retain the optional
+legacy builder.
+
+Two paired real-package comparisons now qualify CTR-EX indexes whose
+root includes the indirect metadata extent when every suffix mapping
+is equivalent to ordinary section CTR. The validated suffix is removed
+from the patch payload map. The bounded compressed layer permits only
+its declared data/index extent plus exact 16 KiB end alignment, and
+compressed-base overlays verify the full physical IVFC before extraction.
+Both real pairs matched LibHac by relative path and SHA256 (500 RomFS
+files, 10 ExeFS files). This qualifies those observed layouts, not all
+possible storage compositions.

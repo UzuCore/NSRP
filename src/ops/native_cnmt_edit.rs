@@ -6,7 +6,9 @@
 use crate::{
     crypto::{nca_ctr_xcrypt_range, nca_xts_transform},
     formats::{
-        nca::{NCA_XTS_HEADER_SIZE, decrypt_header, derive_section_key, derive_xts_section_key},
+        nca::{
+            NCA_XTS_HEADER_SIZE, derive_section_key, derive_xts_section_key, read_extraction_header,
+        },
         pfs0::Pfs0Index,
     },
     keys::KeySet,
@@ -79,7 +81,7 @@ pub(crate) fn try_repack_standard_cnmt(
         bytes.len() as u64 == size,
         "Metadata source changed during reading"
     );
-    let Ok(info) = decrypt_header(&bytes, keys) else {
+    let Ok(info) = read_extraction_header(&bytes, keys) else {
         return Ok(false);
     };
     if info.content_type != 1
@@ -291,12 +293,16 @@ pub(crate) fn try_repack_standard_cnmt(
     let mut header = info.decrypted_header;
     header[fs_at..fs_at + 0x200].copy_from_slice(&fs);
     header[hash_at..hash_at + 32].copy_from_slice(&Sha256::digest(&fs));
-    nca_xts_transform(
-        &mut header,
-        keys.prod_key("header_key")
-            .context("Metadata header key unavailable")?,
-        true,
-    )?;
+    // Preserve the representation of the source header. A plaintext
+    // inspection fixture does not become an encrypted archive implicitly.
+    if bytes.get(0x200..0x204) != Some(b"NCA3") {
+        nca_xts_transform(
+            &mut header,
+            keys.prod_key("header_key")
+                .context("Metadata header key unavailable")?,
+            true,
+        )?;
+    }
     bytes[..NCA_XTS_HEADER_SIZE].copy_from_slice(&header);
     ensure!(
         read_cnmt_from_nca_bytes_with_cancel(&bytes, keys, Some(cancel))? == replacement,

@@ -213,6 +213,316 @@ fn stage341_real_sample_native_metadata_control_and_edit_matrix() -> Result<()> 
 }
 
 #[test]
+#[ignore = "authorized local sample header diagnostic; no output game"]
+fn stage351_program_layout_inventory() -> Result<()> {
+    use crate::formats::nca::decrypt_header;
+    let root =
+        PathBuf::from(std::env::var_os("NSRP_STAGE89_SAMPLE_ROOT").context("Missing sample root")?);
+    let prod =
+        PathBuf::from(std::env::var_os("NSRP_STAGE89_PROD_KEYS").context("Missing key path")?);
+    let keys = KeySet::load_with_local_title_keys(&prod)?;
+    let cancel = AtomicBool::new(false);
+    let mut samples = Vec::new();
+    for item in walkdir::WalkDir::new(root).follow_links(false) {
+        let item = item?;
+        if item.file_type().is_file()
+            && item
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "nsp" | "nsz" | "xci" | "xcz"
+                    )
+                })
+        {
+            samples.push((item.metadata()?.len(), item.path().to_path_buf()));
+        }
+    }
+    samples.sort_by_key(|x| x.0);
+    let mut programs = 0;
+    for (sample_index, (bytes, path)) in samples.iter().enumerate() {
+        let guard = crate::atomic_file::open_stable_input(path)?;
+        let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+        let entries = crate::ops::container::list_entries(path, true)?;
+        let mut reader = File::open(path)?;
+        for (idx, e) in entries
+            .iter()
+            .filter(|e| is_cnmt_container_entry(&e.name))
+            .enumerate()
+        {
+            let info = read_cnmt_from_container_entry(path, e, &keys, &cancel)?;
+            for (content_index, c) in info
+                .contents
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.content_type == 1)
+            {
+                let name = format!("{}.nca", c.nca_id);
+                let Some(entry) = resolve_content_entry(&entries, &name) else {
+                    println!(
+                        "PROGRAM_MISSING sample={sample_index} meta={idx} content={content_index}"
+                    );
+                    continue;
+                };
+                let mut header = [0u8; NCA_XTS_HEADER_SIZE];
+                reader.seek(std::io::SeekFrom::Start(entry.offset))?;
+                reader.read_exact(&mut header)?;
+                let nca = decrypt_header(&header, &keys)?;
+                programs += 1;
+                println!(
+                    "PROGRAM sample={sample_index} package_bytes={bytes} meta={idx} content={content_index} type={:?} size={} sections={} rights={}",
+                    info.meta_type,
+                    c.size,
+                    nca.sections.len(),
+                    nca.rights_id.iter().any(|&b| b != 0)
+                );
+                for sec in &nca.sections {
+                    let fs =
+                        &nca.decrypted_header[0x400 + sec.index * 0x200..0x600 + sec.index * 0x200];
+                    println!(
+                        "SECTION index={} fs={} hash={} crypt={} metadata_type={} indirect={} sparse={} compression={} metadata_hash={} other={} extent={}",
+                        sec.index,
+                        fs[2],
+                        fs[3],
+                        fs[4],
+                        fs[5],
+                        fs[0x100..0x140].iter().any(|&b| b != 0),
+                        fs[0x148..0x178].iter().any(|&b| b != 0),
+                        fs[0x178..0x1a0].iter().any(|&b| b != 0),
+                        fs[0x1a0..0x1d0].iter().any(|&b| b != 0),
+                        fs[0x1d0..].iter().any(|&b| b != 0),
+                        sec.size
+                    );
+                    if fs[0x178..0x1a0].iter().any(|&b| b != 0) {
+                        let levels = u32::from_le_bytes(fs[0x14..0x18].try_into()?);
+                        if (2..=7).contains(&levels) {
+                            let at = 0x18 + (levels as usize - 2) * 0x18;
+                            let off = u64::from_le_bytes(fs[at..at + 8].try_into()?);
+                            let len = u64::from_le_bytes(fs[at + 8..at + 16].try_into()?);
+                            let table = u64::from_le_bytes(fs[0x178..0x180].try_into()?);
+                            let table_size = u64::from_le_bytes(fs[0x180..0x188].try_into()?);
+                            println!(
+                                "COMPRESS_GEOMETRY level_offset={off} level_len={len} level_end={} table_offset={table} table_size={table_size} section_size={}",
+                                off + len,
+                                sec.size
+                            );
+                        }
+                    }
+                    if sec.encryption_type == 4 {
+                        println!(
+                            "PATCH_GEOMETRY reloc_offset={} reloc_size={} enc_offset={} enc_size={}",
+                            u64::from_le_bytes(fs[0x100..0x108].try_into()?),
+                            u64::from_le_bytes(fs[0x108..0x110].try_into()?),
+                            u64::from_le_bytes(fs[0x120..0x128].try_into()?),
+                            u64::from_le_bytes(fs[0x128..0x130].try_into()?)
+                        );
+                    }
+                }
+            }
+        }
+        crate::atomic_file::check_stable_input(path, &guard, &stamp)?;
+    }
+    ensure!(programs > 0, "No Programs found");
+    println!(
+        "STAGE351_INVENTORY samples={} programs={programs}",
+        samples.len()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "authorized local samples; native and independent LibHac pair comparison"]
+fn stage362_real_paired_program_reference() -> Result<()> {
+    use crate::ops::{
+        native_fs::{unpack_nca_selected, unpack_patched_nca},
+        ncz_integrity::{expected_ncas, materialize_entry_verified},
+    };
+    use std::{
+        collections::BTreeMap,
+        process::{Command, Stdio},
+        time::Instant,
+    };
+    fn digest_tree(dir: &Path) -> Result<BTreeMap<PathBuf, [u8; 32]>> {
+        let mut result = BTreeMap::new();
+        ensure!(dir.is_dir(), "Missing extracted tree");
+        for e in walkdir::WalkDir::new(dir).follow_links(false) {
+            let e = e?;
+            ensure!(!e.file_type().is_symlink(), "Unexpected reference symlink");
+            if e.file_type().is_file() {
+                let mut f = File::open(e.path())?;
+                let mut digest = Sha256::new();
+                std::io::copy(&mut f, &mut digest)?;
+                result.insert(
+                    e.path().strip_prefix(dir)?.to_path_buf(),
+                    digest.finalize().into(),
+                );
+            }
+        }
+        ensure!(!result.is_empty(), "Empty extracted tree");
+        Ok(result)
+    }
+    let root =
+        PathBuf::from(std::env::var_os("NSRP_STAGE89_SAMPLE_ROOT").context("Missing sample root")?);
+    let prod = PathBuf::from(
+        std::env::var_os("NSRP_STAGE89_PROD_KEYS").context("Missing runtime key path")?,
+    );
+    let helper = std::env::current_dir()?.join("bin/hactoolnet.exe");
+    let cancel = AtomicBool::new(false);
+    let mut samples = Vec::new();
+    for item in walkdir::WalkDir::new(root).follow_links(false) {
+        let item = item?;
+        if item.file_type().is_file()
+            && item
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("nsz"))
+            && item.metadata()?.len() < 512 * 1024 * 1024
+        {
+            samples.push((item.metadata()?.len(), item.path().to_path_buf()));
+        }
+    }
+    samples.sort_by_key(|x| x.0);
+    // Smaller uncompressed base first, then compressed base + patch.
+    samples.reverse();
+    let mut pairs = 0;
+    let mut matched = 0;
+    let mut errors = 0;
+    for (bytes, path) in samples {
+        let guard = crate::atomic_file::open_stable_input(&path)?;
+        let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+        let entries = crate::ops::container::list_entries(&path, true)?;
+        let keys = KeySet::load_with_local_title_keys(&prod)?;
+        let infos = entries
+            .iter()
+            .filter(|e| is_cnmt_container_entry(&e.name))
+            .map(|e| read_cnmt_from_container_entry(&path, e, &keys, &cancel))
+            .collect::<Result<Vec<_>>>()?;
+        let expected = expected_ncas(&infos)?;
+        for base in infos
+            .iter()
+            .filter(|i| i.meta_type == ContentMetaType::Base)
+        {
+            let update = infos
+                .iter()
+                .filter(|i| {
+                    i.meta_type == ContentMetaType::Update
+                        && base_title_id(&i.title_id).ok() == base_title_id(&base.title_id).ok()
+                })
+                .max_by_key(|i| i.version);
+            let Some(update) = update else {
+                continue;
+            };
+            let Some(b) = base.contents.iter().find(|c| c.content_type == 1) else {
+                continue;
+            };
+            let Some(u) = update.contents.iter().find(|c| c.content_type == 1) else {
+                continue;
+            };
+            if b.size > 1024 * 1024 * 1024 || u.size > 512 * 1024 * 1024 {
+                continue;
+            }
+            let temp = tempfile::tempdir()?;
+            let base_path = temp.path().join("base.nca");
+            let patch_path = temp.path().join("patch.nca");
+            for (c, target) in [(b, &base_path), (u, &patch_path)] {
+                let name = format!("{}.nca", c.nca_id);
+                let e = resolve_content_entry(&entries, &name).context("Program entry absent")?;
+                materialize_entry_verified(
+                    &path,
+                    e,
+                    target,
+                    expected.get(&name.to_ascii_lowercase()),
+                    Some(&keys),
+                    &cancel,
+                )?;
+            }
+            pairs += 1;
+            println!(
+                "PAIR_START sample_bytes={bytes} base_bytes={} patch_bytes={}",
+                b.size, u.size
+            );
+            let native_base = temp.path().join("base-native");
+            let base_result =
+                unpack_nca_selected(&base_path, &native_base, &keys, &cancel, true, true);
+            match base_result {
+                Ok(s) => println!(
+                    "BASE_NATIVE sample_bytes={bytes} romfs={} pfs={}",
+                    s.romfs_files, s.pfs0_files
+                ),
+                Err(e) => println!("BASE_NATIVE_FAILED sample_bytes={bytes} error={e:#}"),
+            }
+            let native = temp.path().join("native");
+            let start = Instant::now();
+            let result =
+                unpack_patched_nca(&patch_path, &base_path, &native, &keys, &cancel, true, true);
+            let native_ms = start.elapsed().as_millis();
+            if let Err(e) = result {
+                println!("PAIR_NATIVE_FAILED sample_bytes={bytes} error={e:#}");
+                errors += 1;
+                continue;
+            }
+            let reference = temp.path().join("reference");
+            fs::create_dir_all(&reference)?;
+            let profile = temp.path().join("profile");
+            fs::create_dir_all(&profile)?;
+            let start = Instant::now();
+            let status = Command::new(&helper)
+                .arg("-k")
+                .arg(&prod)
+                .arg("--disablekeywarns")
+                .arg("--enablehash")
+                .arg("-t")
+                .arg("nca")
+                .arg("--basenca")
+                .arg(&base_path)
+                .arg("--romfsdir")
+                .arg(reference.join("romfs"))
+                .arg("--exefsdir")
+                .arg(reference.join("exefs"))
+                .arg(&patch_path)
+                .current_dir(temp.path())
+                .env("HOME", &profile)
+                .env("USERPROFILE", &profile)
+                .env("APPDATA", &profile)
+                .env("LOCALAPPDATA", &profile)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            let ref_ms = start.elapsed().as_millis();
+            if !status.success() {
+                println!("PAIR_REFERENCE_FAILED sample_bytes={bytes} status={status}");
+                errors += 1;
+                continue;
+            }
+            let a = digest_tree(&native.join("romfs"))?;
+            let b = digest_tree(&reference.join("romfs"))?;
+            let x = digest_tree(&native.join("exefs"))?;
+            let y = digest_tree(&reference.join("exefs"))?;
+            let exact = a == b && x == y;
+            println!(
+                "PAIR_COMPARE sample_bytes={bytes} romfs_native={} romfs_ref={} exefs_native={} exefs_ref={} exact={exact} native_ms={native_ms} libhac_ms={ref_ms}",
+                a.len(),
+                b.len(),
+                x.len(),
+                y.len()
+            );
+            if exact {
+                matched += 1;
+            } else {
+                errors += 1;
+            }
+        }
+        crate::atomic_file::check_stable_input(&path, &guard, &stamp)?;
+    }
+    println!("STAGE362_PAIR_MATRIX pairs={pairs} matched={matched} errors={errors}");
+    ensure!(pairs > 0, "No bounded Base/Update pairs found");
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires authorized local samples; outputs remain private and temporary"]
 fn stage343_real_native_small_package_workflows() -> Result<()> {
     use crate::ops::{
@@ -337,7 +647,10 @@ fn stage343_real_native_small_package_workflows() -> Result<()> {
                             Err(_) => failures += 1,
                         }
                         if program_checked + program_failed == 0 {
-                            for info in &infos {
+                            for info in infos
+                                .iter()
+                                .filter(|i| i.meta_type == ContentMetaType::Base)
+                            {
                                 let Some(c) = info.contents.iter().find(|c| {
                                     c.content_type == 1 && c.size > 0 && c.size <= 512 * 1024 * 1024
                                 }) else {
@@ -399,11 +712,13 @@ fn stage324_retired_hactool_locator_uses_only_libhac() -> Result<()> {
     let cancel = AtomicBool::new(false);
     let out = temp.path().join("meta");
     let result = parse_cnmt_nca_file(&source, "fixture.cnmt.nca", &out, &retired, &prod, &cancel);
-    if cfg!(feature = "legacy-hactoolnet") {
-        assert_eq!(result?.raw, fs::read(reference.join("old.cnmt"))?);
-    } else {
-        assert!(result.is_err());
-    }
+    // Stage366 qualifies the clear NCA3 metadata natively in both
+    // profiles. The compatibility locator itself still respects the flag.
+    assert_eq!(result?.raw, fs::read(reference.join("old.cnmt"))?);
+    assert_eq!(
+        crate::process::nca_compatibility_tool(&retired).is_ok(),
+        cfg!(feature = "legacy-hactoolnet")
+    );
     assert_eq!(fs::read(retired)?, b"retired helper must never execute");
     println!(
         "STAGE324_HELPER_LOCATOR libhac_enabled={} retired_unchanged=true",

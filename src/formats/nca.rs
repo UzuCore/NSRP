@@ -99,6 +99,43 @@ pub fn decrypt_header(encrypted_header: &[u8], keys: &KeySet) -> Result<NcaInfo>
         bail!("NCA magic mismatch");
     }
 
+    parse_decrypted_header(header)
+}
+
+/// Explicit read-only compatibility for already decrypted NCA3 headers.
+/// Do not broaden the general encrypted-header reader: normalization and
+/// repacking callers must know which header representation they received.
+/// A clear header is accepted only when every present filesystem descriptor
+/// has a matching nonzero digest and the declared extents are bounded.
+pub(crate) fn read_extraction_header(data: &[u8], keys: &KeySet) -> Result<NcaInfo> {
+    if data.get(0x200..0x204) != Some(b"NCA3") {
+        return decrypt_header(data, keys);
+    }
+    ensure!(
+        data.len() >= NCA_XTS_HEADER_SIZE,
+        "Clear NCA3 header truncated"
+    );
+    let info = parse_decrypted_header(data[..NCA_XTS_HEADER_SIZE].to_vec())?;
+    ensure!(!info.sections.is_empty(), "Clear NCA3 has no sections");
+    let declared = u64::from_le_bytes(info.decrypted_header[0x208..0x210].try_into()?);
+    ensure!(
+        declared >= NCA_XTS_HEADER_SIZE as u64,
+        "Clear NCA3 size missing"
+    );
+    for section in &info.sections {
+        let fs_at = 0x400 + section.index * 0x200;
+        let hash_at = 0x280 + section.index * 32;
+        let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
+        ensure!(
+            u16::from_le_bytes(fs[..2].try_into()?) == 2
+                && info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
+            "Clear NCA3 filesystem header digest mismatch"
+        );
+    }
+    Ok(info)
+}
+
+fn parse_decrypted_header(header: Vec<u8>) -> Result<NcaInfo> {
     let content_type = header[0x205];
     let key_area_index = header[0x207];
     let key_generation = header[0x206].max(header[0x220]);

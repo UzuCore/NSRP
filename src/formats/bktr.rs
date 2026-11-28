@@ -538,34 +538,70 @@ pub fn collect_from_reader<R: Read + Seek>(
     // BucketTree stores its entries in physical, ascending order. Sorting
     // untrusted records can hide swapped or damaged encryption leaves and
     // select the wrong CTR-EX generation for a patched physical span.
-    let entries = parse_entry_storage(&entry_storage, entry_count, bktr_offset)?;
-    if entries.first().map(|entry| entry.offset) != Some(0) {
-        bail!("BKTR 첫 entry가 0에서 시작하지 않습니다");
+    // The complete CTR-EX data storage can include the indirect table.
+    // Its upper bound is then aes_ctr_ex_offset, not indirect_offset
+    // (Atmosphere-libs CreateAesCtrExStorage, and real legacy samples).
+    // Retain the historically verified payload-only tree representation.
+    let declared_root = root.iter().any(|&b| b != 0);
+    let crypto_end = if declared_root {
+        let end = LittleEndian::read_u64(&root[8..16]);
+        ensure!(
+            end == bktr_offset || end == enc_tree_offset,
+            "BKTR crypto root end {end} does not match payload {bktr_offset} or encrypted data {enc_tree_offset}"
+        );
+        end
+    } else {
+        bktr_offset
+    };
+    let mut entries = parse_entry_storage(&entry_storage, entry_count, crypto_end)?;
+    ensure!(
+        entries.first().map(|entry| entry.offset) == Some(0),
+        "BKTR first entry is not zero"
+    );
+    ensure!(
+        entries
+            .windows(2)
+            .all(|pair| pair[0].offset < pair[1].offset),
+        "BKTR crypto entries are not increasing"
+    );
+    if declared_root {
+        let sets = entry_set_count(entry_count)?;
+        ensure!(
+            LittleEndian::read_u32(&root[0..4]) == 0
+                && LittleEndian::read_u32(&root[4..8]) as usize == sets,
+            "BKTR crypto root does not match physical leaf range"
+        );
+        validate_declared_root_offsets(&root, sets, |i| {
+            entries[i * entry_count_per_node()].offset
+        })?;
+    }
+    if crypto_end > bktr_offset {
+        // The separate indirect-table reader uses normal CTR. Verify
+        // that every CTR-EX mapping spanning that metadata is exactly
+        // equivalent before discarding the non-payload suffix.
+        let generation =
+            LittleEndian::read_u32(&fs_header[FS_COUNTER_OFFSET..FS_COUNTER_OFFSET + 4]);
+        for (i, e) in entries.iter().enumerate() {
+            let end = entries.get(i + 1).map_or(crypto_end, |next| next.offset);
+            if e.offset < crypto_end && end > bktr_offset {
+                ensure!(
+                    e.encrypted && e.generation == generation,
+                    "BKTR indirect metadata crypto differs from normal CTR"
+                );
+            }
+        }
+        entries.retain(|e| e.offset < bktr_offset || (bktr_offset == 0 && e.offset == 0));
     }
     if bktr_offset == 0 {
         ensure!(
             entries.len() == 1 && entries[0].offset == 0,
             "BKTR empty physical patch requires one zero-offset crypto entry"
         );
-    } else if entries.iter().any(|entry| entry.offset >= bktr_offset) {
-        bail!("BKTR entry가 데이터 영역 밖을 가리킵니다");
-    }
-    for pair in entries.windows(2) {
-        if pair[0].offset >= pair[1].offset {
-            bail!("BKTR entry offset이 증가하지 않습니다");
-        }
-    }
-    if root.iter().any(|&b| b != 0) {
-        let sets = entry_set_count(entry_count)?;
+    } else {
         ensure!(
-            LittleEndian::read_u32(&root[0..4]) == 0
-                && LittleEndian::read_u32(&root[4..8]) as usize == sets
-                && LittleEndian::read_u64(&root[8..16]) == bktr_offset,
-            "BKTR crypto root does not match physical leaf range"
+            entries.iter().all(|entry| entry.offset < bktr_offset),
+            "BKTR entry outside payload"
         );
-        validate_declared_root_offsets(&root, sets, |i| {
-            entries[i * entry_count_per_node()].offset
-        })?;
     }
 
     let secure_value =
@@ -649,7 +685,7 @@ fn parse_entry_storage(
         if declared {
             ensure!(
                 leaf_end > previous_end && leaf_end <= physical_end,
-                "BKTR crypto leaf end exceeds physical bounds"
+                "BKTR crypto leaf end {leaf_end} exceeds physical bounds {physical_end}"
             );
         }
         let entry_base = set_offset + NODE_HEADER_SIZE;
@@ -850,6 +886,51 @@ mod tests {
         );
         let ctr = aes_ctr_ex_counter(0x11223344, 0xaabbccdd);
         assert_eq!(&ctr[..8], &[0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd]);
+        Ok(())
+    }
+
+    #[test]
+    fn stage360_crypto_index_may_cover_normal_ctr_indirect_metadata() -> Result<()> {
+        use std::io::Cursor;
+        let mut fs = tree_header(0x4000, 0x8000, 0xc000, 0x8000);
+        fs[PATCH_ENC_HEADER..PATCH_ENC_HEADER + 4].copy_from_slice(b"BKTR");
+        fs[PATCH_ENC_HEADER + 4..PATCH_ENC_HEADER + 8].copy_from_slice(&1u32.to_le_bytes());
+        fs[PATCH_ENC_HEADER + 8..PATCH_ENC_HEADER + 12].copy_from_slice(&2u32.to_le_bytes());
+        fs[FS_COUNTER_OFFSET..FS_COUNTER_OFFSET + 4].copy_from_slice(&9u32.to_le_bytes());
+        let mut clear = vec![0u8; 0x14000];
+        let root = 0xc000;
+        let leaf = 0x10000;
+        clear[root + 4..root + 8].copy_from_slice(&1u32.to_le_bytes());
+        clear[root + 8..root + 16].copy_from_slice(&0xc000u64.to_le_bytes());
+        clear[leaf + 4..leaf + 8].copy_from_slice(&2u32.to_le_bytes());
+        clear[leaf + 8..leaf + 16].copy_from_slice(&0xc000u64.to_le_bytes());
+        clear[leaf + 0x1c..leaf + 0x20].copy_from_slice(&7u32.to_le_bytes());
+        clear[leaf + 0x20..leaf + 0x28].copy_from_slice(&0x4000u64.to_le_bytes());
+        clear[leaf + 0x2c..leaf + 0x30].copy_from_slice(&9u32.to_le_bytes());
+        let key = [0x5a; 16];
+        let parse = |mut data: Vec<u8>| {
+            nca_ctr_xcrypt_range(
+                &mut data[root..],
+                &key,
+                &normal_section_counter(&fs),
+                root as u64,
+            )?;
+            collect_from_reader(&mut Cursor::new(data), 0, 0x14000, 0, 0x14000, &fs, &key)
+        };
+        let parsed = parse(clear.clone())?;
+        assert_eq!(parsed.bktr_offset, 0x4000);
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].generation, 7);
+        let mut wrong_generation = clear.clone();
+        wrong_generation[leaf + 0x2c..leaf + 0x30].copy_from_slice(&8u32.to_le_bytes());
+        assert!(parse(wrong_generation).is_err());
+        let mut clear_metadata = clear.clone();
+        clear_metadata[leaf + 0x28] = 1;
+        assert!(parse(clear_metadata).is_err());
+        let mut bad_end = clear;
+        bad_end[root + 8..root + 16].copy_from_slice(&0xd000u64.to_le_bytes());
+        bad_end[leaf + 8..leaf + 16].copy_from_slice(&0xd000u64.to_le_bytes());
+        assert!(parse(bad_end).is_err());
         Ok(())
     }
 

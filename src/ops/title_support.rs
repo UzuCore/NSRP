@@ -1,14 +1,13 @@
-use crate::{ops::container::ContainerEntry, process::run_tool};
+use crate::ops::container::ContainerEntry;
 use anyhow::{Context, Result, bail};
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsString,
     fs::{self, File},
     io::{BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
 };
 
 const NACP_TITLE_AREA_SIZE: usize = 0x3000;
@@ -222,14 +221,15 @@ pub(crate) fn find_cnmt_content_row(data: &[u8], nca_id: &str) -> Option<usize> 
     None
 }
 
+/// The retired plaintext/XOR fallback could write an unchanged hash tree
+/// around modified metadata (and used a CTR operation on XTS ciphertext).
+/// Publish only a native edit whose source integrity and output readback
+/// are verified. Unknown edit geometries fail before publication.
 pub(crate) fn patch_cnmt_nca(
     encrypted_path: &Path,
     old_cnmt: &[u8],
     new_cnmt: &[u8],
     keys: &crate::keys::KeySet,
-    hactool: &Path,
-    prod_keys: &Path,
-    title_key: Option<&[u8]>,
     temp_dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
@@ -247,97 +247,7 @@ pub(crate) fn patch_cnmt_nca(
     )? {
         return Ok(output);
     }
-    let helper = crate::process::nca_compatibility_tool(hactool)
-        .context("Unsupported native metadata edit layout; LibHac fallback unavailable")?;
-    let helper_stage = tempfile::Builder::new()
-        .prefix("nsrp_meta_tool_")
-        .tempdir_in(temp_dir)?;
-    let plain_path = helper_stage.path().join("cnmt_plain.nca");
-    let mut args = vec![
-        OsString::from("-k"),
-        prod_keys.as_os_str().to_owned(),
-        OsString::from("--disablekeywarns"),
-        OsString::from("-t"),
-        OsString::from("nca"),
-        OsString::from("--plaintext"),
-        plain_path.as_os_str().to_owned(),
-    ];
-    if let Some(key) = title_key {
-        args.extend([
-            OsString::from("--titlekey"),
-            OsString::from(hex::encode(key)),
-        ]);
-    }
-    args.push(encrypted_path.as_os_str().to_owned());
-    let net = run_tool(&helper, args, Some(helper_stage.path()), cancel)?;
-    if !net.success() || !plain_path.is_file() {
-        bail!("LibHac failed to extract CNMT plaintext");
-    }
-    // Metadata NCAs are small. A malformed helper output must not allocate
-    // arbitrary memory or be confused with the selected source metadata.
-    const MAX_META_BYTES: u64 = 64 * 1024 * 1024;
-    let source_len = fs::metadata(encrypted_path)?.len();
-    if source_len > MAX_META_BYTES || fs::metadata(&plain_path)?.len() != source_len {
-        bail!("CNMT plaintext size does not match bounded source");
-    }
-    let plain = fs::read(&plain_path)?;
-    let abs = find_cnmt_payload_offset(&plain).context("CNMT payload not found")?;
-    if abs + old_cnmt.len() > plain.len() {
-        bail!("CNMT payload out of range");
-    }
-    if plain[abs..abs + old_cnmt.len()] != *old_cnmt {
-        bail!("CNMT plaintext does not match the selected metadata");
-    }
-    let mut encrypted = fs::read(encrypted_path)?;
-    if abs + old_cnmt.len() > encrypted.len() {
-        bail!("encrypted CNMT NCA out of range");
-    }
-    for i in 0..old_cnmt.len() {
-        encrypted[abs + i] ^= old_cnmt[i] ^ new_cnmt[i];
-    }
-    if cancel.load(Ordering::Relaxed) {
-        bail!("operation cancelled");
-    }
-    let mut staged = tempfile::NamedTempFile::new_in(temp_dir)?;
-    staged.write_all(&encrypted)?;
-    staged.as_file_mut().sync_all()?;
-    staged
-        .persist_noclobber(&output)
-        .map_err(|error| error.error)?;
-    Ok(output)
-}
-
-pub(crate) fn find_cnmt_payload_offset(data: &[u8]) -> Option<usize> {
-    let pfs0 = data.windows(4).position(|w| w == b"PFS0")?;
-    if pfs0 + 16 > data.len() {
-        return None;
-    }
-    let count = u32::from_le_bytes(data[pfs0 + 4..pfs0 + 8].try_into().ok()?) as usize;
-    let string_size = u32::from_le_bytes(data[pfs0 + 8..pfs0 + 12].try_into().ok()?) as usize;
-    let entries = pfs0 + 16;
-    let strings = entries.checked_add(count.checked_mul(24)?)?;
-    let data_start = strings.checked_add(string_size)?;
-    if data_start > data.len() {
-        return None;
-    }
-    for i in 0..count {
-        let row = entries + i * 24;
-        if row + 24 > data.len() {
-            return None;
-        }
-        let offset = u64::from_le_bytes(data[row..row + 8].try_into().ok()?) as usize;
-        let name_off = u32::from_le_bytes(data[row + 16..row + 20].try_into().ok()?) as usize;
-        let name_start = strings.checked_add(name_off)?;
-        if name_start >= data_start {
-            return None;
-        }
-        let end = data[name_start..data_start].iter().position(|&b| b == 0)? + name_start;
-        let name = std::str::from_utf8(&data[name_start..end]).ok()?;
-        if name.ends_with(".cnmt") {
-            return data_start.checked_add(offset);
-        }
-    }
-    None
+    bail!("Unsupported verified CNMT edit layout; no modified metadata published")
 }
 
 pub(crate) fn materialize_entry(

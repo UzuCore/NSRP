@@ -184,10 +184,21 @@ fn validate_compressed_bktr_layout_inner(
     let level_at = 0x18 + (levels as usize - 2) * 0x18;
     let data_offset = read_u64(fs, level_at)?;
     let physical_data_size = read_u64(fs, level_at + 8)?;
+    let data_end = data_offset
+        .checked_add(physical_data_size)
+        .context("compressed data-layer end overflow")?;
+    // Real compressed NCAs can pad the declared IVFC data end up to the
+    // next 16 KiB media-storage boundary. The padding is not part of the
+    // compression index or the logical image. Require a declared digest
+    // for the newly admitted geometry; preserve exact-size fixtures.
+    let aligned_end = data_end.checked_add(0x3fff).map(|n| n & !0x3fff);
     ensure!(
-        data_offset.checked_add(physical_data_size) == Some(physical_virtual_size),
-        "compressed data-level range mismatch"
+        data_end == physical_virtual_size
+            || (fs[0xc8..0xe8].iter().any(|&b| b != 0)
+                && aligned_end == Some(physical_virtual_size)),
+        "compressed data-level range mismatch: data_end={data_end} storage={physical_virtual_size}"
     );
+
     let index_offset = read_u64(fs, 0x178)?;
     let index_size = read_u64(fs, 0x180)?;
     let entry_count = read_u32(fs, 0x190)? as usize;
@@ -731,6 +742,24 @@ mod tests {
         bytes[0x6038] = 3;
         bytes[0x603c..0x6040].copy_from_slice(&5i32.to_le_bytes());
         (fs, bytes)
+    }
+
+    #[test]
+    fn stage361_aligned_padding_does_not_expand_compression_index() -> Result<()> {
+        let (mut fs, raw) = synthetic();
+        // The physical extent in the old fixture is 0xa000; the aligned
+        // extent is 0xc000. Only the declared index is read, never padding.
+        fs[0xc8..0xe8].fill(0x45);
+        let mut padded = raw.clone();
+        padded.resize(0xc000, 0);
+        let mut reader = CompressedBktrReader::open(Cursor::new(padded), &fs, 0xc000)?;
+        let mut actual = Vec::new();
+        reader.read_to_end(&mut actual)?;
+        assert_eq!(actual, b"helloABCD");
+        assert!(validate_compressed_bktr_layout(&fs, 0xc200).is_err());
+        fs[0xc8..0xe8].fill(0);
+        assert!(validate_compressed_bktr_layout(&fs, 0xc000).is_err());
+        Ok(())
     }
 
     #[test]
