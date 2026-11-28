@@ -44,7 +44,7 @@ history/QA in the parent workspace is **not** part of the GitHub source.
 | BKTR Program extraction | Native-first at every base size; ExeFS-only skips unrelated base RomFS; verified overlays and supported compressed storage; per-reader mapping hints | LibHac for unsupported variants, including unverified compressed-base composition; large-ROM performance equivalence pending |
 | Control metadata and RomFS | Native NCA region reader | hactool / LibHac for unsupported sections |
 | CNMT payload edits | Standard SHA256 PartitionFS in native_cnmt_edit.rs; select unique CNMT across standard sections, verify selected hierarchy and exact payload, preserve other sections byte-identically | hactool / LibHac for unrecognized layouts, not for a failed integrity check on a supported layout |
-| Default XCI packaging | Native direct or virtual streaming, including one to three secure NCAs; default-preset update/normal/secure/logo layouts and sector-padded short-entry hashes; exact preflight | hacbuild only in profiles with legacy-xci-builder |
+| Default XCI packaging | Native direct or virtual streaming, including one to three secure NCAs; default-preset update/normal/secure/logo layouts, sector-padded short-entry hashes, full child-index root hashes verified on readback; exact preflight | hacbuild only in profiles with legacy-xci-builder |
 
 The default compatibility build retains all three helpers. The two-tool QA
 profile (--no-default-features --features legacy-nca-tools) excludes hacbuild.

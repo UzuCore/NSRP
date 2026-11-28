@@ -53,7 +53,12 @@ still needs measurements before a native-only production release.
 Stage 151-180 expands the default-preset native XCI builder to populated
 update/normal partitions and a nonempty logo partition. Independently
 generated synthetic reference cards also establish 0x200-byte hashes for
-short entries. The generic HFS0/NCZ writer retains its own hash policy.
+short entries. Native XCI root entries cover the entire bounded child HFS0
+header; the generated root and child header digests are verified on readback.
+Some hacbuild references cover only a prefix. The comparison validates both
+declared digests before excluding only the corresponding root hash metadata
+and unsigned signature filler; layout and payload bytes must match exactly.
+The generic HFS0/NCZ writer retains its own hash policy.
 Standalone compressed RomFS uses the bounded mapping reader only with the
 supported geometry; multiple standard metadata sections are accepted only
 when exactly one contains CNMT. These are fixture-verified improvements,

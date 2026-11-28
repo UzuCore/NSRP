@@ -447,6 +447,61 @@ fn copy_file_verified(
     Ok(())
 }
 
+fn hash_region<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    length: u64,
+    cancel: &AtomicBool,
+) -> Result<[u8; 32]> {
+    reader.seek(SeekFrom::Start(start))?;
+    let mut remaining = length;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    while remaining != 0 {
+        ensure!(
+            !cancel.load(Ordering::Relaxed),
+            "XCI verification cancelled"
+        );
+        let count = remaining.min(buffer.len() as u64) as usize;
+        reader.read_exact(&mut buffer[..count])?;
+        hash.update(&buffer[..count]);
+        remaining -= count as u64;
+    }
+    Ok(hash.finalize().into())
+}
+
+/// Root entries describe HFS0 containers, not individual NCA files. Cover
+/// the entire bounded child index, even when it exceeds the first sector.
+fn finish_partition_hashes(output: &mut File, end: u64, cancel: &AtomicBool) -> Result<()> {
+    let root = Hfs0Index::parse_at(output, ROOT_OFFSET, end)?;
+    ensure!(
+        root.data_start == ROOT_OFFSET + ROOT_HASH_SIZE,
+        "Unexpected XCI root index length"
+    );
+    for (i, partition) in root.entries.iter().enumerate() {
+        let start = root
+            .data_start
+            .checked_add(partition.offset)
+            .context("XCI partition overflow")?;
+        let child = Hfs0Index::parse_partition_at(output, start, partition.size, end)?;
+        let length = child
+            .data_start
+            .checked_sub(start)
+            .context("XCI child index underflow")?;
+        ensure!(
+            length >= 0x200 && length.is_multiple_of(0x200),
+            "Invalid XCI partition index size"
+        );
+        let digest = hash_region(output, start, length, cancel)?;
+        let record = ROOT_OFFSET + 16 + i as u64 * 64;
+        output.seek(SeekFrom::Start(record + 20))?;
+        output.write_all(&u32::try_from(length)?.to_le_bytes())?;
+        output.seek(SeekFrom::Start(record + 32))?;
+        output.write_all(&digest)?;
+    }
+    Ok(())
+}
+
 /// Build inside an exclusively owned staging file, *not* at a user path.
 /// The common XCI publisher validates its secure HFS0 and atomically commits.
 pub(crate) fn build_default_xci(
@@ -614,6 +669,7 @@ where
         "Invalid secure XCI sector alignment"
     );
 
+    finish_partition_hashes(&mut output, end, cancel)?;
     output.seek(SeekFrom::Start(ROOT_OFFSET))?;
     let mut root_header = [0u8; ROOT_HASH_SIZE as usize];
     output.read_exact(&mut root_header)?;
@@ -661,12 +717,29 @@ where
         "XCI secure header offset mismatch"
     );
     let mut f = File::open(staged)?;
+    ensure!(
+        hash_region(&mut f, ROOT_OFFSET, ROOT_HASH_SIZE, cancel)? == root_hash[..],
+        "XCI root hash readback mismatch"
+    );
+    ensure!(
+        root.entries.len() == parts.len(),
+        "XCI partition count mismatch"
+    );
     for partition in &root.entries {
         let at = root
             .data_start
             .checked_add(partition.offset)
             .context("XCI partition start overflow")?;
         let index = Hfs0Index::parse_partition_at(&mut f, at, partition.size, end)?;
+        let header_length = index.data_start - at;
+        ensure!(
+            u64::from(partition.hash_target_size) == header_length,
+            "XCI partition header hash coverage mismatch"
+        );
+        ensure!(
+            hash_region(&mut f, at, header_length, cancel)? == partition.hash,
+            "XCI partition hash readback mismatch"
+        );
         let expected = parts
             .iter()
             .find(|(name, _)| name == &partition.name)
@@ -1128,6 +1201,158 @@ mod tests {
                 actual.len()
             );
         }
+        Ok(())
+    }
+
+    /// Validate both reference policies without hiding layout or payload differences.
+    fn checked_reference_bytes(mut bytes: Vec<u8>, full_coverage: bool) -> Result<Vec<u8>> {
+        let cancel = AtomicBool::new(false);
+        let size = bytes.len() as u64;
+        let mut cursor = std::io::Cursor::new(&bytes);
+        let root = Hfs0Index::parse_at(&mut cursor, ROOT_OFFSET, size)?;
+        ensure!(
+            root.data_start == ROOT_OFFSET + ROOT_HASH_SIZE,
+            "Unexpected root size"
+        );
+        ensure!(
+            hash_region(&mut cursor, ROOT_OFFSET, ROOT_HASH_SIZE, &cancel)? == bytes[0x140..0x160],
+            "Reference root digest mismatch"
+        );
+        for partition in &root.entries {
+            let start = root.data_start + partition.offset;
+            let child = Hfs0Index::parse_partition_at(&mut cursor, start, partition.size, size)?;
+            let length = u64::from(partition.hash_target_size);
+            let full = child.data_start - start;
+            ensure!(
+                length >= 0x200 && length <= full && length.is_multiple_of(0x200),
+                "Reference hash coverage invalid"
+            );
+            ensure!(
+                !full_coverage || length == full,
+                "Native child index not fully covered"
+            );
+            ensure!(
+                hash_region(&mut cursor, start, length, &cancel)? == partition.hash,
+                "Reference partition digest mismatch"
+            );
+            for entry in &child.entries {
+                let start_entry = child.data_start + entry.offset;
+                let hash_length = u64::from(entry.hash_target_size);
+                ensure!(
+                    hash_length == 0x200 && start_entry + hash_length <= start + partition.size,
+                    "Reference leaf hash extent invalid"
+                );
+                ensure!(
+                    hash_region(&mut cursor, start_entry, hash_length, &cancel)? == entry.hash,
+                    "Reference leaf digest mismatch"
+                );
+            }
+        }
+        // Mask only verified root hash metadata and the non-retail signature filler.
+        // Every other byte, including each child index and payload, must match.
+        bytes[..0x100].fill(0);
+        bytes[0x140..0x160].fill(0);
+        for i in 0..root.entries.len() {
+            let record = ROOT_OFFSET as usize + 16 + i * 64;
+            bytes[record + 20..record + 24].fill(0);
+            bytes[record + 32..record + 64].fill(0);
+        }
+        Ok(bytes)
+    }
+
+    #[test]
+    fn stage174_large_partition_index_has_full_hash_coverage() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let work = tmp.path().join("work");
+        synthetic_work(&work, 513)?;
+        for i in 4..12u8 {
+            fs::write(
+                work.join("secure").join(format!("{i:032x}.nca")),
+                vec![i; 513],
+            )?;
+        }
+        let card = tmp.path().join("card.xci");
+        build_default_xci(&card, &work, &AtomicBool::new(false))?;
+        let bytes = fs::read(card)?;
+        let mut cursor = std::io::Cursor::new(&bytes);
+        let root = Hfs0Index::parse_at(&mut cursor, ROOT_OFFSET, bytes.len() as u64)?;
+        let secure = root.entry("secure").context("Missing secure partition")?;
+        assert_eq!(secure.hash_target_size, 1536);
+        checked_reference_bytes(bytes.clone(), true)?;
+        let mut corrupted = bytes;
+        corrupted[(root.data_start + secure.offset + 1024) as usize] ^= 1;
+        assert!(checked_reference_bytes(corrupted, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires independent synthetic partition references from stages 172-174"]
+    fn stage174_partition_header_coverage_reference_matrix() -> Result<()> {
+        let dir172 = PathBuf::from(
+            std::env::var_os("NSRP_STAGE172_REFERENCE_DIR").context("Stage172 fixtures missing")?,
+        );
+        let dir173 = PathBuf::from(
+            std::env::var_os("NSRP_STAGE173_REFERENCE_DIR").context("Stage173 fixtures missing")?,
+        );
+        let dir174 = PathBuf::from(
+            std::env::var_os("NSRP_STAGE174_REFERENCE_DIR").context("Stage174 fixtures missing")?,
+        );
+        let tmp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let mut cases = Vec::new();
+        for name in ["system", "logo", "ticket"] {
+            cases.push((dir172.join(name), dir172.join(format!("{name}.xci"))));
+        }
+        for count in [
+            1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 24, 30, 32,
+        ] {
+            cases.push((
+                dir173.join(format!("work{count}")),
+                dir173.join(format!("card{count}.xci")),
+            ));
+        }
+        for name in [
+            "5-200000",
+            "5-220000",
+            "10-100000",
+            "10-110000",
+            "12-80000",
+            "12-90000",
+            "12-200000",
+            "20-100000",
+        ] {
+            cases.push((
+                dir174.join(format!("work-{name}")),
+                dir174.join(format!("{name}.xci")),
+            ));
+        }
+        for (i, (work, reference)) in cases.iter().enumerate() {
+            let card = tmp.path().join(format!("native{i}.xci"));
+            build_default_xci(&card, work, &cancel)?;
+            let actual = fs::read(&card)?;
+            let expected = fs::read(reference)?;
+            assert_eq!(actual.len(), expected.len(), "{}", reference.display());
+            let exact = actual[0x100..] == expected[0x100..];
+            let size = actual.len();
+            let normalized = checked_reference_bytes(actual, true)?;
+            let expected = checked_reference_bytes(expected, false)?;
+            if let Some(at) = (0..size).find(|&j| normalized[j] != expected[j]) {
+                bail!(
+                    "{}: unaccounted reference difference at {at:#x}: {:02x} != {:02x}",
+                    reference.display(),
+                    normalized[at],
+                    expected[at]
+                );
+            }
+            println!(
+                "STAGE174_REFERENCE case={} exact={} bytes={}",
+                reference.file_name().unwrap().to_string_lossy(),
+                exact,
+                size
+            );
+            fs::remove_file(&card)?;
+        }
+        assert_eq!(cases.len(), 31);
         Ok(())
     }
 
