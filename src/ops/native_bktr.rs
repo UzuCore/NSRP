@@ -5,13 +5,16 @@
 //! selects the appropriate AES-CTR-EX generation for physical update bytes.
 //! Unsupported layouts are rejected so the LibHac fallback remains safe.
 
-use crate::atomic_file::SourceStamp;
 use crate::formats::{
     bktr::{
         BktrRelocationEntry, BktrRelocationTable, BktrSectionInfo, aes_ctr_ex_counter,
         collect_from_reader, collect_relocations_from_reader, verify_patch_metadata_integrity,
     },
     nca::NcaSection,
+};
+use crate::{
+    atomic_file::{SourceStamp, open_stable_input},
+    ops::{native_meta::XtsSectionState, native_sparse::SparseMap},
 };
 use aes::Aes128;
 use anyhow::{Result, bail, ensure};
@@ -86,6 +89,9 @@ pub(crate) struct BktrVirtualReader {
     position: u64,
     relocation_hint: usize,
     crypto_hint: usize,
+    base_xts_key: Option<[u8; 32]>,
+    base_sparse: Option<Arc<SparseMap>>,
+    base_xts: Option<Box<XtsSectionState>>,
     base_cipher: Option<CachedCtr>,
     base_cipher_at: Option<u64>,
     patch_ciphers: HashMap<u32, CachedCtr>,
@@ -106,6 +112,8 @@ pub(crate) struct BktrReaderTemplate {
     base_section: NcaSection,
     patch_section: NcaSection,
     base_key: Option<[u8; 16]>,
+    base_xts_key: Option<[u8; 32]>,
+    base_sparse: Option<Arc<SparseMap>>,
     patch_key: [u8; 16],
     relocation: Arc<BktrRelocationTable>,
     crypto: Arc<BktrSectionInfo>,
@@ -150,6 +158,8 @@ impl BktrVirtualReader {
         base_section: NcaSection,
         patch_section: NcaSection,
         base_key: Option<[u8; 16]>,
+        base_xts_key: Option<[u8; 32]>,
+        base_sparse: Option<Arc<SparseMap>>,
         patch_key: [u8; 16],
         relocation: Arc<BktrRelocationTable>,
         crypto: Arc<BktrSectionInfo>,
@@ -177,6 +187,13 @@ impl BktrVirtualReader {
             position: 0,
             relocation_hint: 0,
             crypto_hint: 0,
+            base_xts_key,
+            base_sparse,
+            base_xts: base_xts_key
+                .as_ref()
+                .map(XtsSectionState::new)
+                .transpose()?
+                .map(Box::new),
             base_cipher,
             base_cipher_at: None,
             patch_ciphers: HashMap::new(),
@@ -202,6 +219,30 @@ impl BktrVirtualReader {
         base_key: Option<[u8; 16]>,
         patch_key: [u8; 16],
     ) -> Result<Self> {
+        Self::open_with_base_crypto(
+            base_path,
+            patch_path,
+            base_section,
+            patch_section,
+            patch_fs_header,
+            base_key,
+            None,
+            None,
+            patch_key,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_base_crypto(
+        base_path: &Path,
+        patch_path: &Path,
+        base_section: &NcaSection,
+        patch_section: &NcaSection,
+        patch_fs_header: &[u8],
+        base_key: Option<[u8; 16]>,
+        base_xts_key: Option<[u8; 32]>,
+        base_sparse: Option<Arc<SparseMap>>,
+        patch_key: [u8; 16],
+    ) -> Result<Self> {
         let started = Instant::now();
         let plain = patch_section.encryption_type == 1
             && crate::formats::bktr::plain_indirect_extent(patch_fs_header, patch_section.size)
@@ -212,24 +253,31 @@ impl BktrVirtualReader {
                 patch_section.size,
             );
         ensure!(
-            matches!(base_section.encryption_type, 1 | 3)
+            (matches!(base_section.encryption_type, 1 | 3) && base_xts_key.is_none()
+                || base_section.encryption_type == 2
+                    && base_xts_key.is_some()
+                    && base_key.is_none()
+                    && base_sparse.is_none()
+                    && base_section.size.is_multiple_of(0x200)
+                    && base_section.offset.is_multiple_of(0x200))
                 && (patch_section.encryption_type == 4 || plain || skip),
             "unsupported BKTR base/patch section crypto"
         );
         if base_section.encryption_type == 3 && base_key.is_none() {
             bail!("BKTR base crypto key unavailable");
         }
-        let base = File::open(base_path)?;
-        let mut patch = File::open(patch_path)?;
+        let base = open_stable_input(base_path)?;
+        let mut patch = open_stable_input(patch_path)?;
         let base_stamp = SourceStamp::capture(&base)?;
         let patch_stamp = SourceStamp::capture(&patch)?;
         let base_size = base_stamp.length;
         let patch_size = patch_stamp.length;
         ensure!(
-            base_section
-                .offset
-                .checked_add(base_section.size)
-                .is_some_and(|v| v <= base_size)
+            (base_sparse.is_some()
+                || base_section
+                    .offset
+                    .checked_add(base_section.size)
+                    .is_some_and(|v| v <= base_size))
                 && patch_section
                     .offset
                     .checked_add(patch_section.size)
@@ -319,6 +367,8 @@ impl BktrVirtualReader {
             base_section.clone(),
             patch_section.clone(),
             base_key,
+            base_xts_key,
+            base_sparse,
             patch_key,
             Arc::new(relocation),
             Arc::new(crypto),
@@ -348,6 +398,8 @@ impl BktrVirtualReader {
             base_section: self.base_section.clone(),
             patch_section: self.patch_section.clone(),
             base_key: self.base_key,
+            base_xts_key: self.base_xts_key,
+            base_sparse: self.base_sparse.clone(),
             patch_key: self.patch_key,
             relocation: Arc::clone(&self.relocation),
             crypto: Arc::clone(&self.crypto),
@@ -379,8 +431,8 @@ impl BktrReaderTemplate {
     }
     pub(crate) fn open(&self) -> Result<BktrVirtualReader> {
         let started = Instant::now();
-        let base = File::open(&self.base_path)?;
-        let patch = File::open(&self.patch_path)?;
+        let base = open_stable_input(&self.base_path)?;
+        let patch = open_stable_input(&self.patch_path)?;
         // Newly opened handles must still satisfy the previously validated
         // section bounds. Never share file positions across worker handles.
         ensure!(
@@ -396,6 +448,8 @@ impl BktrReaderTemplate {
             self.base_section.clone(),
             self.patch_section.clone(),
             self.base_key,
+            self.base_xts_key,
+            self.base_sparse.clone(),
             self.patch_key,
             Arc::clone(&self.relocation),
             Arc::clone(&self.crypto),
@@ -494,13 +548,31 @@ impl Read for BktrVirtualReader {
                 .checked_add(source)
                 .ok_or_else(|| io::Error::other("BKTR base physical offset overflow"))?;
             let started = self.profile.as_ref().map(|_| Instant::now());
-            read_at(
-                &mut self.base,
-                &mut self.base_reader_at,
-                absolute,
-                &mut output[..count],
-                self.always_seek,
-            )?;
+            let count = if let Some(map) = self.base_sparse.as_ref() {
+                let actual = map.read_raw(&mut self.base, 0, source, &mut output[..count])?;
+                if actual == 0 {
+                    return Err(io::Error::other("Sparse base mapping made no progress"));
+                }
+                actual
+            } else {
+                if let Some(xts) = self.base_xts.as_mut() {
+                    xts.read_at(
+                        &mut self.base,
+                        self.base_section.offset,
+                        source,
+                        &mut output[..count],
+                    )?;
+                } else {
+                    read_at(
+                        &mut self.base,
+                        &mut self.base_reader_at,
+                        absolute,
+                        &mut output[..count],
+                        self.always_seek,
+                    )?;
+                }
+                count
+            };
             if let (Some(at), Some(p)) = (started, self.profile.as_mut()) {
                 p.base_io += at.elapsed();
             }
@@ -1210,6 +1282,7 @@ mod tests {
             BktrVirtualReader::open(&base_path, &copy, &base, &patch, &fs_header, None, key)?;
         let copy_template = copy_reader.shared_template(&base_path, &copy)?;
         copy_template.validate_sources()?;
+        drop(copy_reader);
         let old_modified = fs::metadata(&copy)?.modified()?;
         File::options().write(true).open(&copy)?.set_times(
             std::fs::FileTimes::new()
@@ -1316,6 +1389,9 @@ mod tests {
             position: 0,
             relocation_hint: 0,
             crypto_hint: 0,
+            base_xts_key: None,
+            base_sparse: None,
+            base_xts: None,
             base_cipher: None,
             base_cipher_at: None,
             patch_ciphers: HashMap::new(),

@@ -1,4 +1,22 @@
-import { AboutSlint, Button, LineEdit, ListView, Palette, ScrollView, Slider, StandardListView } from "std-widgets.slint";
+import { AboutSlint, Button, LineEdit, ListView, Palette, ScrollView, StandardListView } from "std-widgets.slint";
+// Reuse Slint's bundled interaction engine; only the visual palette is local.
+import { SliderBase } from "builtin:/common/slider-base.slint";
+
+global NsrpFormPalette {
+    // The original NSRP slider assets use #0969da, independently of
+    // the user's Windows accent. Keep Fluent controls in that family.
+    out property <color> accent: #0969da;
+    out property <color> accent-hover: #1875df;
+    out property <color> accent-pressed: #0757b7;
+    out property <color> selection: #dcecff;
+    out property <color> text-selection: #cce8ff;
+    out property <color> hover: #f0f6fc;
+    out property <color> pressed: #e6eef8;
+    out property <color> rail: #a5a9ae;
+    out property <color> disabled: #c6c6c6;
+    out property <color> border: #d0d4d9;
+    out property <color> foreground: #202124;
+}
 
 component SectionLabel inherits Rectangle {
     in property <string> text;
@@ -108,18 +126,59 @@ component QtRadioButton inherits Rectangle {
     }
     TouchArea { x:0px; y:0px; width:parent.width; height:parent.height; enabled: root.enabled; clicked => { root.clicked(); } }
 }
-// Preserve the integer range and public property bindings while using
-// Slint's real Fluent slider (keyboard, pointer, accessibility, focus).
+// Fluent geometry with a stable application accent. Slint's bundled
+// SliderBase retains pointer, keyboard and focus handling; system accent
+// changes cannot recolor the track or thumb.
 component QtSlider inherits Rectangle {
     in property <float> minimum: 0;
     in property <float> maximum: 100;
     in-out property <float> value: minimum;
+    private property <bool> enabled: root.maximum > root.minimum;
+    forward-focus: base;
     background: transparent;
-    Slider {
+    accessible-role: slider;
+    accessible-enabled: root.enabled;
+    accessible-orientation: Orientation.horizontal;
+    accessible-value: root.value;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: 1;
+    accessible-action-set-value(v) => { if v.is-float() { base.set-value(Math.round(v.to-float())); } }
+    accessible-action-increment => { base.increment(); }
+    accessible-action-decrement => { base.decrement(); }
+
+    Rectangle {
+        x: 10px; y: (parent.height - 4px) / 2;
+        width: max(0px, parent.width - 20px); height: 4px;
+        border-radius: 2px;
+        background: root.enabled ? NsrpFormPalette.rail : NsrpFormPalette.disabled;
+    }
+    Rectangle {
+        x: 10px; y: (parent.height - 4px) / 2;
+        width: thumb.x; height: 4px; border-radius: 2px;
+        background: root.enabled ? NsrpFormPalette.accent : NsrpFormPalette.disabled;
+    }
+    thumb := Rectangle {
+        x: root.enabled ? clamp((parent.width - self.width) * (root.value - root.minimum) / (root.maximum - root.minimum), 0px, parent.width - self.width) : 0px;
+        y: (parent.height - self.height) / 2;
+        width: 20px; height: 20px; border-radius: 10px;
+        background: #ffffff; border-width: 1px;
+        border-color: root.enabled && (base.handle-pressed || base.has-focus) ? NsrpFormPalette.rail : NsrpFormPalette.border;
+        Rectangle {
+            width: !root.enabled ? 12px : (base.handle-pressed || base.has-focus ? 10px : (base.has-hover ? 14px : 12px));
+            height: self.width; border-radius: self.width / 2;
+            background: !root.enabled ? NsrpFormPalette.disabled : (base.handle-pressed || base.has-focus ? NsrpFormPalette.accent-pressed : (base.has-hover ? NsrpFormPalette.accent-hover : NsrpFormPalette.accent));
+            animate width, background { duration: 150ms; }
+        }
+    }
+    base := SliderBase {
         width: parent.width; height: parent.height;
         minimum: root.minimum; maximum: root.maximum; step: 1;
         value <=> root.value;
-        enabled: root.maximum > root.minimum;
+        enabled: root.enabled;
+        orientation: Orientation.horizontal;
+        handle-x: thumb.x; handle-y: thumb.y;
+        handle-width: thumb.width; handle-height: thumb.height;
     }
 }
 component LegacyLevelValue inherits Rectangle {
@@ -198,7 +257,7 @@ component LegacyButton inherits Rectangle {
     border-radius: 4px;
     border-width: 1px;
     border-color: !root.enabled ? #dedede : #c6c6c6;
-    background: !root.enabled ? #f4f4f4 : (hit.pressed ? #e6eef8 : (hit.has-hover ? #f0f6fc : #ffffff));
+    background: !root.enabled ? #f4f4f4 : (hit.pressed ? NsrpFormPalette.pressed : (hit.has-hover ? NsrpFormPalette.hover : #ffffff));
     Text {
         x: 4px; width: parent.width - 8px; height: parent.height;
         text: root.text; font-size: 12px;
@@ -244,7 +303,7 @@ component PathBox inherits Rectangle {
     callback row-selected(int);
     background: #ffffff;
     border-width: 1px;
-    border-color: #d0d4d9;
+    border-color: NsrpFormPalette.border;
     border-radius: 4px;
     ListView {
         x: 3px; y: 3px; width: parent.width - 6px; height: parent.height - 6px;
@@ -252,10 +311,10 @@ component PathBox inherits Rectangle {
             width: parent.width;
             height: 21px;
             border-radius: 3px;
-            background: index == root.current-item ? #dcecff : (row-touch.has-hover ? #f3f6f9 : #ffffff);
+            background: index == root.current-item ? NsrpFormPalette.selection : (row-touch.has-hover ? NsrpFormPalette.hover : #ffffff);
             if index == root.current-item : Rectangle {
                 x: 0px; y: 3px; width: 3px; height: parent.height - 6px;
-                border-radius: 1.5px; background: #0067c0;
+                border-radius: 1.5px; background: NsrpFormPalette.accent;
             }
             Text {
                 x: 8px; width: parent.width - 16px; height: parent.height;
@@ -278,7 +337,7 @@ component LegacyLineEdit inherits Rectangle {
     background: !root.enabled ? #f2f2f2 : (root.read-only ? #fafafa : #ffffff);
     border-radius: 4px;
     border-width: 1px;
-    border-color: root.enabled ? #d0d4d9 : #e2e2e2;
+    border-color: root.enabled ? NsrpFormPalette.border : #e2e2e2;
     clip: true;
     editor := TextInput {
         x: 8px; y: 1px; width: parent.width - 16px; height: parent.height - 3px;
@@ -286,14 +345,14 @@ component LegacyLineEdit inherits Rectangle {
         single-line: true; vertical-alignment: center;
         color: root.enabled ? #202124 : #969696;
         font-size: 12px;
-        selection-background-color: #cce4ff;
-        selection-foreground-color: #202124;
+        selection-background-color: NsrpFormPalette.text-selection;
+        selection-foreground-color: NsrpFormPalette.foreground;
     }
     Rectangle {
         x: 3px; y: parent.height - 2px; width: parent.width - 6px;
         height: editor.has-focus && root.enabled ? 2px : 1px;
         border-radius: 1px;
-        background: !root.enabled ? #dedede : (editor.has-focus ? #0067c0 : #a5a9ae);
+        background: !root.enabled ? #dedede : (editor.has-focus ? NsrpFormPalette.accent : NsrpFormPalette.rail);
     }
 }
 component LegacyRequiredVersion inherits Rectangle {
@@ -301,7 +360,7 @@ component LegacyRequiredVersion inherits Rectangle {
     in property <string> display-text;
     in property <bool> enabled;
     callback clicked();
-    background: !root.enabled ? #f2f2f2 : (hit.has-hover ? #f0f6fc : #ffffff);
+    background: !root.enabled ? #f2f2f2 : (hit.has-hover ? NsrpFormPalette.hover : #ffffff);
     border-radius: 4px; border-width: 1px;
     border-color: root.enabled ? #c6c6c6 : #dedede;
     clip: true;

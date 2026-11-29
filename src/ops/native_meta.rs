@@ -176,7 +176,10 @@ pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
             let mut reader = CompressedBktrReader::open_standalone(plaintext, fs, section.size)?;
             let size = reader.logical_size();
             if let Some(payload) = read_cnmt_payload_region(&mut reader, 0, size, true, cancel)? {
-                ensure!(found.is_none(), "Ambiguous CNMT across NCA sections");
+                crate::integrity::require_match(
+                    found.is_none(),
+                    "Ambiguous CNMT across NCA sections",
+                )?;
                 found = Some(payload);
             }
             continue;
@@ -209,7 +212,10 @@ pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
             if let Some(payload) =
                 read_cnmt_payload_region(&mut plaintext, pfs_base, pfs_size, authenticated, cancel)?
             {
-                ensure!(found.is_none(), "Ambiguous CNMT across NCA sections");
+                crate::integrity::require_match(
+                    found.is_none(),
+                    "Ambiguous CNMT across NCA sections",
+                )?;
                 found = Some(payload);
                 break;
             }
@@ -229,7 +235,12 @@ fn read_cnmt_payload_region<R: Read + Seek>(
     let pfs = match Pfs0Index::parse_reader(reader, base, size) {
         Ok(index) => index,
         Err(error) if authenticated => {
-            return Err(error).context("Authenticated PartitionFS index is invalid");
+            return Err(crate::integrity::require_match(
+                false,
+                "Authenticated PartitionFS index is invalid",
+            )
+            .unwrap_err()
+            .context(error));
         }
         Err(_) => return Ok(None),
     };
@@ -240,10 +251,10 @@ fn read_cnmt_payload_region<R: Read + Seek>(
     let Some(entry) = candidates.next() else {
         return Ok(None);
     };
-    ensure!(
+    crate::integrity::require_match(
         candidates.next().is_none(),
-        "Ambiguous CNMT payloads in PartitionFS"
-    );
+        "Ambiguous CNMT payloads in PartitionFS",
+    )?;
     ensure!(
         (0x20..=MAX_CNMT_SIZE).contains(&entry.size),
         "CNMT size is outside the accepted range"
@@ -275,10 +286,73 @@ pub(crate) struct SectionReader<'a, R: Read + Seek> {
     position: u64,
 }
 
-struct XtsSectionState {
+pub(crate) struct XtsSectionState {
     cipher: Xts128<Aes128>,
     cached_sector: Option<u64>,
     sector: [u8; 0x200],
+}
+impl XtsSectionState {
+    pub(crate) fn new(key: &[u8; 32]) -> Result<Self> {
+        Ok(Self {
+            cipher: Xts128::new(
+                Aes128::new_from_slice(&key[..16])?,
+                Aes128::new_from_slice(&key[16..])?,
+            ),
+            cached_sector: None,
+            sector: [0; 0x200],
+        })
+    }
+
+    /// Section-relative XTS reads, sharing the same partial-sector cache
+    /// and batched aligned decryption between standalone and BKTR storage.
+    pub(crate) fn read_at<R: Read + Seek>(
+        &mut self,
+        file: &mut R,
+        base: u64,
+        mut position: u64,
+        buf: &mut [u8],
+    ) -> std::io::Result<()> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let sector = position / 0x200;
+            let intra = (position % 0x200) as usize;
+            let absolute = base
+                .checked_add(sector * 0x200)
+                .ok_or_else(|| std::io::Error::other("XTS section offset overflow"))?;
+            let left = buf.len() - done;
+            let bytes = if intra == 0 && left >= 0x200 {
+                let bytes = left & !0x1ff;
+                file.seek(SeekFrom::Start(absolute))?;
+                file.read_exact(&mut buf[done..done + bytes])?;
+                self.cipher.decrypt_area(
+                    &mut buf[done..done + bytes],
+                    0x200,
+                    sector as u128,
+                    nintendo_tweak,
+                );
+                bytes
+            } else {
+                if self.cached_sector != Some(sector) {
+                    self.cached_sector = None;
+                    file.seek(SeekFrom::Start(absolute))?;
+                    file.read_exact(&mut self.sector)?;
+                    self.cipher.decrypt_area(
+                        &mut self.sector,
+                        0x200,
+                        sector as u128,
+                        nintendo_tweak,
+                    );
+                    self.cached_sector = Some(sector);
+                }
+                let bytes = left.min(0x200 - intra);
+                buf[done..done + bytes].copy_from_slice(&self.sector[intra..intra + bytes]);
+                bytes
+            };
+            done += bytes;
+            position += bytes as u64;
+        }
+        Ok(())
+    }
 }
 
 /// Independently verified scope: rights-free NCA2/NCA3, two-layer SHA256 PFS0,
@@ -476,16 +550,8 @@ impl<'a, R: Read + Seek> SectionReader<'a, R> {
             "XTS filesystem header digest mismatch",
         )?;
         let key = derive_xts_section_key_for_read(info, keys)?;
-        let cipher = Xts128::new(
-            Aes128::new_from_slice(&key[..16])?,
-            Aes128::new_from_slice(&key[16..])?,
-        );
         let mut reader = Self::new(file, nca_base, section, None);
-        reader.xts = Some(Box::new(XtsSectionState {
-            cipher,
-            cached_sector: None,
-            sector: [0; 0x200],
-        }));
+        reader.xts = Some(Box::new(XtsSectionState::new(&key)?));
         Ok(reader)
     }
 }
@@ -607,48 +673,9 @@ impl<R: Read + Seek> Read for SectionReader<'_, R> {
                 .nca_base
                 .checked_add(self.section.offset)
                 .ok_or_else(|| std::io::Error::other("XTS section offset overflow"))?;
-            let mut done = 0usize;
-            while done < count {
-                let sector = self.position / 0x200;
-                let intra = (self.position % 0x200) as usize;
-                let absolute = base
-                    .checked_add(sector * 0x200)
-                    .ok_or_else(|| std::io::Error::other("XTS sector offset overflow"))?;
-                let left = count - done;
-                if intra == 0 && left >= 0x200 {
-                    // Transform all complete sectors directly into the output
-                    // buffer with one read and one expanded key schedule.
-                    let bytes = left & !0x1ff;
-                    self.file.seek(SeekFrom::Start(absolute))?;
-                    self.file.read_exact(&mut buf[done..done + bytes])?;
-                    xts.cipher.decrypt_area(
-                        &mut buf[done..done + bytes],
-                        0x200,
-                        sector as u128,
-                        nintendo_tweak,
-                    );
-                    done += bytes;
-                    self.position += bytes as u64;
-                } else {
-                    if xts.cached_sector != Some(sector) {
-                        xts.cached_sector = None;
-                        self.file.seek(SeekFrom::Start(absolute))?;
-                        self.file.read_exact(&mut xts.sector)?;
-                        xts.cipher.decrypt_area(
-                            &mut xts.sector,
-                            0x200,
-                            sector as u128,
-                            nintendo_tweak,
-                        );
-                        xts.cached_sector = Some(sector);
-                    }
-                    let bytes = left.min(0x200 - intra);
-                    buf[done..done + bytes].copy_from_slice(&xts.sector[intra..intra + bytes]);
-                    done += bytes;
-                    self.position += bytes as u64;
-                }
-            }
-            return Ok(done);
+            xts.read_at(self.file, base, self.position, &mut buf[..count])?;
+            self.position += count as u64;
+            return Ok(count);
         }
         let nca_position = self
             .section

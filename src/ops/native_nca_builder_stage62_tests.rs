@@ -65,6 +65,89 @@ fn stage590_reference(
 }
 
 #[test]
+#[ignore = "independent XTS and sparse base plus BKTR Program fixtures"]
+fn stage668_mapped_base_bktr_rebuild_matches_libhac() -> Result<()> {
+    let root = std::env::current_dir()?.join("_qa/stage680");
+    let temp = tempfile::tempdir()?;
+    let cancel = AtomicBool::new(false);
+    for case in ["xts_base", "sparse_base"] {
+        let dir = root.join(case);
+        let prod = dir.join("synthetic.keys");
+        let keys = KeySet::load(&prod, None)?;
+        let base = dir.join("base.nca");
+        let patch = dir.join("patch.nca");
+        let original_base = fs::read(&base)?;
+        let original_patch = fs::read(&patch)?;
+        let work = temp.path().join(case);
+        fs::create_dir(&work)?;
+        let extracted = work.join("extracted");
+        let stats = crate::ops::native_fs::unpack_patched_nca(
+            &patch, &base, &extracted, &keys, &cancel, true, true,
+        )?;
+        assert_eq!((stats.romfs_files, stats.pfs0_files), (4, 3));
+        let romfs = extracted.join("romfs");
+        let exefs = extracted.join("exefs");
+        assert_eq!(
+            stage590_tree(&romfs)?,
+            stage590_tree(&dir.join("reference/section1"))?
+        );
+        fs::write(romfs.join("stage680.txt"), b"verified mapped base rebuild")?;
+        let rebuilt = work.join("rebuilt.nca");
+        let stats = repack_nca(&patch, Some(&romfs), Some(&exefs), &rebuilt, &keys, &cancel)?;
+        assert_eq!((stats.romfs_files, stats.exefs_files), (5, 3));
+        let oracle = work.join("oracle");
+        let oracle_exe = work.join("oracle-exe");
+        stage590_reference(
+            &rebuilt,
+            &prod,
+            &[("--section1dir", &oracle), ("--exefsdir", &oracle_exe)],
+            &work,
+        )?;
+        assert_eq!(stage590_tree(&oracle)?, stage590_tree(&romfs)?);
+        assert_eq!(stage590_tree(&oracle_exe)?, stage590_tree(&exefs)?);
+        // Overwrite a private copy of the entire mapped base section, not
+        // merely a byte that the patch may have replaced. Its merged IVFC
+        // must reject the altered source before extraction starts.
+        let info = decrypt_header(&original_base, &keys)?;
+        let section = info
+            .sections
+            .iter()
+            .find(|s| s.index == 1)
+            .context("base section missing")?;
+        let mut corrupted = original_base.clone();
+        let at = section.offset as usize;
+        for b in &mut corrupted[at..] {
+            *b ^= 0x5a;
+        }
+        let bad = work.join("bad-base.nca");
+        fs::write(&bad, corrupted)?;
+        let bad_output = work.join("reject");
+        assert!(
+            crate::ops::native_fs::unpack_patched_nca(
+                &patch,
+                &bad,
+                &bad_output,
+                &keys,
+                &cancel,
+                true,
+                true
+            )
+            .is_err()
+        );
+        // The ExeFS companion can precede RomFS in a private extraction
+        // tree; never mistake that partial tree for a published result.
+        assert!(!bad_output.join("romfs").exists());
+        assert_eq!(fs::read(&base)?, original_base);
+        assert_eq!(fs::read(&patch)?, original_patch);
+        println!(
+            "STAGE668 {case} extracted=7 rebuilt=8 independent_exact=true corrupt_base_rejected=true bytes={}",
+            stats.bytes
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "independent authenticated sparse metadata/Control fixtures"]
 fn stage632_sparse_metadata_control_rebuild_matches_libhac() -> Result<()> {
     let root = std::env::current_dir()?.join("_qa/stage422_sparse_extended");
@@ -623,6 +706,126 @@ fn keys() -> KeySet {
         prod,
         title: HashMap::new(),
     }
+}
+
+#[test]
+fn stage664_ambiguous_metadata_never_retries_section_zero() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("meta");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("one.cnmt"), vec![0u8; 0x40])?;
+    fs::write(dir.join("two.cnmt"), vec![1u8; 0x40])?;
+    let (mut header, section) = fake_exefs_section(&dir, temp.path())?;
+    header[0x2c..0x30].copy_from_slice(&2u32.to_le_bytes());
+    let keys = keys();
+    let nca = temp.path().join("ambiguous.cnmt.nca");
+    synthetic_nca(&nca, &keys, 1, &[(header, section)])?;
+    let error =
+        crate::ops::native_meta::read_cnmt_from_nca_bytes(&fs::read(&nca)?, &keys).unwrap_err();
+    assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+    let prod = temp.path().join("synthetic.keys");
+    let body = keys
+        .prod
+        .iter()
+        .map(|(k, v)| format!("{k} = {}\n", hex::encode(v)))
+        .collect::<String>();
+    fs::write(&prod, body)?;
+    let helper = temp.path().join("hactoolnet.exe");
+    fs::write(&helper, b"inert helper")?;
+    let output = temp.path().join("no-retry");
+    let error = crate::ops::cnmt::parse_cnmt_nca_file(
+        &nca,
+        "ambiguous.cnmt.nca",
+        &output,
+        &helper,
+        &prod,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(crate::integrity::is_mismatch(&error));
+    assert!(!output.exists());
+    Ok(())
+}
+
+#[test]
+fn stage675_batched_hash_io_matches_independent_per_block_reference() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let bytes = (0..(2 * COPY_BUFFER + 773))
+        .map(|i| ((i * 17 + i / 4096) % 251) as u8)
+        .collect::<Vec<_>>();
+    let path = temp.path().join("input.bin");
+    fs::write(&path, &bytes)?;
+    for (block, pad) in [
+        (512, false),
+        (4096, true),
+        (65536, true),
+        (1024 * 1024, false),
+    ] {
+        let count = bytes.len().div_ceil(block);
+        let at = aligned((count * 32) as u64, SECTOR)?;
+        let expected = bytes
+            .chunks(block)
+            .flat_map(|chunk| {
+                if pad && chunk.len() != block {
+                    let mut padded = vec![0; block];
+                    padded[..chunk.len()].copy_from_slice(chunk);
+                    Sha256::digest(padded).to_vec()
+                } else {
+                    Sha256::digest(chunk).to_vec()
+                }
+            })
+            .collect::<Vec<_>>();
+        let output = temp.path().join(format!("out-{block}-{pad}"));
+        let mut dst = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&output)?;
+        dst.set_len(at + bytes.len() as u64)?;
+        let mut src = File::open(&path)?;
+        let digest = hash_layer_batches(
+            &mut dst,
+            Some(&mut src),
+            at,
+            bytes.len() as u64,
+            block,
+            0,
+            pad,
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(digest.as_slice(), Sha256::digest(&expected).as_slice());
+        dst.flush()?;
+        let raw = fs::read(&output)?;
+        assert_eq!(&raw[..expected.len()], &expected);
+        assert!(raw[expected.len()..at as usize].iter().all(|b| *b == 0));
+        assert_eq!(&raw[at as usize..], &bytes);
+        // The existing-layer path must yield the same table without copying.
+        let digest = hash_layer_batches(
+            &mut dst,
+            None,
+            at,
+            bytes.len() as u64,
+            block,
+            0,
+            pad,
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(digest.as_slice(), Sha256::digest(&expected).as_slice());
+        assert!(
+            hash_layer_batches(
+                &mut dst,
+                None,
+                at,
+                bytes.len() as u64,
+                block,
+                0,
+                pad,
+                &AtomicBool::new(true)
+            )
+            .is_err()
+        );
+    }
+    Ok(())
 }
 
 #[test]

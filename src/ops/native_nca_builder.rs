@@ -188,8 +188,72 @@ fn stream_copy<R: Read, W: Write>(
     Ok(())
 }
 
+/// Copy and hash a data layer in bounded sequential windows. An existing
+/// child level is read from the staged section; a new data image is copied
+/// and hashed in the same pass. IVFC pads the final block, PFS0 does not.
+#[allow(clippy::too_many_arguments)]
+fn hash_layer_batches(
+    output: &mut File,
+    mut source: Option<&mut File>,
+    child_start: u64,
+    child_size: u64,
+    block: usize,
+    parent_start: u64,
+    pad_final: bool,
+    cancel: &AtomicBool,
+) -> Result<[u8; 32]> {
+    ensure!(
+        block.is_power_of_two() && (0x200..=COPY_BUFFER).contains(&block),
+        "Unsupported hash layer block size"
+    );
+    let count = child_size.div_ceil(block as u64);
+    let per_batch = (COPY_BUFFER / block).max(1) as u64;
+    let capacity = count.min(per_batch) as usize;
+    let mut data = vec![0u8; capacity * block];
+    let mut hashes = vec![0u8; capacity * 32];
+    let mut digest = Sha256::new();
+    let mut index = 0u64;
+    while index < count {
+        check(cancel)?;
+        let blocks = (count - index).min(per_batch) as usize;
+        let padded = blocks * block;
+        let relative = index * block as u64;
+        let n = (child_size - relative).min(padded as u64) as usize;
+        let at = child_start
+            .checked_add(relative)
+            .context("Hash layer data position overflow")?;
+        if let Some(input) = source.as_mut() {
+            input.read_exact(&mut data[..n])?;
+            output.seek(SeekFrom::Start(at))?;
+            output.write_all(&data[..n])?;
+        } else {
+            output.seek(SeekFrom::Start(at))?;
+            output.read_exact(&mut data[..n])?;
+        }
+        if pad_final {
+            data[n..padded].fill(0);
+        }
+        let covered = if pad_final { padded } else { n };
+        for (i, bytes) in data[..covered].chunks(block).enumerate() {
+            check(cancel)?;
+            hashes[i * 32..i * 32 + 32].copy_from_slice(&Sha256::digest(bytes));
+        }
+        let hash_bytes = &hashes[..blocks * 32];
+        output.seek(SeekFrom::Start(
+            parent_start
+                .checked_add(index * 32)
+                .context("Hash layer parent position overflow")?,
+        ))?;
+        output.write_all(hash_bytes)?;
+        digest.update(hash_bytes);
+        index += blocks as u64;
+    }
+    Ok(digest.finalize().into())
+}
+
 fn write_ivfc_hashes(
     output: &mut File,
+    image: &mut File,
     header: &mut [u8],
     levels: &[IvfcLevel],
     cancel: &AtomicBool,
@@ -203,17 +267,17 @@ fn write_ivfc_hashes(
             count.checked_mul(32).is_some_and(|v| v <= parent_size),
             "IVFC hash overflow"
         );
-        let mut buffer = vec![0u8; block as usize];
-        for index in 0..count {
-            check(cancel)?;
-            buffer.fill(0);
-            let read_size = usize::try_from(block.min(child_size - index * block))?;
-            output.seek(SeekFrom::Start(child_start + index * block))?;
-            output.read_exact(&mut buffer[..read_size])?;
-            let hash = Sha256::digest(&buffer);
-            output.seek(SeekFrom::Start(parent_start + index * 32))?;
-            output.write_all(&hash)?;
-        }
+        let source = (child_index == levels.len() - 1).then_some(&mut *image);
+        hash_layer_batches(
+            output,
+            source,
+            child_start,
+            child_size,
+            block as usize,
+            parent_start,
+            true,
+            cancel,
+        )?;
     }
     let (start, length, _) = levels[0];
     let mut digest = Sha256::new();
@@ -274,17 +338,14 @@ fn rebuild_romfs_section(
         .create_new(true)
         .open(destination)?;
     section.set_len(total)?;
-    let last = *levels.last().context("missing RomFS image level")?;
-    section.seek(SeekFrom::Start(last.0))?;
     let mut src = File::open(image)?;
-    stream_copy(&mut src, &mut section, last.1, cancel)?;
     let mut header = original.to_vec();
     for (index, (off, len, _)) in levels.iter().enumerate() {
         let at = 0x18 + index * 0x18;
         set64(&mut header, at, *off);
         set64(&mut header, at + 8, *len);
     }
-    write_ivfc_hashes(&mut section, &mut header, &levels, cancel)?;
+    write_ivfc_hashes(&mut section, &mut src, &mut header, &levels, cancel)?;
     section.flush()?;
     Ok(header)
 }
@@ -324,31 +385,18 @@ fn rebuild_exefs_section(
         .create_new(true)
         .open(destination)?;
     output.set_len(total)?;
-    output.seek(SeekFrom::Start(pfs_start))?;
-    stream_copy(&mut File::open(image)?, &mut output, length, cancel)?;
-    let mut buffer = vec![0u8; block as usize];
-    for index in 0..length.div_ceil(u64::from(block)) {
-        check(cancel)?;
-        let take = usize::try_from((length - index * u64::from(block)).min(u64::from(block)))?;
-        buffer.fill(0);
-        output.seek(SeekFrom::Start(pfs_start + index * u64::from(block)))?;
-        output.read_exact(&mut buffer[..take])?;
-        // Unlike IVFC, SHA-256 PFS0 hashes only the remaining bytes in the
-        // final block (NCA hierarchical SHA256 has full_block=false).
-        let hash = Sha256::digest(&buffer[..take]);
-        output.seek(SeekFrom::Start(index * 32))?;
-        output.write_all(&hash)?;
-    }
-    let mut hash_table = Sha256::new();
-    let mut remaining = hash_length;
-    output.seek(SeekFrom::Start(0))?;
-    while remaining > 0 {
-        let take = usize::try_from(remaining.min(buffer.len() as u64))?;
-        output.read_exact(&mut buffer[..take])?;
-        hash_table.update(&buffer[..take]);
-        remaining -= take as u64;
-    }
-    header[0x08..0x28].copy_from_slice(&hash_table.finalize());
+    let mut src = File::open(image)?;
+    let digest = hash_layer_batches(
+        &mut output,
+        Some(&mut src),
+        pfs_start,
+        length,
+        block as usize,
+        0,
+        false,
+        cancel,
+    )?;
+    header[0x08..0x28].copy_from_slice(&digest);
     set64(&mut header, 0x30, 0);
     set64(&mut header, 0x38, hash_length);
     set64(&mut header, 0x40, pfs_start);

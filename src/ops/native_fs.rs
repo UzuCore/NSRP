@@ -391,7 +391,7 @@ fn unpack_patched_nca_impl(
     let mut base_header = [0u8; NCA_XTS_HEADER_SIZE];
     base.read_exact(&mut base_header)?;
     let base_info = read_extraction_header(&base_header, keys)?;
-    base_info.validate_region_size(base_size)?;
+    validate_region_for_read(&base_info, base_size)?;
     // Atmosphere NcaFileSystemDriver opens the original with the exact
     // patch filesystem index, not the first RomFS in the base NCA.
     let overlays = patch_info
@@ -448,27 +448,56 @@ fn unpack_patched_nca_impl(
                     [0x400 + section.index * 0x200..0x600 + section.index * 0x200];
                 section.index == overlay.index
                     && (fs[2], fs[3]) == (0, 3)
-                    && matches!(section.encryption_type, 1 | 3)
+                    && (matches!(section.encryption_type, 1 | 3) || supports_xts_romfs(fs, section))
             })
             .context("Base Program has no matching supported RomFS section")?;
         let at = 0x400 + original.index * 0x200;
         let fs = &base_info.decrypted_header[at..at + 0x200];
         let hash_at = 0x280 + original.index * 32;
-        validate_standard_storage(
-            fs,
-            original,
-            &base_info.decrypted_header[hash_at..hash_at + 32],
-        )?;
-        ensure!(
-            original
-                .offset
-                .checked_add(original.size)
-                .is_some_and(|v| v <= base_size),
-            "Base NCA RomFS exceeds the file"
-        );
+        let sparse = supports_sparse(fs, original, &base_info, base_size);
+        if !sparse {
+            validate_standard_storage(
+                fs,
+                original,
+                &base_info.decrypted_header[hash_at..hash_at + 32],
+            )?;
+            ensure!(
+                original
+                    .offset
+                    .checked_add(original.size)
+                    .is_some_and(|v| v <= base_size),
+                "Base NCA RomFS exceeds the file"
+            );
+        }
+        // Qualified mapped or XTS base data must be bound to a declared
+        // overlay IVFC. Zero-digest legacy overlays are not sufficient.
+        if sparse || original.encryption_type == 2 {
+            let pfs = &patch_info.decrypted_header
+                [0x400 + overlay.index * 0x200..0x600 + overlay.index * 0x200];
+            ensure!(
+                pfs[0xc8..0xe8].iter().any(|b| *b != 0),
+                "Mapped/XTS base requires authenticated overlay"
+            );
+        }
         // Each indirect mapping addresses decrypted physical storage before
         // IVFC/CompressionStorage; qualify its own matching base section.
-        bases.push((original, fs[0x178..0x1a0].iter().any(|&b| b != 0)));
+        let map = if sparse {
+            let key = derive_section_key(&base_info, keys)?;
+            Some(std::sync::Arc::new(
+                crate::ops::native_sparse::SparseMap::open(
+                    &mut base,
+                    0,
+                    base_size,
+                    original,
+                    &base_info,
+                    &key,
+                    Some(cancel),
+                )?,
+            ))
+        } else {
+            None
+        };
+        bases.push((original, fs[0x178..0x1a0].iter().any(|&b| b != 0), map));
     }
     for section in &patch_info.sections {
         ensure!(
@@ -518,7 +547,7 @@ fn unpack_patched_nca_impl(
     };
     let base_ctr_key = bases
         .iter()
-        .any(|(s, _)| s.encryption_type == 3)
+        .any(|(s, _, _)| s.encryption_type == 3)
         .then(|| derive_section_key(&base_info, keys))
         .transpose()?;
 
@@ -531,9 +560,9 @@ fn unpack_patched_nca_impl(
             if !want_romfs {
                 continue;
             }
-            let &(base_romfs, compressed_base) = bases
+            let (base_romfs, compressed_base, sparse_base) = bases
                 .iter()
-                .find(|(s, _)| s.index == section.index)
+                .find(|(s, _, _)| s.index == section.index)
                 .context("Missing preflighted base")?;
             let base_key = if base_romfs.encryption_type == 3 {
                 base_ctr_key
@@ -545,9 +574,26 @@ fn unpack_patched_nca_impl(
             } else {
                 "romfs".to_owned()
             });
-            let mut reader = BktrVirtualReader::open(
-                base_path, patch_path, base_romfs, section, fs, base_key, patch_key,
-            )?;
+            let mut reader = if base_romfs.encryption_type == 2 || sparse_base.is_some() {
+                let xts_key = (base_romfs.encryption_type == 2)
+                    .then(|| crate::formats::nca::derive_xts_section_key_for_read(&base_info, keys))
+                    .transpose()?;
+                BktrVirtualReader::open_with_base_crypto(
+                    base_path,
+                    patch_path,
+                    base_romfs,
+                    section,
+                    fs,
+                    base_key,
+                    xts_key,
+                    sparse_base.clone(),
+                    patch_key,
+                )?
+            } else {
+                BktrVirtualReader::open(
+                    base_path, patch_path, base_romfs, section, fs, base_key, patch_key,
+                )?
+            };
             let virtual_size = reader.virtual_size();
             // All verification and extraction workers reuse the validated
             // immutable map with independent source handles.
@@ -556,7 +602,7 @@ fn unpack_patched_nca_impl(
             // authenticate their logical IVFC too. Never publish a mapped
             // payload merely because its relocation tables parsed.
             if multiple
-                || compressed_base
+                || *compressed_base
                 || section.encryption_type != 4
                 || fs[0xc8..0xe8].iter().any(|b| *b != 0)
             {
