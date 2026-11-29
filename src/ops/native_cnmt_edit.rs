@@ -94,8 +94,10 @@ fn production_edit_is_supported(old: &[u8], new: &[u8], digest_at: usize) -> boo
     }
     let mut changed_contents = 0;
     for (before, after) in old[start..end]
-        .chunks_exact(0x38)
-        .zip(new[start..end].chunks_exact(0x38))
+        .as_chunks::<0x38>()
+        .0
+        .iter()
+        .zip(new[start..end].as_chunks::<0x38>().0.iter())
     {
         if before == after {
             continue;
