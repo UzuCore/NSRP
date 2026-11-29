@@ -227,7 +227,7 @@ fn try_repack_mapped_cnmt(
         "Compressed metadata filesystem header hash mismatch",
     )?;
     let block = u32::from_le_bytes(fs_header[0x28..0x2c].try_into()?) as usize;
-    if !block.is_power_of_two() || !(0x200..=0x100000).contains(&block) {
+    if !block.is_power_of_two() || !(0x80..=0x400000).contains(&block) {
         return Ok(false);
     }
     let ctr = (section.encryption_type == 3)
@@ -546,7 +546,10 @@ fn try_repack_ordinary_cnmt(
         if section.encryption_type != 2 {
             verify_partitionfs_hashes(&mut reader, fs, section.size, Some(cancel))?;
         }
-        let index = Pfs0Index::parse_reader(&mut reader, pfs.start as u64, pfs.len() as u64)?;
+        // The complete physical hash tree has already been verified.
+        // A canonical empty companion is valid and must survive metadata edits.
+        let index =
+            Pfs0Index::parse_verified_partition(&mut reader, pfs.start as u64, pfs.len() as u64)?;
         let count = index
             .entries
             .iter()
@@ -588,7 +591,7 @@ fn try_repack_ordinary_cnmt(
         "Metadata filesystem header integrity mismatch"
     );
     let block = u32::from_le_bytes(fs[0x28..0x2c].try_into()?) as usize;
-    if !block.is_power_of_two() || !(0x200..=0x100000).contains(&block) {
+    if !block.is_power_of_two() || !(0x80..=0x400000).contains(&block) {
         return Ok(false);
     }
     let hashes = range(&fs, 0x30, end - start)?;

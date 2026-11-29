@@ -31,7 +31,10 @@ use crate::{
             validate_compressed_bktr_layout_after_verified_patch,
             validate_standalone_compressed_layout,
         },
-        native_meta::{SectionReader, supports_xts_partition, supports_xts_romfs},
+        native_meta::{
+            SectionReader, partitionfs_integrity_required, supports_xts_partition,
+            supports_xts_romfs, verify_partitionfs_hashes,
+        },
         native_repack::{IvfcLevel, ivfc_levels, verify_ivfc_reader},
         native_romfs::build_romfs,
         native_sparse::{supports_sparse_rebuild, validate_region_for_read},
@@ -203,10 +206,53 @@ fn hash_layer_batches(
     cancel: &AtomicBool,
 ) -> Result<[u8; 32]> {
     ensure!(
-        block.is_power_of_two() && (0x200..=COPY_BUFFER).contains(&block),
+        block.is_power_of_two()
+            && if pad_final {
+                (0x200..=COPY_BUFFER).contains(&block)
+            } else {
+                (0x80..=0x400000).contains(&block)
+            },
         "Unsupported hash layer block size"
     );
     let count = child_size.div_ceil(block as u64);
+    if block > COPY_BUFFER {
+        // PFS0 hashes use the actual final-block length, unlike IVFC.
+        // Copy/hash large blocks using one reusable bounded buffer.
+        let mut data = vec![0u8; COPY_BUFFER];
+        let mut master = Sha256::new();
+        for index in 0..count {
+            check(cancel)?;
+            let relative = index * block as u64;
+            let mut left = (child_size - relative).min(block as u64);
+            output.seek(SeekFrom::Start(
+                child_start
+                    .checked_add(relative)
+                    .context("Hash layer data position overflow")?,
+            ))?;
+            let mut leaf = Sha256::new();
+            while left != 0 {
+                check(cancel)?;
+                let n = left.min(data.len() as u64) as usize;
+                if let Some(input) = source.as_mut() {
+                    input.read_exact(&mut data[..n])?;
+                    output.write_all(&data[..n])?;
+                } else {
+                    output.read_exact(&mut data[..n])?;
+                }
+                leaf.update(&data[..n]);
+                left -= n as u64;
+            }
+            let hash = leaf.finalize();
+            output.seek(SeekFrom::Start(
+                parent_start
+                    .checked_add(index * 32)
+                    .context("Hash layer parent position overflow")?,
+            ))?;
+            output.write_all(&hash)?;
+            master.update(hash);
+        }
+        return Ok(master.finalize().into());
+    }
     let per_batch = (COPY_BUFFER / block).max(1) as u64;
     let capacity = count.min(per_batch) as usize;
     let mut data = vec![0u8; capacity * block];
@@ -362,7 +408,7 @@ fn rebuild_exefs_section(
     );
     let block = u32::from_le_bytes(original[0x28..0x2c].try_into()?);
     ensure!(
-        block.is_power_of_two() && (0x200..=0x100000).contains(&block),
+        block.is_power_of_two() && (0x80..=0x400000).contains(&block),
         "unsupported ExeFS hash block"
     );
     let mut header = original.to_vec();
@@ -457,7 +503,22 @@ fn original_is_exefs(
     } else {
         SectionReader::new(source, 0, section, key)
     };
-    let index = Pfs0Index::parse_reader(&mut reader, at, size)?;
+    let hash_at = 0x280 + section.index * 32;
+    let authenticated = if fs_header[0x2c..0x30] == 2u32.to_le_bytes() {
+        partitionfs_integrity_required(fs_header, &info.decrypted_header[hash_at..hash_at + 32])?
+    } else {
+        // Preserve historical fixtures without a declared layer count.
+        // They never qualify for empty-partition support.
+        false
+    };
+    let index = if authenticated {
+        if section.encryption_type != 2 {
+            verify_partitionfs_hashes(&mut reader, fs_header, section.size, Some(cancel))?;
+        }
+        Pfs0Index::parse_verified_partition(&mut reader, at, size)?
+    } else {
+        Pfs0Index::parse_reader(&mut reader, at, size)?
+    };
     Ok(index
         .entries
         .iter()

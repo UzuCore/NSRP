@@ -750,16 +750,20 @@ fn stage664_ambiguous_metadata_never_retries_section_zero() -> Result<()> {
 #[test]
 fn stage675_batched_hash_io_matches_independent_per_block_reference() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let bytes = (0..(2 * COPY_BUFFER + 773))
+    let bytes = (0..(5 * COPY_BUFFER + 773))
         .map(|i| ((i * 17 + i / 4096) % 251) as u8)
         .collect::<Vec<_>>();
     let path = temp.path().join("input.bin");
     fs::write(&path, &bytes)?;
     for (block, pad) in [
+        (128, false),
+        (256, false),
         (512, false),
         (4096, true),
         (65536, true),
         (1024 * 1024, false),
+        (2 * 1024 * 1024, false),
+        (4 * 1024 * 1024, false),
     ] {
         let count = bytes.len().div_ceil(block);
         let at = aligned((count * 32) as u64, SECTOR)?;
@@ -1215,6 +1219,137 @@ fn stage335_metadata_edit_matches_independent_reference_matrix() -> Result<()> {
         }
         println!("STAGE335_METADATA_EDIT {case} exact=true corrupt_rejected=true");
     }
+    Ok(())
+}
+
+fn stage770_empty_partition() -> (Vec<u8>, Vec<u8>) {
+    let mut header = vec![0u8; 0x200];
+    header[..2].copy_from_slice(&2u16.to_le_bytes());
+    header[2..6].copy_from_slice(&[1, 2, 3, 0]);
+    header[0x28..0x2c].copy_from_slice(&512u32.to_le_bytes());
+    header[0x2c..0x30].copy_from_slice(&2u32.to_le_bytes());
+    set64(&mut header, 0x30, 0);
+    set64(&mut header, 0x38, 32);
+    set64(&mut header, 0x40, 512);
+    set64(&mut header, 0x48, 16);
+    let mut data = vec![0u8; 1024];
+    data[512..516].copy_from_slice(b"PFS0");
+    let leaf = Sha256::digest(&data[512..528]);
+    data[..32].copy_from_slice(&leaf);
+    header[8..40].copy_from_slice(&Sha256::digest(leaf));
+    (header, data)
+}
+
+#[test]
+fn stage746_metadata_edit_preserves_verified_empty_companions() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let tree = temp.path().join("tree");
+    fs::create_dir(&tree)?;
+    let mut old = vec![0u8; 0x20 + 0x18 + 0x38 + 32];
+    old[0x0c] = 0x80;
+    old[0x0e..0x10].copy_from_slice(&0x18u16.to_le_bytes());
+    old[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+    let digest_at = old.len() - 32;
+    let digest = Sha256::digest(&old[..digest_at]);
+    old[digest_at..].copy_from_slice(&digest);
+    fs::write(tree.join("meta.cnmt"), &old)?;
+    let (mut h, data) = fake_exefs_section(&tree, temp.path())?;
+    h[0x2c..0x30].copy_from_slice(&2u32.to_le_bytes());
+    let keys = keys();
+    let input = temp.path().join("metadata.nca");
+    synthetic_nca(
+        &input,
+        &keys,
+        1,
+        &[
+            stage770_empty_partition(),
+            (h, data),
+            stage770_empty_partition(),
+        ],
+    )?;
+    let original = fs::read(&input)?;
+    let mut replacement = old.clone();
+    replacement[0x38..0x58].fill(0x7a);
+    let output = temp.path().join("edited.nca");
+    let cancel = AtomicBool::new(false);
+    assert!(crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+        &input,
+        &old,
+        &replacement,
+        &output,
+        &keys,
+        &cancel
+    )?);
+    let digest = Sha256::digest(&replacement[..digest_at]);
+    replacement[digest_at..].copy_from_slice(&digest);
+    let edited = fs::read(&output)?;
+    assert_eq!(
+        crate::ops::native_meta::read_cnmt_from_nca_bytes(&edited, &keys)?,
+        replacement
+    );
+    let before = decrypt_header(&original, &keys)?;
+    let after = decrypt_header(&edited, &keys)?;
+    for slot in [0, 2] {
+        let sec = &before.sections[slot];
+        let other = &after.sections[slot];
+        assert_eq!((sec.offset, sec.size), (other.offset, other.size));
+        let range = sec.offset as usize..(sec.offset + sec.size) as usize;
+        assert_eq!(&original[range.clone()], &edited[range]);
+    }
+    let mut damaged = original.clone();
+    damaged[before.sections[2].offset as usize + 512] ^= 1;
+    let bad = temp.path().join("bad.nca");
+    fs::write(&bad, damaged)?;
+    let rejected = temp.path().join("rejected.nca");
+    let error = crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+        &bad,
+        &old,
+        &replacement,
+        &rejected,
+        &keys,
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+    assert!(!rejected.exists());
+    assert_eq!(fs::read(&input)?, original);
+    Ok(())
+}
+
+#[test]
+fn stage756_program_rebuild_authenticates_empty_companion() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let tree = temp.path().join("exefs");
+    fs::create_dir(&tree)?;
+    fs::write(tree.join("main"), b"original main")?;
+    fs::write(tree.join("main.npdm"), b"synthetic npdm")?;
+    let (mut h, data) = fake_exefs_section(&tree, temp.path())?;
+    h[0x2c..0x30].copy_from_slice(&2u32.to_le_bytes());
+    let keys = keys();
+    let input = temp.path().join("program.nca");
+    synthetic_nca(&input, &keys, 0, &[(h, data), stage770_empty_partition()])?;
+    let original = fs::read(&input)?;
+    fs::write(tree.join("main"), b"changed main with extra bytes")?;
+    let cancel = AtomicBool::new(false);
+    let output = temp.path().join("edited.nca");
+    repack_nca(&input, None, Some(&tree), &output, &keys, &cancel)?;
+    let unpacked = temp.path().join("unpacked");
+    crate::ops::native_fs::unpack_nca(&output, &unpacked, &keys, &cancel)?;
+    assert_eq!(
+        fs::read(unpacked.join("section0/main"))?,
+        b"changed main with extra bytes"
+    );
+    assert_eq!(fs::read_dir(unpacked.join("section1"))?.count(), 0);
+    let info = decrypt_header(&original, &keys)?;
+    let mut bad = original.clone();
+    bad[info.sections[1].offset as usize + 512] ^= 1;
+    let damaged = temp.path().join("damaged.nca");
+    fs::write(&damaged, bad)?;
+    let rejected = temp.path().join("rejected.nca");
+    let error = repack_nca(&damaged, None, Some(&tree), &rejected, &keys, &cancel).unwrap_err();
+    assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+    assert!(!rejected.exists());
+    assert_eq!(fs::read(&input)?, original);
     Ok(())
 }
 

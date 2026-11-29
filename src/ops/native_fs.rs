@@ -384,7 +384,19 @@ fn select_verified_program_exefs<R: Read + Seek>(
         verify_partitionfs_hashes(&mut reader, fs, section.size, Some(cancel))?;
         let offset = read_u64(fs, 0x40)?;
         let size = read_u64(fs, 0x48)?;
-        let index = Pfs0Index::parse_verified_partition(&mut reader, offset, size)?;
+        let index =
+            Pfs0Index::parse_verified_partition(&mut reader, offset, size).map_err(|error| {
+                if error.downcast_ref::<io::Error>().is_some() {
+                    error
+                } else {
+                    crate::integrity::require_match(
+                        false,
+                        "Authenticated Program partition index is invalid",
+                    )
+                    .unwrap_err()
+                    .context(error)
+                }
+            })?;
         let has = |name: &str| {
             index
                 .entries
@@ -1981,21 +1993,69 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "read-only existing local Stage500 QA copies; independent LibHac"]
+    #[ignore = "authorized local sample packages; independent LibHac"]
     fn stage726_real_selected_base_exefs_reference() -> Result<()> {
+        use crate::ops::{
+            cnmt::{
+                ContentMetaType, is_cnmt_container_entry, read_cnmt_from_container_entry,
+                resolve_content_entry,
+            },
+            ncz_integrity::{expected_ncas, materialize_entry_verified},
+        };
         use std::process::{Command, Stdio};
         let root = std::env::current_dir()?;
         let prod = root.join("prod.keys");
         let keys = KeySet::load_with_local_title_keys(&prod)?;
         let cancel = AtomicBool::new(false);
         for case in ["picross", "mob"] {
-            let source = root
-                .join("_qa/stage500")
-                .join(case)
-                .join("selected_pair/base.nca");
+            let prefix = if case == "picross" {
+                "picross"
+            } else {
+                "mob control"
+            };
+            let package = fs::read_dir(root.join("sample"))?
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.file_name().is_some_and(|name| {
+                        name.to_string_lossy().to_lowercase().starts_with(prefix)
+                    }) && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("nsz"))
+                })
+                .context("Missing authorized NSZ sample")?;
+            let package_file = crate::atomic_file::open_stable_input(&package)?;
+            let package_stamp = crate::atomic_file::SourceStamp::capture(&package_file)?;
+            let entries = container::list_entries(&package, true)?;
+            let infos = entries
+                .iter()
+                .filter(|e| is_cnmt_container_entry(&e.name))
+                .map(|e| read_cnmt_from_container_entry(&package, e, &keys, &cancel))
+                .collect::<Result<Vec<_>>>()?;
+            let expected = expected_ncas(&infos)?;
+            let base = infos
+                .iter()
+                .find(|i| i.meta_type == ContentMetaType::Base)
+                .context("Missing base metadata")?;
+            let program = base
+                .contents
+                .iter()
+                .find(|c| c.content_type == 1)
+                .context("Missing base Program")?;
+            let name = format!("{}.nca", program.nca_id);
+            let entry = resolve_content_entry(&entries, &name).context("Missing Program entry")?;
+            let temp = tempfile::tempdir()?;
+            let source = temp.path().join("base.nca");
+            materialize_entry_verified(
+                &package,
+                entry,
+                &source,
+                expected.get(&name.to_ascii_lowercase()),
+                Some(&keys),
+                &cancel,
+            )?;
             let file = crate::atomic_file::open_stable_input(&source)?;
             let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
-            let temp = tempfile::tempdir()?;
             let out = temp.path().join("native");
             let timer = Instant::now();
             let stats = unpack_nca_selected(&source, &out, &keys, &cancel, false, true)?;
@@ -2046,10 +2106,48 @@ mod tests {
             let native = digest_tree(&out.join("exefs"))?;
             assert_eq!(native, digest_tree(&reference)?);
             crate::atomic_file::check_stable_input(&source, &file, &stamp)?;
+            crate::atomic_file::check_stable_input(&package, &package_file, &package_stamp)?;
             println!(
                 "STAGE726_SELECTED_BASE {case} exefs={} native_ms={ms} exact=true",
                 native.len()
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent LibHac hash-block fixtures under _qa/stage770"]
+    fn stage752_partitionfs_block_reference_matrix() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage770/hash_block_probe");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        for block in [128, 256, 512, 1048576, 2097152, 4194304] {
+            let source = root.join(format!("{block}.nca"));
+            let bytes = fs::read(&source)?;
+            let out = temp.path().join(block.to_string());
+            let stats = unpack_nca(&source, &out, &keys, &cancel)?;
+            assert_eq!(stats.pfs0_files, 2);
+            for name in ["fixture.cnmt", "payload.bin"] {
+                assert_eq!(
+                    fs::read(out.join("section0").join(name))?,
+                    fs::read(root.join(block.to_string()).join(name))?
+                );
+            }
+            assert_eq!(
+                crate::ops::native_meta::read_cnmt_from_nca_bytes(&bytes, &keys)?,
+                fs::read(out.join("section0/fixture.cnmt"))?
+            );
+            let info = decrypt_header(&bytes, &keys)?;
+            let sec = &info.sections[0];
+            let desc = &info.decrypted_header[0x400..0x600];
+            let end = sec.offset + read_u64(desc, 0x40)? + read_u64(desc, 0x48)?;
+            let mut damaged = bytes.clone();
+            damaged[(end - 1) as usize] ^= 1;
+            let error =
+                crate::ops::native_meta::read_cnmt_from_nca_bytes(&damaged, &keys).unwrap_err();
+            assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+            println!("STAGE752 block={block} exact=true corrupt_rejected=true");
         }
         Ok(())
     }

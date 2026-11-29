@@ -644,7 +644,7 @@ pub(crate) fn verify_partitionfs_hashes<R: Read + Seek>(
     let data_len = read64(0x48)?;
     ensure!(
         block.is_power_of_two()
-            && (0x200..=0x100000).contains(&block)
+            && (0x80..=0x400000).contains(&block)
             && (32..=16 * 1024 * 1024).contains(&hash_len)
             && data_len >= 16
             && hash_at
@@ -667,7 +667,13 @@ pub(crate) fn verify_partitionfs_hashes<R: Read + Seek>(
     let block = block as usize;
     let blocks = data_len.div_ceil(block as u64);
     let mut hashes = vec![0u8; HASH_WINDOW.min(hash_len as usize)];
-    let mut data = vec![0u8; ((1024 * 1024 / block).max(1) as u64).min(blocks) as usize * block];
+    const DATA_WINDOW: usize = 1024 * 1024;
+    let capacity = if block > DATA_WINDOW {
+        DATA_WINDOW
+    } else {
+        ((DATA_WINDOW / block) as u64).min(blocks) as usize * block
+    };
+    let mut data = vec![0u8; capacity];
     let mut master = Sha256::new();
     let mut index = 0u64;
     let mut table_read = 0u64;
@@ -689,6 +695,30 @@ pub(crate) fn verify_partitionfs_hashes<R: Read + Seek>(
         master.update(&hashes[..n]);
         table_read += n as u64;
         reader.seek(SeekFrom::Start(data_at + data_read))?;
+        if block > DATA_WINDOW {
+            // Qualified larger PFS hash blocks are streamed in <=1 MiB
+            // fragments. Do not allocate a full multi-megabyte block.
+            for digest in hashes[..used].as_chunks::<32>().0 {
+                check()?;
+                let length = (data_len - data_read).min(block as u64);
+                let mut remaining = length;
+                let mut actual = Sha256::new();
+                while remaining != 0 {
+                    check()?;
+                    let take = remaining.min(data.len() as u64) as usize;
+                    reader.read_exact(&mut data[..take])?;
+                    actual.update(&data[..take]);
+                    remaining -= take as u64;
+                }
+                crate::integrity::require_match(
+                    actual.finalize().as_slice() == digest,
+                    "PartitionFS data digest mismatch",
+                )?;
+                data_read += length;
+            }
+            index += window;
+            continue;
+        }
         let mut local = 0usize;
         while local < window as usize {
             check()?;
@@ -874,6 +904,55 @@ mod tests {
             table.len(),
             reader.max_read
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stage764_large_partitionfs_blocks_stream_with_bounded_reads() -> Result<()> {
+        struct Counted<'a> {
+            cursor: Cursor<&'a [u8]>,
+            max_read: usize,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+                self.max_read = self.max_read.max(data.len());
+                self.cursor.read(data)
+            }
+        }
+        impl Seek for Counted<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.cursor.seek(pos)
+            }
+        }
+        let data = (0..(5 * 1024 * 1024 + 33))
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        for block in [128usize, 256, 2 * 1024 * 1024, 4 * 1024 * 1024] {
+            let table = data
+                .chunks(block)
+                .flat_map(|b| Sha256::digest(b).to_vec())
+                .collect::<Vec<_>>();
+            let mut fs = [0u8; 0x200];
+            fs[8..40].copy_from_slice(&Sha256::digest(&table));
+            fs[0x28..0x2c].copy_from_slice(&(block as u32).to_le_bytes());
+            fs[0x38..0x40].copy_from_slice(&(table.len() as u64).to_le_bytes());
+            fs[0x40..0x48].copy_from_slice(&(table.len() as u64).to_le_bytes());
+            fs[0x48..0x50].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            let mut raw = table;
+            raw.extend_from_slice(&data);
+            let mut reader = Counted {
+                cursor: Cursor::new(&raw),
+                max_read: 0,
+            };
+            verify_partitionfs_hashes(&mut reader, &fs, raw.len() as u64, None)?;
+            assert!(reader.max_read <= 1024 * 1024);
+            let last = raw.len() - 1;
+            raw[last] ^= 1;
+            let error =
+                verify_partitionfs_hashes(&mut Cursor::new(&raw), &fs, raw.len() as u64, None)
+                    .unwrap_err();
+            assert!(crate::integrity::is_mismatch(&error));
+        }
         Ok(())
     }
 
