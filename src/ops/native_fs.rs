@@ -552,7 +552,14 @@ fn unpack_patched_nca_impl(
             // All verification and extraction workers reuse the validated
             // immutable map with independent source handles.
             let reader_template = reader.shared_template(base_path, patch_path)?;
-            if multiple || compressed_base || section.encryption_type != 4 {
+            // Ordinary Type4 overlays with a declared master digest must
+            // authenticate their logical IVFC too. Never publish a mapped
+            // payload merely because its relocation tables parsed.
+            if multiple
+                || compressed_base
+                || section.encryption_type != 4
+                || fs[0xc8..0xe8].iter().any(|b| *b != 0)
+            {
                 ensure!(
                     fs[0xc8..0xe8].iter().any(|&b| b != 0),
                     "Qualified indirect overlay requires authenticated IVFC"
@@ -2821,7 +2828,7 @@ mod tests {
             let mut decoded = Vec::new();
             reader.read_to_end(&mut decoded)?;
             assert_eq!(decoded, logical);
-            if typ != 4 {
+            {
                 for (i, offset) in [
                     sec.offset,
                     sec.offset + 0x3000,
@@ -2846,7 +2853,7 @@ mod tests {
             println!(
                 "STAGE425_INDIRECT case={case} files=4 logical_exact=true helper_parity={} corruption_rejected={}",
                 typ != 6,
-                if typ == 4 { 0 } else { 3 }
+                3
             );
         }
         assert_eq!(fs::read(base)?, base_bytes);

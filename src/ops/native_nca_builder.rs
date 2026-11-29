@@ -19,8 +19,8 @@ use crate::{
             verify_patch_metadata_integrity,
         },
         nca::{
-            NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, decrypt_header, derive_section_key,
-            derive_xts_section_key,
+            NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, derive_section_key, derive_xts_section_key,
+            read_extraction_header,
         },
         pfs0::{Pfs0Index, build_from_paths},
     },
@@ -34,6 +34,7 @@ use crate::{
         native_meta::{SectionReader, supports_xts_partition, supports_xts_romfs},
         native_repack::{IvfcLevel, ivfc_levels, verify_ivfc_reader},
         native_romfs::build_romfs,
+        native_sparse::{supports_sparse_rebuild, validate_region_for_read},
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -540,7 +541,11 @@ fn repack_nca_impl(
     );
     let mut encrypted_header = [0u8; NCA_XTS_HEADER_SIZE];
     input.read_exact(&mut encrypted_header)?;
-    let info = decrypt_header(&encrypted_header, keys)?;
+    ensure!(
+        &encrypted_header[0x200..0x204] != b"NCA3",
+        "Native writer requires encrypted NCA3 input"
+    );
+    let info = read_extraction_header(&encrypted_header, keys)?;
     ensure!(
         &info.decrypted_header[0x200..0x204] == b"NCA3",
         "Native writer requires NCA3"
@@ -550,6 +555,7 @@ fn repack_nca_impl(
         "Native builder supports only Program/Control NCAs"
     );
     ensure!(!info.sections.is_empty(), "NCA has no sections");
+    validate_region_for_read(&info, nca_size)?;
     let mut sections = info.sections.clone();
     sections.sort_by_key(|s| s.offset);
     if let Some(root) = indexed_root {
@@ -578,19 +584,28 @@ fn repack_nca_impl(
     let mut prior_end = NCA_XTS_HEADER_SIZE as u64;
     let mut bktr_logical_sizes = [None::<u64>; 4];
     for section in &sections {
+        let off = 0x400 + section.index * 0x200;
+        let fs = &info.decrypted_header[off..off + 0x200];
+        let sparse_control = info.content_type == 2
+            && modified_romfs.is_some()
+            && (fs[2], fs[3]) == (0, 3)
+            && supports_sparse_rebuild(fs, section, &info, nca_size);
         ensure!(
             section.offset >= prior_end
                 && section.offset.is_multiple_of(SECTOR)
                 && section.size.is_multiple_of(SECTOR)
-                && section
-                    .offset
-                    .checked_add(section.size)
-                    .is_some_and(|end| end <= nca_size),
+                && (sparse_control
+                    || section
+                        .offset
+                        .checked_add(section.size)
+                        .is_some_and(|end| end <= nca_size)),
             "NCA section boundaries invalid"
         );
-        prior_end = section.offset + section.size;
-        let off = 0x400 + section.index * 0x200;
-        let fs = &info.decrypted_header[off..off + 0x200];
+        prior_end = if sparse_control {
+            nca_size
+        } else {
+            section.offset + section.size
+        };
         let normal = matches!(section.encryption_type, 1 | 3)
             && matches!((fs[2], fs[3]), (0, 3) | (1, 2))
             && fs[0x100..0x140].iter().all(|value| *value == 0)
@@ -619,7 +634,7 @@ fn repack_nca_impl(
             fs[5] == 0
         };
         ensure!(
-            (normal || flatten_bktr || xts_normal || compressed_control)
+            (normal || flatten_bktr || xts_normal || compressed_control || sparse_control)
                 && section.encryption_type == fs[4]
                 && metadata_type_supported,
             "NCA contains compressed, sparse or unsupported filesystem storage"
@@ -635,7 +650,18 @@ fn repack_nca_impl(
         );
         // The newly qualified compressed and XTS RomFS writers require
         // the original physical integrity tree, not just its header.
-        if compressed_control || (xts_normal && fs[2] == 0) {
+        if sparse_control {
+            let mut reader = SectionReader::new_sparse(
+                &mut input,
+                0,
+                nca_size,
+                section,
+                &info,
+                keys,
+                Some(cancel),
+            )?;
+            verify_ivfc_reader(&mut reader, fs, section.size, cancel)?;
+        } else if compressed_control || (xts_normal && fs[2] == 0) {
             let mut reader = if section.encryption_type == 2 {
                 SectionReader::new_xts_romfs(&mut input, 0, section, &info, keys)?
             } else {
@@ -772,6 +798,7 @@ fn repack_nca_impl(
             };
             // The new RomFS tree contains logical decompressed files.
             normalized[0x178..0x1a0].fill(0);
+            normalized[0x148..0x178].fill(0);
             let logical_size = bktr_logical_sizes[section.index].unwrap_or(section.size);
             // Preserve compression on independently qualified standalone
             // Control sections when it actually saves space. Existing BKTR

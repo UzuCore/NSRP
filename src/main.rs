@@ -2828,6 +2828,98 @@ mod about_ui_tests {
     use std::cell::Cell;
 
     #[test]
+    #[ignore = "Run alone: real Fluent widget interaction and optional isolated screenshots"]
+    fn stage624_fluent_slider_form_and_about() -> Result<()> {
+        let ui = AppWindow::new()?;
+        let fixture = tempfile::tempdir()?;
+        let files = (0..40)
+            .map(|i| fixture.path().join(format!("sample-{i:02}.nsp")))
+            .collect::<Vec<_>>();
+        for f in &files {
+            fs::write(f, b"synthetic GUI fixture")?;
+        }
+        sync_input_ui(&ui, &files);
+        ui.set_core_count(12);
+        ui.set_thread_count(5.0);
+        ui.set_compression_level(18.0);
+        wire_about_dialog(&ui, fixture.path());
+        let click = |x, y| {
+            let position = slint::LogicalPosition::new(x, y);
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerPressed {
+                    position,
+                    button: slint::platform::PointerEventButton::Left,
+                });
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                    position,
+                    button: slint::platform::PointerEventButton::Left,
+                });
+        };
+        for scale in [1.0_f32, 1.25, 1.5] {
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+                    scale_factor: scale,
+                });
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::Resized {
+                    size: slint::LogicalSize::new(1400.0, 760.0),
+                });
+            ui.set_selected_tab(5);
+            // Main form origin (13,57), slider rail starts ten px inside.
+            click(85.0, 550.0);
+            assert_eq!(ui.get_compression_level(), 1.0, "left endpoint {scale}");
+            click(265.0, 550.0);
+            assert_eq!(ui.get_compression_level(), 23.0, "right endpoint {scale}");
+            click(175.0, 550.0);
+            assert!((ui.get_compression_level() - 12.0).abs() <= 1.0);
+            assert_eq!(ui.get_compression_level().fract(), 0.0);
+            click(85.0, 578.0);
+            assert_eq!(ui.get_thread_count(), 1.0);
+            click(265.0, 578.0);
+            assert_eq!(ui.get_thread_count(), 13.0);
+            ui.set_selected_tab(0);
+            click(55.0, 104.0);
+            assert!(ui.get_input_current() >= 0, "list selection at {scale}");
+            ui.invoke_show_about();
+            assert!(ui.get_about_open());
+            click(940.0, 573.0);
+            assert!(!ui.get_about_open());
+        }
+        if std::env::var_os("NSRP_STAGE650_UI_CAPTURE").is_some() {
+            use std::time::Duration;
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+                    scale_factor: 1.0,
+                });
+            ui.window().set_size(slint::PhysicalSize::new(1400, 760));
+            ui.set_selected_tab(5);
+            ui.set_compression_level(18.0);
+            ui.set_thread_count(6.0);
+            ui.set_app_version("QA Fluent UI".into());
+            let weak = ui.as_weak();
+            slint::Timer::single_shot(Duration::from_secs(4), move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_selected_tab(0);
+                }
+            });
+            let weak = ui.as_weak();
+            slint::Timer::single_shot(Duration::from_secs(8), move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.invoke_show_about();
+                }
+            });
+            slint::Timer::single_shot(Duration::from_secs(12), || {
+                let _ = slint::quit_event_loop();
+            });
+            ui.run()?;
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "Run alone: Slint/Winit GUI backend allows one event-loop instance per process"]
     fn stage74_title_logo_original_and_replacement_top_edge_clicks_align() -> Result<()> {
         let ui = AppWindow::new()?;

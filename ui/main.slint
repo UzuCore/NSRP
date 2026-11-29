@@ -1,4 +1,4 @@
-import { AboutSlint, LineEdit, ListView, Palette, ScrollView, StandardListView } from "std-widgets.slint";
+import { AboutSlint, Button, LineEdit, ListView, Palette, ScrollView, Slider, StandardListView } from "std-widgets.slint";
 
 component SectionLabel inherits Rectangle {
     in property <string> text;
@@ -108,58 +108,18 @@ component QtRadioButton inherits Rectangle {
     }
     TouchArea { x:0px; y:0px; width:parent.width; height:parent.height; enabled: root.enabled; clicked => { root.clicked(); } }
 }
+// Preserve the integer range and public property bindings while using
+// Slint's real Fluent slider (keyboard, pointer, accessibility, focus).
 component QtSlider inherits Rectangle {
     in property <float> minimum: 0;
     in property <float> maximum: 100;
     in-out property <float> value: minimum;
-    private property <length> usable-width: max(1px, root.width - 14px);
-    private property <length> handle-x: (root.value - root.minimum) / max(0.0001, root.maximum - root.minimum) * root.usable-width;
-    private property <bool> exact-level: root.maximum == 23 && root.value >= 1 && root.value <= 23;
-    private property <bool> exact-thread: root.maximum == 13 && root.value >= 1 && root.value <= 13;
     background: transparent;
-    if root.maximum == 23 && root.value == 1 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_1.png"); }
-    if root.maximum == 23 && root.value == 2 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_2.png"); }
-    if root.maximum == 23 && root.value == 3 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_3.png"); }
-    if root.maximum == 23 && root.value == 4 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_4.png"); }
-    if root.maximum == 23 && root.value == 5 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_5.png"); }
-    if root.maximum == 23 && root.value == 6 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_6.png"); }
-    if root.maximum == 23 && root.value == 7 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_7.png"); }
-    if root.maximum == 23 && root.value == 8 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_8.png"); }
-    if root.maximum == 23 && root.value == 9 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_9.png"); }
-    if root.maximum == 23 && root.value == 10 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_10.png"); }
-    if root.maximum == 23 && root.value == 11 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_11.png"); }
-    if root.maximum == 23 && root.value == 12 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_12.png"); }
-    if root.maximum == 23 && root.value == 13 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_13.png"); }
-    if root.maximum == 23 && root.value == 14 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_14.png"); }
-    if root.maximum == 23 && root.value == 15 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_15.png"); }
-    if root.maximum == 23 && root.value == 16 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_16.png"); }
-    if root.maximum == 23 && root.value == 17 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_17.png"); }
-    if root.maximum == 23 && root.value == 18 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_18.png"); }
-    if root.maximum == 23 && root.value == 19 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_19.png"); }
-    if root.maximum == 23 && root.value == 20 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_20.png"); }
-    if root.maximum == 23 && root.value == 21 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_21.png"); }
-    if root.maximum == 23 && root.value == 22 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_22.png"); }
-    if root.maximum == 23 && root.value == 23 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_level_23.png"); }
-    if root.maximum == 13 && root.value == 1 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_thread_1.png"); }
-    if root.maximum == 13 && root.value == 2 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_thread_2.png"); }
-    if root.maximum == 13 && root.value == 3 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_thread_3.png"); }
-    if root.maximum == 13 && root.value == 4 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_thread_4.png"); }
-    if root.maximum == 13 && root.value == 5 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_thread_5.png"); }
-    if root.maximum == 13 && root.value == 6 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_thread_6.png"); }
-    if root.maximum == 13 && root.value == 7 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_thread_7.png"); }
-    if root.maximum == 13 && root.value == 8 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_thread_8.png"); }
-    if root.maximum == 13 && root.value == 9 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_thread_9.png"); }
-    if root.maximum == 13 && root.value == 10 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_thread_10.png"); }
-    if root.maximum == 13 && root.value == 11 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_thread_11.png"); }
-    if root.maximum == 13 && root.value == 12 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_thread_12.png"); }
-    if root.maximum == 13 && root.value == 13 : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/slider_thread_13.png"); }
-    if !root.exact-level && !root.exact-thread : Rectangle { x:7px; y:9px; width:root.width - 14px; height:4px; background:#e0e0e0; border-radius:2px; }
-    if !root.exact-level && !root.exact-thread : Rectangle { x:7px; y:9px; width:max(0px,root.handle-x); height:4px; background:#0969da; border-radius:2px; }
-    if !root.exact-level && !root.exact-thread : Rectangle { x:root.handle-x; y:4px; width:14px; height:14px; background:slider-touch.has-hover ? #f0f7ff : white; border-width:2px; border-color:slider-touch.has-hover ? #034ea2 : #0969da; border-radius:7px; }
-    slider-touch := TouchArea {
-        x: 0px; y: 0px; width: parent.width; height: parent.height;
-        clicked => { root.value = Math.round(root.minimum + max(0px,min(root.usable-width,self.mouse-x - 7px))/root.usable-width*(root.maximum - root.minimum)); }
-        moved => { if (self.pressed) { root.value = Math.round(root.minimum + max(0px,min(root.usable-width,self.mouse-x - 7px))/root.usable-width*(root.maximum - root.minimum)); } }
+    Slider {
+        width: parent.width; height: parent.height;
+        minimum: root.minimum; maximum: root.maximum; step: 1;
+        value <=> root.value;
+        enabled: root.maximum > root.minimum;
     }
 }
 component LegacyLevelValue inherits Rectangle {
@@ -230,38 +190,23 @@ component QtProgressBar inherits Rectangle {
     }
 }
 
+// Compact Fluent form buttons retain the existing geometry and callbacks.
 component LegacyButton inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;
     callback clicked();
-    background: transparent;
-
-    if root.text == "+ 파일 추가" : Image { width: parent.width; height: parent.height; source: @image-url("legacy_assets/btn_add_file.png"); }
-    if root.text == "+ 폴더 추가" : Image { width: parent.width; height: parent.height; source: @image-url("legacy_assets/btn_add_folder.png"); }
-    if root.text == "- 선택 삭제" : Image { width: parent.width; height: parent.height; source: @image-url("legacy_assets/btn_del_selected.png"); }
-    if root.text == "- 모두 삭제" : Image { width: parent.width; height: parent.height; source: @image-url("legacy_assets/btn_clear_all.png"); }
-    if root.text == "파일 찾기" : Image { width: parent.width; height: parent.height; source: @image-url("legacy_assets/btn_file_find.png"); }
-    if root.text == "폴더 선택" : Image { width: parent.width; height: parent.height; source: @image-url("legacy_assets/btn_folder_select.png"); }
-    if root.text == "초기화" && root.width >= 392px : Image { width: parent.width; height: parent.height; source: @image-url("legacy_assets/btn_reset_392.png"); }
-    if root.text == "초기화" && root.width < 392px : Image { width: parent.width; height: parent.height; source: @image-url("legacy_assets/btn_reset_391.png"); }
-
-    TouchArea { x:0px; y:0px; width:parent.width; height:parent.height; enabled: root.enabled; clicked => { root.clicked(); } }
-}
-component LegacyTripleStack inherits Rectangle {
-    in property <bool> patch-stack:false; callback add-file(); callback add-folder(); callback remove-selected(); background:transparent;
-    if !root.patch-stack : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/stack_patch_input.png"); }
-    if root.patch-stack : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/stack_patch_patch.png"); }
-    TouchArea { x:0px; y:0px; width:78px; height:30px; clicked=>{root.add-file();} }
-    TouchArea { x:0px; y:36px; width:78px; height:30px; clicked=>{root.add-folder();} }
-    TouchArea { x:0px; y:72px; width:78px; height:30px; clicked=>{root.remove-selected();} }
-}
-component LegacyFourStack inherits Rectangle {
-    callback add-file(); callback add-folder(); callback remove-selected(); callback clear-all(); background:transparent;
-    Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/stack_four.png"); }
-    TouchArea { x:0px; y:0px; width:78px; height:30px; clicked=>{root.add-file();} }
-    TouchArea { x:0px; y:36px; width:78px; height:30px; clicked=>{root.add-folder();} }
-    TouchArea { x:0px; y:72px; width:78px; height:30px; clicked=>{root.remove-selected();} }
-    TouchArea { x:0px; y:108px; width:78px; height:30px; clicked=>{root.clear-all();} }
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: !root.enabled ? #dedede : #c6c6c6;
+    background: !root.enabled ? #f4f4f4 : (hit.pressed ? #e6eef8 : (hit.has-hover ? #f0f6fc : #ffffff));
+    Text {
+        x: 4px; width: parent.width - 8px; height: parent.height;
+        text: root.text; font-size: 12px;
+        color: root.enabled ? #202124 : #999999;
+        horizontal-alignment: center; vertical-alignment: center;
+        overflow: elide;
+    }
+    hit := TouchArea { width: parent.width; height: parent.height; enabled: root.enabled; clicked => { root.clicked(); } }
 }
 component StatusProgress inherits Rectangle {
     in property <float> progress: 0;
@@ -295,94 +240,82 @@ component ResourceLabel inherits Rectangle {
 component PathBox inherits Rectangle {
     in property <[StandardListViewItem]> model;
     in-out property <int> current-item: -1;
-    // Long lists are confined to their existing frame.
     clip: true;
     callback row-selected(int);
-    private property <bool> known-size:
-        (root.width == 705px && (root.height == 136px || root.height == 464px || root.height == 438px || root.height == 462px || root.height == 426px || root.height == 500px)) ||
-        (root.width == 717px && root.height == 35px) || (root.width == 715px && root.height == 35px) ||
-        (root.width == 478px && root.height == 192px);
-    background: root.known-size ? transparent : #ffffff;
-    border-width: root.known-size ? 0px : 1px;
-    border-color: #b8b8b8;
-
-    if root.width == 705px && root.height == 136px : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/list_705x136.png"); }
-    if root.width == 717px && root.height == 35px : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/list_717x35.png"); }
-    if root.width == 715px && root.height == 35px : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/list_715x35.png"); }
-    if root.width == 478px && root.height == 192px : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/list_478x192.png"); }
-    if root.width == 705px && root.height == 464px : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/list_705x464.png"); }
-    if root.width == 705px && root.height == 438px : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/list_705x438.png"); }
-    if root.width == 705px && root.height == 462px : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/list_705x462.png"); }
-    if root.width == 705px && root.height == 426px : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/list_705x426.png"); }
-    if root.width == 705px && root.height == 500px : Image { width:parent.width; height:parent.height; source:@image-url("legacy_assets/list_705x500.png"); }
-
-    if root.model.length > 0 : ListView {
-        x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px;
+    background: #ffffff;
+    border-width: 1px;
+    border-color: #d0d4d9;
+    border-radius: 4px;
+    ListView {
+        x: 3px; y: 3px; width: parent.width - 6px; height: parent.height - 6px;
         for item[index] in root.model : Rectangle {
-            width: root.width - 4px;
-            height: 18px;
-            background: #ffffff;
-            if index == root.current-item && root.width == 705px : Image { width: parent.width; height: parent.height; source: @image-url("legacy_assets/list_selected_row_705.png"); }
-            if index == root.current-item && root.width == 717px : Image { width: parent.width; height: parent.height; source: @image-url("legacy_assets/list_selected_row_717.png"); }
-            if index == root.current-item && root.width == 715px : Image { width: parent.width; height: parent.height; source: @image-url("legacy_assets/list_selected_row_715.png"); }
-            if index == root.current-item && root.width != 705px && root.width != 717px && root.width != 715px : Rectangle { width: parent.width; height: parent.height; background:#d9d9d9; }
+            width: parent.width;
+            height: 21px;
+            border-radius: 3px;
+            background: index == root.current-item ? #dcecff : (row-touch.has-hover ? #f3f6f9 : #ffffff);
+            if index == root.current-item : Rectangle {
+                x: 0px; y: 3px; width: 3px; height: parent.height - 6px;
+                border-radius: 1.5px; background: #0067c0;
+            }
             Text {
-                x: 2px; width: parent.width - 4px; height: parent.height;
-                text: item.text;
-                color: #000000;
-                font-family: "맑은 고딕";
-                font-size: 12px;
-                vertical-alignment: center;
-                overflow: elide;
+                x: 8px; width: parent.width - 16px; height: parent.height;
+                text: item.text; color: #202124; font-size: 12px;
+                vertical-alignment: center; overflow: elide;
             }
             row-touch := TouchArea {
-                x:0px; y:0px; width:parent.width; height:parent.height;
+                width: parent.width; height: parent.height;
                 clicked => { root.current-item = index; root.row-selected(index); }
             }
         }
     }
 }
+// Fluent-inspired compact single-line fields. The standard Fluent
+// LineEdit is 32px tall; these fixed 22px forms must not overlap neighbors.
 component LegacyLineEdit inherits Rectangle {
     in-out property <string> text;
     in property <bool> enabled: true;
     in property <bool> read-only: false;
-    background: transparent;
+    background: !root.enabled ? #f2f2f2 : (root.read-only ? #fafafa : #ffffff);
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.enabled ? #d0d4d9 : #e2e2e2;
     clip: true;
-    if root.width <= 201px : Image { width: parent.width; height: parent.height; source:@image-url("legacy_assets/lineedit_200.png"); }
-    if root.width == 482px : Image { width: parent.width; height: parent.height; source:@image-url("legacy_assets/lineedit_482.png"); }
-    if root.width == 560px : Image { width: parent.width; height: parent.height; source:@image-url("legacy_assets/lineedit_560.png"); }
-    if root.width == 613px : Image { width: parent.width; height: parent.height; source:@image-url("legacy_assets/lineedit_613.png"); }
-    if root.width == 635px : Image { width: parent.width; height: parent.height; source:@image-url("legacy_assets/lineedit_635.png"); }
-    if root.width == 683px : Image { width: parent.width; height: parent.height; source:@image-url("legacy_assets/lineedit_683.png"); }
-    if root.width > 201px && root.width != 482px && root.width != 560px && root.width != 613px && root.width != 635px && root.width != 683px : Image { width: parent.width; height: parent.height; source:@image-url("legacy_assets/lineedit_613.png"); }
-    TextInput {
-        x: 5px; y: 1px; width: parent.width - 10px; height: parent.height - 2px;
-        text <=> root.text;
-        enabled: root.enabled;
-        read-only: root.read-only;
-        single-line: true;
-        vertical-alignment: center;
-        color: root.enabled ? #000000 : #808080;
-        font-family: "맑은 고딕";
+    editor := TextInput {
+        x: 8px; y: 1px; width: parent.width - 16px; height: parent.height - 3px;
+        text <=> root.text; enabled: root.enabled; read-only: root.read-only;
+        single-line: true; vertical-alignment: center;
+        color: root.enabled ? #202124 : #969696;
         font-size: 12px;
+        selection-background-color: #cce4ff;
+        selection-foreground-color: #202124;
+    }
+    Rectangle {
+        x: 3px; y: parent.height - 2px; width: parent.width - 6px;
+        height: editor.has-focus && root.enabled ? 2px : 1px;
+        border-radius: 1px;
+        background: !root.enabled ? #dedede : (editor.has-focus ? #0067c0 : #a5a9ae);
     }
 }
-
 component LegacyRequiredVersion inherits Rectangle {
     in-out property <string> text;
     in property <string> display-text;
     in property <bool> enabled;
     callback clicked();
-    background: transparent;
+    background: !root.enabled ? #f2f2f2 : (hit.has-hover ? #f0f6fc : #ffffff);
+    border-radius: 4px; border-width: 1px;
+    border-color: root.enabled ? #c6c6c6 : #dedede;
     clip: true;
-    if !root.enabled : Image { width: parent.width; height: parent.height; source:@image-url("legacy_assets/combo_disabled_160.png"); }
-    if root.enabled : Image { width: parent.width; height: parent.height; source:@image-url("legacy_assets/combo_active_160.png"); }
-    if root.enabled : Text {
-        x:5px; y:0px; width:parent.width - 27px; height:parent.height;
-        text:root.display-text; color:#000000; font-family:"맑은 고딕"; font-size:12px;
-        vertical-alignment:center; overflow:elide;
+    Text {
+        x: 8px; width: parent.width - 30px; height: parent.height;
+        text: root.display-text; color: root.enabled ? #202124 : #969696;
+        font-size: 12px; vertical-alignment: center; overflow: elide;
     }
-    TouchArea { width:parent.width; height:parent.height; enabled:root.enabled; clicked => { root.clicked(); } }
+    Text {
+        x: parent.width - 22px; width: 18px; height: parent.height;
+        text: "⌄"; font-size: 13px; color: root.enabled ? #4d5359 : #aaaaaa;
+        vertical-alignment: center; horizontal-alignment: center;
+    }
+    hit := TouchArea { width: parent.width; height: parent.height; enabled: root.enabled; clicked => { root.clicked(); } }
 }
 component OutputFolderRow inherits Rectangle {
     in-out property <string> output-dir;
@@ -623,19 +556,10 @@ component NsrpPopupButton inherits Rectangle {
     in property <string> label;
     in property <bool> enabled: true;
     callback clicked();
-    background: !root.enabled ? #f5f5f5 : (button-hit.has-hover ? #eaf2fa : #ffffff);
-    border-width: 1px;
-    border-color: !root.enabled ? #c7c7c7 : (button-hit.has-hover ? #0078d4 : #929292);
-    border-radius: 3px;
-    Text {
+    background: transparent;
+    Button {
         width: parent.width; height: parent.height;
-        text: root.label; color: root.enabled ? #202124 : #929292;
-        font-size: 12px;
-        horizontal-alignment: center; vertical-alignment: center;
-    }
-    button-hit := TouchArea {
-        width: parent.width; height: parent.height;
-        enabled: root.enabled;
+        text: root.label; enabled: root.enabled;
         clicked => { root.clicked(); }
     }
 }
@@ -888,8 +812,6 @@ export component AppWindow inherits Window {
                             if !root.busy : BlueAction { x: 418px; y: 621px; width: 391px; height: 36px; text: "빌드하기"; action-enabled: root.patch-analysis-ready; clicked => { root.start-operation(0); } }
                             if root.busy : RedAction { x: 418px; y: 621px; width: 391px; height: 36px; text: "중지"; action-enabled:!root.stop-requested; clicked => { root.stop-operation(); } }
                             if root.input-items.length == 0 : Image { x:20px; y:384px; width:789px; height:100px; source:@image-url("legacy_assets/nca_empty.png"); }
-                            LegacyTripleStack { x:731px; y:32px; width:78px; height:102px; add-file => { root.choose-input(); } add-folder => { root.choose-input-folder(); } remove-selected => { root.remove-input(root.input-current); } }
-                            LegacyTripleStack { x:731px; y:206px; width:78px; height:102px; patch-stack:true; add-file => { root.choose-patches(); } add-folder => { root.choose-patch-folder(); } remove-selected => { root.remove-patch(root.patch-current); } }
                             if root.firmware-menu-open : TouchArea { x:0px; y:0px; width:parent.width; height:parent.height; clicked => { root.firmware-menu-open = false; } }
                             if root.firmware-menu-open && root.patch-version-enabled : Rectangle {
                                 x:182px; y:540px; width:160px; height:min(root.firmware-choices.length * 18px + 2px, 218px);
@@ -1036,7 +958,6 @@ export component AppWindow inherits Window {
                             QtCheckBox { x:638px; y:596px; width:171px; height:20px; text:"작업 완료 시 알림창 띄우기"; checked <=> root.notify-done; }
                             if !root.busy : BlueAction { x:20px; y:622px; width:789px; height:36px; text:"변환 시작"; action-enabled: true; clicked => { root.start-operation(4); } }
                             if root.busy : RedAction { x:20px; y:622px; width:789px; height:36px; text:"중지"; action-enabled:!root.stop-requested; clicked => { root.stop-operation(); } }
-                            LegacyFourStack { x:731px; y:32px; width:78px; height:138px; add-file => { root.choose-input(); } add-folder => { root.choose-input-folder(); } remove-selected => { root.remove-input(root.input-current); } clear-all => { root.clear-input(); } }
 
 }
                         if root.selected-tab == 5 : Rectangle {
@@ -1055,7 +976,6 @@ export component AppWindow inherits Window {
                             QtCheckBox { x:734px; y:596px; width:75px; height:20px; text:"블록 모드"; checked <=> root.block-mode; }
                             if !root.busy : BlueAction { x:20px; y:622px; width:789px; height:36px; text:"압축 시작"; action-enabled:true; clicked => { root.start-operation(5); } }
                             if root.busy : RedAction { x:20px; y:622px; width:789px; height:36px; text:"중지"; action-enabled:!root.stop-requested; clicked => { root.stop-operation(); } }
-                            LegacyFourStack { x:731px; y:32px; width:78px; height:138px; add-file => { root.choose-input(); } add-folder => { root.choose-input-folder(); } remove-selected => { root.remove-input(root.input-current); } clear-all => { root.clear-input(); } }
 
                             level-hit := TouchArea {
                                 x:62px; y:482px; width:200px; height:22px;
@@ -1085,7 +1005,6 @@ export component AppWindow inherits Window {
                             QtCheckBox { x:690px; y:596px; width:119px; height:20px; text:"해제 후 원본 삭제"; checked <=> root.remove-source; }
                             if !root.busy : BlueAction { x:20px; y:622px; width:789px; height:36px; text:"압축 해제 시작"; action-enabled: true; clicked => { root.start-operation(6); } }
                             if root.busy : RedAction { x:20px; y:622px; width:789px; height:36px; text:"중지"; action-enabled:!root.stop-requested; clicked => { root.stop-operation(); } }
-                            LegacyFourStack { x:731px; y:32px; width:78px; height:138px; add-file => { root.choose-input(); } add-folder => { root.choose-input-folder(); } remove-selected => { root.remove-input(root.input-current); } clear-all => { root.clear-input(); } }
 
                             thread-hit-decompress := TouchArea {
                                 x:62px; y:510px; width:200px; height:22px;
@@ -1117,7 +1036,6 @@ export component AppWindow inherits Window {
                             QtCheckBox { x:698px; y:596px; width:111px; height:20px; text:"타이틀 가져오기"; checked <=> root.use-game-title; }
                             if !root.busy : BlueAction { x:20px; y:622px; width:789px; height:36px; text:"병합 시작"; action-enabled: true; clicked => { root.start-operation(7); } }
                             if root.busy : RedAction { x:20px; y:622px; width:789px; height:36px; text:"중지"; action-enabled:!root.stop-requested; clicked => { root.stop-operation(); } }
-                            LegacyFourStack { x:731px; y:32px; width:78px; height:138px; add-file => { root.choose-input(); } add-folder => { root.choose-input-folder(); } remove-selected => { root.remove-input(root.input-current); } clear-all => { root.clear-input(); } }
 
                             thread-hit-merge := TouchArea {
                                 x:118px; y:474px; width:200px; height:22px;
@@ -1138,7 +1056,6 @@ export component AppWindow inherits Window {
                             QtCheckBox { x:698px; y:596px; width:111px; height:20px; text:"타이틀 가져오기"; checked <=> root.use-game-title; }
                             if !root.busy : BlueAction { x:20px; y:622px; width:789px; height:36px; text:"분할 시작"; action-enabled: true; clicked => { root.start-operation(8); } }
                             if root.busy : RedAction { x:20px; y:622px; width:789px; height:36px; text:"중지"; action-enabled:!root.stop-requested; clicked => { root.stop-operation(); } }
-                            LegacyFourStack { x:731px; y:32px; width:78px; height:138px; add-file => { root.choose-input(); } add-folder => { root.choose-input-folder(); } remove-selected => { root.remove-input(root.input-current); } clear-all => { root.clear-input(); } }
 }
                     }
 
@@ -1384,7 +1301,10 @@ export component AppWindow inherits Window {
             color: #60666e; font-size: 12px; vertical-alignment: center;
         }
         AboutSlint {
-            x: 23px; y: 254px; width: 312px; height: 124px;
+            // At this height the fitted logo is about 144px wide.
+            // Tighten the widget to its visible content plus 12px padding
+            // on each side, so the badge aligns with the 23px text margin.
+            x: 11px; y: 254px; width: 168px; height: 124px;
         }
 
         // Keep the confirmation area seamless: do not draw a thin horizontal

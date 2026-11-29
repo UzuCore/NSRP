@@ -21,6 +21,7 @@ use crate::{
             SectionReader, read_cnmt_from_nca_bytes_with_cancel, supports_xts_partition,
             verify_partitionfs_hashes,
         },
+        native_sparse::{supports_sparse_rebuild, validate_region_for_read},
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -133,7 +134,7 @@ pub(crate) fn try_repack_standard_cnmt(
     if try_repack_ordinary_cnmt(source, old_cnmt, new_cnmt, output, keys, cancel)? {
         return Ok(true);
     }
-    try_repack_compressed_cnmt(source, old_cnmt, new_cnmt, output, keys, cancel)
+    try_repack_mapped_cnmt(source, old_cnmt, new_cnmt, output, keys, cancel)
 }
 
 fn prepare_replacement(old_cnmt: &[u8], new_cnmt: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -168,10 +169,9 @@ fn prepare_replacement(old_cnmt: &[u8], new_cnmt: &[u8]) -> Result<Option<Vec<u8
     Ok(Some(replacement))
 }
 
-/// Rebuild authenticated compressed PartitionFS directly, preserving
-/// compression if the complete encoded storage saves space. No expanded
-/// intermediate NCA is needed. Read back before publishing any changes.
-fn try_repack_compressed_cnmt(
+/// Rebuild authenticated mapped PartitionFS directly. Preserve compression
+/// if beneficial; flatten qualified sparse input. Read back before publish.
+fn try_repack_mapped_cnmt(
     source: &Path,
     old_cnmt: &[u8],
     new_cnmt: &[u8],
@@ -199,7 +199,7 @@ fn try_repack_compressed_cnmt(
     {
         return Ok(false);
     }
-    info.validate_region_size(stamp.length)?;
+    validate_region_for_read(&info, stamp.length)?;
     ensure!(
         u64::from_le_bytes(info.decrypted_header[0x208..0x210].try_into()?) == stamp.length,
         "Compressed metadata declared file size mismatch"
@@ -208,16 +208,18 @@ fn try_repack_compressed_cnmt(
     let at = 0x400 + section.index * 0x200;
     let hash_at = 0x280 + section.index * 32;
     let mut fs_header = info.decrypted_header[at..at + 0x200].to_vec();
+    let sparse = supports_sparse_rebuild(&fs_header, section, &info, stamp.length);
+    let compressed = fs_header[0x178..0x1a0].iter().any(|b| *b != 0)
+        && validate_standalone_compressed_layout(&fs_header, section.size).is_ok();
     if (fs_header[2], fs_header[3]) != (1, 2)
         || !matches!(section.encryption_type, 1..=3)
         || fs_header[4] != section.encryption_type
-        || fs_header[0x178..0x1a0].iter().all(|b| *b == 0)
-        || validate_standalone_compressed_layout(&fs_header, section.size).is_err()
+        || !(sparse || compressed)
     {
         return Ok(false);
     }
     ensure!(
-        section.offset.checked_add(section.size) == Some(stamp.length),
+        sparse || section.offset.checked_add(section.size) == Some(stamp.length),
         "Compressed metadata contains unknown trailing storage"
     );
     crate::integrity::require_match(
@@ -235,7 +237,19 @@ fn try_repack_compressed_cnmt(
         .then(|| derive_xts_section_key(&info, keys))
         .transpose()?;
     let mut logical = {
-        let mut reader = if xts.is_some() {
+        let mut reader = if sparse {
+            let mut r = SectionReader::new_sparse(
+                &mut input,
+                0,
+                stamp.length,
+                section,
+                &info,
+                keys,
+                Some(cancel),
+            )?;
+            verify_partitionfs_hashes(&mut r, &fs_header, section.size, Some(cancel))?;
+            r
+        } else if xts.is_some() {
             SectionReader::new_verified_xts_partition(
                 &mut input,
                 0,
@@ -249,18 +263,32 @@ fn try_repack_compressed_cnmt(
             verify_partitionfs_hashes(&mut r, &fs_header, section.size, Some(cancel))?;
             r
         };
-        let mut decoded =
-            CompressedBktrReader::open_standalone(&mut reader, &fs_header, section.size)?;
-        let len = usize::try_from(decoded.logical_size())?;
-        if !(16..=MAX_META_BYTES as usize).contains(&len) {
-            return Ok(false);
+        if sparse {
+            let extent = range(&fs_header, 0x40, usize::try_from(section.size)?)?;
+            if !(16..=MAX_META_BYTES as usize).contains(&extent.len()) {
+                return Ok(false);
+            }
+            reader.seek(SeekFrom::Start(extent.start as u64))?;
+            let mut bytes = vec![0u8; extent.len()];
+            for chunk in bytes.chunks_mut(1024 * 1024) {
+                check(cancel)?;
+                reader.read_exact(chunk)?;
+            }
+            bytes
+        } else {
+            let mut decoded =
+                CompressedBktrReader::open_standalone(&mut reader, &fs_header, section.size)?;
+            let len = usize::try_from(decoded.logical_size())?;
+            if !(16..=MAX_META_BYTES as usize).contains(&len) {
+                return Ok(false);
+            }
+            let mut bytes = vec![0u8; len];
+            for chunk in bytes.chunks_mut(1024 * 1024) {
+                check(cancel)?;
+                decoded.read_exact(chunk)?;
+            }
+            bytes
         }
-        let mut bytes = vec![0u8; len];
-        for chunk in bytes.chunks_mut(1024 * 1024) {
-            check(cancel)?;
-            decoded.read_exact(chunk)?;
-        }
-        bytes
     };
     let index = Pfs0Index::parse_reader(&mut Cursor::new(&logical), 0, logical.len() as u64)?;
     let mut entries = index
@@ -304,12 +332,17 @@ fn try_repack_compressed_cnmt(
     } else {
         logical[start..end].copy_from_slice(&replacement);
         let mut encoded = Vec::new();
-        let compressed = encode_storage(
-            &mut Cursor::new(&logical),
-            logical.len() as u64,
-            &mut encoded,
-            cancel,
-        )?;
+        fs_header[0x148..0x178].fill(0);
+        let compressed = if compressed {
+            encode_storage(
+                &mut Cursor::new(&logical),
+                logical.len() as u64,
+                &mut encoded,
+                cancel,
+            )?
+        } else {
+            None
+        };
         let physical = if let Some(layout) = compressed {
             // Compare every byte of the new logical image, including all
             // auxiliary PFS0 files, before accepting the new index.

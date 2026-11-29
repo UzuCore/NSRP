@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     crypto::aes_ecb_encrypt_block,
+    formats::nca::decrypt_header,
     formats::pfs0::Pfs0Index,
     ops::{
         native_fs::romfs_file_index,
@@ -59,6 +60,114 @@ fn stage590_reference(
         result.status.success(),
         "Independent LibHac extraction failed: {}",
         String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "independent authenticated sparse metadata/Control fixtures"]
+fn stage632_sparse_metadata_control_rebuild_matches_libhac() -> Result<()> {
+    let root = std::env::current_dir()?.join("_qa/stage422_sparse_extended");
+    let prod = root.join("synthetic.keys");
+    let keys = KeySet::load(&prod, None)?;
+    let cancel = AtomicBool::new(false);
+    let temp = tempfile::tempdir()?;
+    for case in ["metadata_plain", "metadata_ctr"] {
+        let source = root.join(format!("{case}.nca"));
+        let original = fs::read(&source)?;
+        let reference = root.join(format!("{case}_libhac"));
+        let old = fs::read(reference.join("fixture.cnmt"))?;
+        let mut requested = old.clone();
+        requested[0x28..0x2c].copy_from_slice(&0x1234567u32.to_le_bytes());
+        let at = requested.len() - 32;
+        let mut expected = requested.clone();
+        let hash = Sha256::digest(&expected[..at]);
+        expected[at..].copy_from_slice(&hash);
+        let work = temp.path().join(case);
+        fs::create_dir(&work)?;
+        let output = crate::ops::title_support::patch_cnmt_nca(
+            &source, &old, &requested, &keys, &work, &cancel,
+        )?;
+        let bytes = fs::read(&output)?;
+        let header = decrypt_header(&bytes, &keys)?;
+        assert!(
+            header.decrypted_header[0x548..0x578]
+                .iter()
+                .all(|b| *b == 0)
+        );
+        assert_eq!(
+            header.sections[0].encryption_type,
+            if case == "metadata_plain" { 1 } else { 3 }
+        );
+        let oracle = work.join("oracle");
+        stage590_reference(&output, &prod, &[("--section0dir", &oracle)], &work)?;
+        assert_eq!(fs::read(oracle.join("fixture.cnmt"))?, expected);
+        assert_eq!(
+            fs::read(oracle.join("keep.bin"))?,
+            fs::read(reference.join("keep.bin"))?
+        );
+        assert_eq!(
+            crate::ops::native_meta::read_cnmt_from_nca_bytes(&bytes, &keys)?,
+            expected
+        );
+        let noop = work.join("noop.nca");
+        assert!(crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+            &source, &old, &old, &noop, &keys, &cancel
+        )?);
+        assert_eq!(fs::read(noop)?, original);
+        let mut bad = original.clone();
+        bad[0x4000] ^= 1;
+        let corrupt = work.join("bad.nca");
+        fs::write(&corrupt, bad)?;
+        let rejected = work.join("reject.nca");
+        let err = crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+            &corrupt, &old, &requested, &rejected, &keys, &cancel,
+        )
+        .unwrap_err();
+        assert!(crate::integrity::is_mismatch(&err), "{err:#}");
+        assert!(!rejected.exists());
+        assert_eq!(fs::read(source)?, original);
+        println!(
+            "STAGE632 {case} source={} output={} two_files_exact=true no_op_exact=true corrupt_rejected=true",
+            original.len(),
+            bytes.len()
+        );
+    }
+    let source = root.join("control_plain.nca");
+    let original = fs::read(&source)?;
+    let work = temp.path().join("control");
+    fs::create_dir(&work)?;
+    let input = work.join("input");
+    crate::ops::native_fs::unpack_nca(&source, &input, &keys, &cancel)?;
+    let romfs = input.join("romfs");
+    assert_eq!(
+        stage590_tree(&romfs)?,
+        stage590_tree(&root.join("control_plain_libhac"))?
+    );
+    let mut nacp = fs::read(romfs.join("control.nacp"))?;
+    nacp[..16].fill(0);
+    nacp[..9].copy_from_slice(b"Stage 650");
+    fs::write(romfs.join("control.nacp"), nacp)?;
+    fs::write(romfs.join("added.bin"), b"sparse control rebuilt")?;
+    let out = work.join("rebuilt.nca");
+    let stats = repack_nca(&source, Some(&romfs), None, &out, &keys, &cancel)?;
+    assert_eq!(stats.romfs_files, 2);
+    let oracle = work.join("oracle");
+    stage590_reference(&out, &prod, &[("--romfsdir", &oracle)], &work)?;
+    assert_eq!(stage590_tree(&oracle)?, stage590_tree(&romfs)?);
+    let mut bad = original.clone();
+    bad[0x4000] ^= 1;
+    let corrupt = work.join("bad.nca");
+    fs::write(&corrupt, bad)?;
+    let rejected = work.join("reject.nca");
+    let err = repack_nca(&corrupt, Some(&romfs), None, &rejected, &keys, &cancel).unwrap_err();
+    assert!(crate::integrity::is_mismatch(&err), "{err:#}");
+    assert!(!rejected.exists());
+    assert_eq!(fs::read(source)?, original);
+    println!(
+        "STAGE632 control_plain source={} output={} two_files_exact=true corrupt_rejected=true",
+        original.len(),
+        stats.bytes
     );
     Ok(())
 }

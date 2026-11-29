@@ -141,6 +141,25 @@ pub(crate) fn supports_sparse(
     layout(fs, section, info, nca_size).is_some()
 }
 
+/// A single authenticated sparse section can be rebuilt without moving
+/// unknown companion data. Require an exact physical end and common base.
+pub(crate) fn supports_sparse_rebuild(
+    fs: &[u8],
+    section: &NcaSection,
+    info: &NcaInfo,
+    nca_size: u64,
+) -> bool {
+    info.sections.len() == 1
+        && u64_at(&info.decrypted_header, 0x208) == nca_size
+        && layout(fs, section, info, nca_size).is_some_and(|l| {
+            l.physical_base == section.offset
+                && l.physical_base
+                    .checked_add(l.offset)
+                    .and_then(|at| at.checked_add(l.bytes as u64))
+                    == Some(nca_size)
+        })
+}
+
 /// The ordinary raw-section bound is still mandatory everywhere else.
 /// Sparse virtual addresses and physical archive extents are independent.
 /// Validate every physical section (including maps) together before reads.
