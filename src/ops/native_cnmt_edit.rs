@@ -14,7 +14,9 @@ use crate::{
     keys::KeySet,
     ops::{
         cnmt::parse_cnmt,
-        native_compressed::{CompressedBktrReader, validate_standalone_compressed_layout},
+        native_compressed::{
+            CompressedBktrReader, encode_storage, validate_standalone_compressed_layout,
+        },
         native_meta::{
             SectionReader, read_cnmt_from_nca_bytes_with_cancel, supports_xts_partition,
             verify_partitionfs_hashes,
@@ -24,7 +26,6 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
     io::{Cursor, Read, Write},
     ops::Range,
     path::Path,
@@ -135,9 +136,41 @@ pub(crate) fn try_repack_standard_cnmt(
     try_repack_compressed_cnmt(source, old_cnmt, new_cnmt, output, keys, cancel)
 }
 
-/// Materialize an authenticated, bounded single-section compressed
-/// PartitionFS. Reuse the ordinary editor's strict identity/digest checks.
-/// The intermediate archive stays private; expansion is bounded.
+fn prepare_replacement(old_cnmt: &[u8], new_cnmt: &[u8]) -> Result<Option<Vec<u8>>> {
+    ensure!(old_cnmt.len() == new_cnmt.len(), "CNMT length changed");
+    let old = parse_cnmt(old_cnmt, "source.cnmt.nca")?;
+    let new = parse_cnmt(new_cnmt, "replacement.cnmt.nca")?;
+    ensure!(
+        old.title_id == new.title_id
+            && old.version == new.version
+            && old.meta_type == new.meta_type,
+        "Metadata identity changed unexpectedly"
+    );
+    let mut replacement = new_cnmt.to_vec();
+    // Self-hashed development/author-created payloads retain their prior
+    // behavior. Production payloads instead preserve the paired digest;
+    // this is not an integrity bypass: all outer hash layers were checked
+    // above, and only known, tightly bounded edits are allowed.
+    if old_cnmt != new_cnmt {
+        let Some(digest_at) = old_cnmt.len().checked_sub(32) else {
+            return Ok(None);
+        };
+        if digest_at < 0x20 {
+            return Ok(None);
+        }
+        if Sha256::digest(&old_cnmt[..digest_at])[..] == old_cnmt[digest_at..] {
+            let digest = Sha256::digest(&replacement[..digest_at]);
+            replacement[digest_at..].copy_from_slice(&digest);
+        } else if !production_edit_is_supported(old_cnmt, new_cnmt, digest_at) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(replacement))
+}
+
+/// Rebuild authenticated compressed PartitionFS directly, preserving
+/// compression if the complete encoded storage saves space. No expanded
+/// intermediate NCA is needed. Read back before publishing any changes.
 fn try_repack_compressed_cnmt(
     source: &Path,
     old_cnmt: &[u8],
@@ -155,8 +188,10 @@ fn try_repack_compressed_cnmt(
     }
     let mut header_bytes = [0; NCA_XTS_HEADER_SIZE];
     input.read_exact(&mut header_bytes)?;
-    let Ok(info) = read_extraction_header(&header_bytes, keys) else {
-        return Ok(false);
+    let info = match read_extraction_header(&header_bytes, keys) {
+        Ok(info) => info,
+        Err(error) if crate::integrity::is_mismatch(&error) => return Err(error),
+        Err(_) => return Ok(false),
     };
     if info.content_type != 1
         || info.sections.len() != 1
@@ -199,7 +234,7 @@ fn try_repack_compressed_cnmt(
     let xts = (section.encryption_type == 2)
         .then(|| derive_xts_section_key(&info, keys))
         .transpose()?;
-    let (mut plain, logical_len, hash_len, data_start, total) = {
+    let mut logical = {
         let mut reader = if xts.is_some() {
             SectionReader::new_verified_xts_partition(
                 &mut input,
@@ -214,41 +249,20 @@ fn try_repack_compressed_cnmt(
             verify_partitionfs_hashes(&mut r, &fs_header, section.size, Some(cancel))?;
             r
         };
-        let mut logical =
+        let mut decoded =
             CompressedBktrReader::open_standalone(&mut reader, &fs_header, section.size)?;
-        let logical_len = usize::try_from(logical.logical_size())?;
-        if !(16..=MAX_META_BYTES as usize).contains(&logical_len) {
+        let len = usize::try_from(decoded.logical_size())?;
+        if !(16..=MAX_META_BYTES as usize).contains(&len) {
             return Ok(false);
         }
-        let hash_len = logical_len
-            .div_ceil(block)
-            .checked_mul(32)
-            .context("Compressed metadata hash overflow")?;
-        let data_start = hash_len.div_ceil(512) * 512;
-        let section_len = data_start
-            .checked_add(logical_len)
-            .context("Compressed metadata expansion overflow")?
-            .div_ceil(512)
-            * 512;
-        let total = section
-            .offset
-            .checked_add(section_len as u64)
-            .context("Compressed metadata archive overflow")?;
-        if total > MAX_META_BYTES {
-            return Ok(false);
-        }
-        let mut plain = vec![0u8; section_len];
-        for chunk in plain[data_start..data_start + logical_len].chunks_mut(1024 * 1024) {
+        let mut bytes = vec![0u8; len];
+        for chunk in bytes.chunks_mut(1024 * 1024) {
             check(cancel)?;
-            logical.read_exact(chunk)?;
+            decoded.read_exact(chunk)?;
         }
-        (plain, logical_len, hash_len, data_start, total)
+        bytes
     };
-    let index = Pfs0Index::parse_reader(
-        &mut Cursor::new(&plain),
-        data_start as u64,
-        logical_len as u64,
-    )?;
+    let index = Pfs0Index::parse_reader(&mut Cursor::new(&logical), 0, logical.len() as u64)?;
     let mut entries = index
         .entries
         .iter()
@@ -264,84 +278,148 @@ fn try_repack_compressed_cnmt(
             .checked_add(entry.offset)
             .context("CNMT offset overflow")?,
     )?;
+    let end = start
+        .checked_add(old_cnmt.len())
+        .context("CNMT payload end overflow")?;
     crate::integrity::require_match(
-        start
-            .checked_add(old_cnmt.len())
-            .and_then(|end| plain.get(start..end))
-            == Some(old_cnmt),
+        logical.get(start..end) == Some(old_cnmt),
         "Compressed CNMT differs from selected source",
     )?;
-    for i in 0..logical_len.div_ceil(block) {
-        check(cancel)?;
-        let from = data_start + i * block;
-        let to = (from + block).min(data_start + logical_len);
-        let hash = Sha256::digest(&plain[from..to]);
-        plain[i * 32..i * 32 + 32].copy_from_slice(&hash);
-    }
-    fs_header[8..40].copy_from_slice(&Sha256::digest(&plain[..hash_len]));
-    for (pos, value) in [
-        (0x30, 0),
-        (0x38, hash_len as u64),
-        (0x40, data_start as u64),
-        (0x48, logical_len as u64),
-    ] {
-        fs_header[pos..pos + 8].copy_from_slice(&value.to_le_bytes());
-    }
-    fs_header[0x178..0x1a0].fill(0);
-    if let Some(key) = xts.as_ref() {
-        nca_xts_transform(&mut plain, key, true)?;
-    } else if let Some(key) = ctr.as_ref() {
-        nca_ctr_xcrypt_range(&mut plain, key, &section.counter, section.offset)?;
-    }
-    let mut header = info.decrypted_header.clone();
-    header[..0x200].fill(0);
-    header[at..at + 0x200].copy_from_slice(&fs_header);
-    header[hash_at..hash_at + 32].copy_from_slice(&Sha256::digest(&fs_header));
-    header[0x208..0x210].copy_from_slice(&total.to_le_bytes());
-    let end_at = 0x244 + section.index * 16;
-    header[end_at..end_at + 4].copy_from_slice(&u32::try_from(total / 512)?.to_le_bytes());
-    if header_bytes.get(0x200..0x204) != Some(b"NCA3") {
-        nca_xts_transform(
-            &mut header,
-            keys.prod_key("header_key")
-                .context("Metadata header key unavailable")?,
-            true,
-        )?;
-    }
-    let parent = output.parent().context("Metadata output parent missing")?;
-    let work = tempfile::Builder::new()
-        .prefix("nsrp_compressed_cnmt_")
-        .tempdir_in(parent)?;
-    let flattened = work.path().join("flattened.nca");
-    let mut file = File::create(&flattened)?;
-    file.write_all(&header)?;
-    input.seek(SeekFrom::Start(NCA_XTS_HEADER_SIZE as u64))?;
-    let gap = section
-        .offset
-        .checked_sub(NCA_XTS_HEADER_SIZE as u64)
-        .context("Metadata section before header")?;
-    ensure!(
-        std::io::copy(&mut (&mut input).take(gap), &mut file)? == gap,
-        "Metadata header gap truncated"
-    );
-    file.write_all(&plain)?;
-    file.flush()?;
-    drop(file);
-    drop(plain);
-    crate::atomic_file::check_stable_input(source, &input, &stamp)?;
-    let edited = work.path().join("edited.nca");
-    if !try_repack_ordinary_cnmt(&flattened, old_cnmt, new_cnmt, &edited, keys, cancel)? {
+    let Some(replacement) = prepare_replacement(old_cnmt, new_cnmt)? else {
         return Ok(false);
-    }
-    check(cancel)?;
+    };
+    let parent = output.parent().context("Metadata output parent missing")?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    let mut result = File::open(if old_cnmt == new_cnmt {
-        source
+    if old_cnmt == new_cnmt {
+        input.seek(SeekFrom::Start(0))?;
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut remaining = stamp.length;
+        while remaining > 0 {
+            check(cancel)?;
+            let n = remaining.min(buf.len() as u64) as usize;
+            input.read_exact(&mut buf[..n])?;
+            staged.write_all(&buf[..n])?;
+            remaining -= n as u64;
+        }
     } else {
-        &edited
-    })?;
-    std::io::copy(&mut result, staged.as_file_mut())?;
+        logical[start..end].copy_from_slice(&replacement);
+        let mut encoded = Vec::new();
+        let compressed = encode_storage(
+            &mut Cursor::new(&logical),
+            logical.len() as u64,
+            &mut encoded,
+            cancel,
+        )?;
+        let physical = if let Some(layout) = compressed {
+            // Compare every byte of the new logical image, including all
+            // auxiliary PFS0 files, before accepting the new index.
+            layout.write_descriptor(&mut fs_header);
+            let len = encoded.len() as u64;
+            ensure!(len == layout.size, "Encoded metadata size mismatch");
+            encoded
+        } else {
+            fs_header[0x178..0x1a0].fill(0);
+            drop(encoded);
+            std::mem::take(&mut logical)
+        };
+        let hash_len = physical
+            .len()
+            .div_ceil(block)
+            .checked_mul(32)
+            .context("Metadata hash overflow")?;
+        let data_start = hash_len.div_ceil(512) * 512;
+        let section_len = data_start
+            .checked_add(physical.len())
+            .context("Metadata section overflow")?
+            .div_ceil(512)
+            * 512;
+        let total = section
+            .offset
+            .checked_add(section_len as u64)
+            .context("Metadata archive overflow")?;
+        if total > MAX_META_BYTES {
+            return Ok(false);
+        }
+        let mut plain = vec![0u8; section_len];
+        for (i, chunk) in physical.chunks(block).enumerate() {
+            check(cancel)?;
+            plain[i * 32..i * 32 + 32].copy_from_slice(&Sha256::digest(chunk));
+        }
+        plain[data_start..data_start + physical.len()].copy_from_slice(&physical);
+        fs_header[8..40].copy_from_slice(&Sha256::digest(&plain[..hash_len]));
+        for (pos, value) in [
+            (0x30, 0),
+            (0x38, hash_len as u64),
+            (0x40, data_start as u64),
+            (0x48, physical.len() as u64),
+        ] {
+            fs_header[pos..pos + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        if fs_header[0x178..0x1a0].iter().any(|b| *b != 0) {
+            let mut decoded = CompressedBktrReader::open_standalone(
+                Cursor::new(&plain),
+                &fs_header,
+                section_len as u64,
+            )?;
+            ensure!(
+                decoded.logical_size() == logical.len() as u64,
+                "Rebuilt compressed logical length mismatch"
+            );
+            let mut verify = vec![0u8; 1024 * 1024];
+            for chunk in logical.chunks(verify.len()) {
+                check(cancel)?;
+                decoded.read_exact(&mut verify[..chunk.len()])?;
+                crate::integrity::require_match(
+                    chunk == &verify[..chunk.len()],
+                    "Rebuilt compressed metadata logical mismatch",
+                )?;
+            }
+        }
+        if let Some(key) = xts.as_ref() {
+            nca_xts_transform(&mut plain, key, true)?;
+        } else if let Some(key) = ctr.as_ref() {
+            nca_ctr_xcrypt_range(&mut plain, key, &section.counter, section.offset)?;
+        }
+        let mut header = info.decrypted_header.clone();
+        header[..0x200].fill(0);
+        header[at..at + 0x200].copy_from_slice(&fs_header);
+        header[hash_at..hash_at + 32].copy_from_slice(&Sha256::digest(&fs_header));
+        header[0x208..0x210].copy_from_slice(&total.to_le_bytes());
+        let end_at = 0x244 + section.index * 16;
+        header[end_at..end_at + 4].copy_from_slice(&u32::try_from(total / 512)?.to_le_bytes());
+        if header_bytes.get(0x200..0x204) != Some(b"NCA3") {
+            nca_xts_transform(
+                &mut header,
+                keys.prod_key("header_key")
+                    .context("Metadata header key unavailable")?,
+                true,
+            )?;
+        }
+        staged.write_all(&header)?;
+        input.seek(SeekFrom::Start(NCA_XTS_HEADER_SIZE as u64))?;
+        let gap = section
+            .offset
+            .checked_sub(NCA_XTS_HEADER_SIZE as u64)
+            .context("Metadata section before header")?;
+        ensure!(
+            std::io::copy(&mut (&mut input).take(gap), staged.as_file_mut())? == gap,
+            "Metadata header gap truncated"
+        );
+        staged.write_all(&plain)?;
+    }
     staged.as_file_mut().sync_all()?;
+    let len = staged.as_file().metadata()?.len();
+    crate::integrity::require_match(
+        crate::ops::native_meta::read_cnmt_from_nca_reader(
+            staged.as_file_mut(),
+            len,
+            0,
+            len,
+            keys,
+            Some(cancel),
+        )? == replacement,
+        "Rebuilt compressed CNMT readback mismatch",
+    )?;
     crate::atomic_file::check_stable_input(source, &input, &stamp)?;
     check(cancel)?;
     staged.persist_noclobber(output)?;
@@ -359,19 +437,24 @@ fn try_repack_ordinary_cnmt(
     check(cancel)?;
     ensure!(old_cnmt.len() == new_cnmt.len(), "CNMT length changed");
     ensure!(!output.exists(), "Metadata output already exists");
-    let file = File::open(source)?;
-    let size = file.metadata()?.len();
+    let mut file = crate::atomic_file::open_stable_input(source)?;
+    let source_stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+    let size = source_stamp.length;
     if !(NCA_XTS_HEADER_SIZE as u64..=MAX_META_BYTES).contains(&size) {
         return Ok(false);
     }
     let mut bytes = Vec::with_capacity(size as usize);
-    file.take(MAX_META_BYTES + 1).read_to_end(&mut bytes)?;
+    (&mut file)
+        .take(MAX_META_BYTES + 1)
+        .read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 == size,
         "Metadata source changed during reading"
     );
-    let Ok(info) = read_extraction_header(&bytes, keys) else {
-        return Ok(false);
+    let info = match read_extraction_header(&bytes, keys) {
+        Ok(info) => info,
+        Err(error) if crate::integrity::is_mismatch(&error) => return Err(error),
+        Err(_) => return Ok(false),
     };
     if info.validate_region_size(size).is_err()
         || info.content_type != 1
@@ -427,6 +510,9 @@ fn try_repack_ordinary_cnmt(
         } else {
             SectionReader::new(&mut cursor, 0, section, key)
         };
+        if section.encryption_type != 2 {
+            verify_partitionfs_hashes(&mut reader, fs, section.size, Some(cancel))?;
+        }
         let index = Pfs0Index::parse_reader(&mut reader, pfs.start as u64, pfs.len() as u64)?;
         let count = index
             .entries
@@ -497,17 +583,17 @@ fn try_repack_ordinary_cnmt(
     } else if let Some(key) = key.as_ref() {
         nca_ctr_xcrypt_range(plain, key, &section.counter, section.offset)?;
     }
-    ensure!(
+    crate::integrity::require_match(
         Sha256::digest(&plain[hashes.clone()])[..] == fs[0x08..0x28],
-        "Metadata master hash mismatch"
-    );
+        "Metadata master hash mismatch",
+    )?;
     for (i, chunk) in plain[pfs.clone()].chunks(block).enumerate() {
         check(cancel)?;
         let at = hashes.start + i * 32;
-        ensure!(
+        crate::integrity::require_match(
             plain[at..at + 32] == Sha256::digest(chunk)[..],
-            "Metadata data-block hash mismatch"
-        );
+            "Metadata data-block hash mismatch",
+        )?;
     }
     let index = Pfs0Index::parse_reader(
         &mut Cursor::new(&*plain),
@@ -540,33 +626,9 @@ fn try_repack_ordinary_cnmt(
         payload_end <= pfs.end && plain[at..payload_end] == *old_cnmt,
         "Metadata source payload does not match the selected CNMT"
     );
-    let old = parse_cnmt(old_cnmt, "source.cnmt.nca")?;
-    let new = parse_cnmt(new_cnmt, "replacement.cnmt.nca")?;
-    ensure!(
-        old.title_id == new.title_id
-            && old.version == new.version
-            && old.meta_type == new.meta_type,
-        "Metadata identity changed unexpectedly"
-    );
-    let mut replacement = new_cnmt.to_vec();
-    // Self-hashed development/author-created payloads retain their prior
-    // behavior. Production payloads instead preserve the paired digest;
-    // this is not an integrity bypass: all outer hash layers were checked
-    // above, and only known, tightly bounded edits are allowed.
-    if old_cnmt != new_cnmt {
-        let Some(digest_at) = old_cnmt.len().checked_sub(32) else {
-            return Ok(false);
-        };
-        if digest_at < 0x20 {
-            return Ok(false);
-        }
-        if Sha256::digest(&old_cnmt[..digest_at])[..] == old_cnmt[digest_at..] {
-            let digest = Sha256::digest(&replacement[..digest_at]);
-            replacement[digest_at..].copy_from_slice(&digest);
-        } else if !production_edit_is_supported(old_cnmt, new_cnmt, digest_at) {
-            return Ok(false);
-        }
-    }
+    let Some(replacement) = prepare_replacement(old_cnmt, new_cnmt)? else {
+        return Ok(false);
+    };
     plain[at..payload_end].copy_from_slice(&replacement);
     // All original blocks were checked. Rehash only blocks intersecting
     // the changed payload, leaving unrelated integrity entries untouched.
@@ -609,6 +671,7 @@ fn try_repack_ordinary_cnmt(
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     staged.write_all(&bytes)?;
     staged.as_file_mut().sync_all()?;
+    crate::atomic_file::check_stable_input(source, &file, &source_stamp)?;
     check(cancel)?;
     staged.persist_noclobber(output)?;
     Ok(true)

@@ -368,11 +368,13 @@ fn inspect_supported_sources(
     Ok(Some(files))
 }
 
-/// Independently compared ordinary auxiliary XML/text/image files and
-/// extensionless README/LICENSE. Preserve the existing filename safety
-/// checks; unknown extensions and empty files are not silently admitted.
+/// HFS0 stores opaque file contents independently of their extensions.
+/// Stage620 independently qualified arbitrary safe ASCII names, including
+/// extensionless names and mixed punctuation, against hacbuild. Preserve
+/// previously qualified non-ASCII extension cases and all path checks.
 fn verified_auxiliary_name(lower: &str) -> bool {
-    matches!(lower, "readme" | "license")
+    lower.is_ascii()
+        || matches!(lower, "readme" | "license")
         || matches!(
             lower.rsplit_once('.').map(|(_, ext)| ext),
             Some(
@@ -1302,6 +1304,67 @@ mod tests {
                 );
             }
             println!("STAGE580 {case} full payload/layout exact with verified index hashes");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent hacbuild opaque ASCII filename layouts"]
+    fn stage612_opaque_ascii_xci_parity() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage620/xci_aux");
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        for case in [
+            "unknown_ext",
+            "names_no_ext",
+            "case_punctuation",
+            "single_secure",
+        ] {
+            let work = root.join(case);
+            let expected = fs::read(root.join(format!("{case}.xci")))?;
+            let path = temp.path().join(format!("{case}.xci"));
+            assert!(supports_layout(&work, GAME_INFO_PRESET)?);
+            build_default_xci(&path, &work, &cancel)?;
+            let reference = checked_reference_bytes(expected, false)?;
+            assert_eq!(checked_reference_bytes(fs::read(path)?, true)?, reference);
+            if case == "single_secure" {
+                let mut sources = Vec::new();
+                for f in fs::read_dir(work.join("secure"))? {
+                    let f = f?;
+                    sources.push(XciSource {
+                        name: f
+                            .file_name()
+                            .into_string()
+                            .map_err(|_| anyhow::anyhow!("invalid name"))?,
+                        path: f.path(),
+                        offset: 0,
+                        length: f.metadata()?.len(),
+                    });
+                }
+                let direct = temp.path().join("direct.xci");
+                build_default_xci_from_sources(&direct, &sources, GAME_INFO_PRESET, &cancel)?;
+                assert_eq!(checked_reference_bytes(fs::read(direct)?, true)?, reference);
+                let entries = sources
+                    .iter()
+                    .map(|s| (s.name.clone(), s.length))
+                    .collect::<Vec<_>>();
+                let virtual_out = temp.path().join("virtual.xci");
+                build_default_xci_from_virtual_sources(
+                    &virtual_out,
+                    &entries,
+                    GAME_INFO_PRESET,
+                    &cancel,
+                    |i, out| {
+                        out.write_all(&fs::read(&sources[i].path)?)?;
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(
+                    checked_reference_bytes(fs::read(virtual_out)?, true)?,
+                    reference
+                );
+            }
+            println!("STAGE612 {case} full payload/layout exact with verified index hashes");
         }
         Ok(())
     }
@@ -2375,12 +2438,14 @@ mod tests {
         synthetic_work(&work, 32)?;
         assert!(!supports_layout(&work, b"[XCI_Header]\r\ncustom")?);
         fs::write(work.join("normal").join("content.zip"), b"not empty")?;
-        assert!(!supports_layout(&work, GAME_INFO_PRESET)?);
+        assert!(supports_layout(&work, GAME_INFO_PRESET)?);
         fs::remove_file(work.join("normal").join("content.zip"))?;
         fs::write(
             work.join("secure").join("unexpected.zip"),
-            b"not part of XCI",
+            b"opaque auxiliary file",
         )?;
+        assert!(supports_layout(&work, GAME_INFO_PRESET)?);
+        fs::write(work.join("secure/empty.zip"), [])?;
         assert!(!supports_layout(&work, GAME_INFO_PRESET)?);
         Ok(())
     }

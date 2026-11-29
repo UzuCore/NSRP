@@ -88,7 +88,10 @@ fn stage574_compressed_metadata_rebuild_and_expansion() -> Result<()> {
             &source, &old, &requested, &keys, &work, &cancel,
         )?;
         let rebuilt = fs::read(&out)?;
-        assert!(rebuilt.len() > original.len());
+        assert!(
+            rebuilt.len() < 897024,
+            "Compressed metadata did not save space"
+        );
         assert_eq!(
             crate::ops::native_meta::read_cnmt_from_nca_bytes(&rebuilt, &keys)?,
             expected
@@ -104,7 +107,7 @@ fn stage574_compressed_metadata_rebuild_and_expansion() -> Result<()> {
                 _ => 2,
             }
         );
-        assert!(h[0x178..0x1a0].iter().all(|b| *b == 0));
+        assert!(h[0x178..0x1a0].iter().any(|b| *b != 0));
         let native = work.join("native");
         crate::ops::native_fs::unpack_nca(&out, &native, &keys, &cancel)?;
         let oracle = work.join("oracle");
@@ -216,7 +219,11 @@ fn stage575_compressed_control_rebuild_matches_libhac() -> Result<()> {
         assert!(
             new_info.decrypted_header[0x578..0x5a0]
                 .iter()
-                .all(|b| *b == 0)
+                .any(|b| *b != 0)
+        );
+        assert!(
+            stats.bytes < 1480704,
+            "Compressed Control did not save space"
         );
         let rejected = work.join("reject.nca");
         let corrupt = work.join("bad.nca");
@@ -245,6 +252,159 @@ fn stage575_compressed_control_rebuild_matches_libhac() -> Result<()> {
             stats.bytes
         );
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "independently verified mixed overlay/replacement fixture"]
+fn stage608_mixed_overlay_rebuild_and_plain_indirect() -> Result<()> {
+    let qa = std::env::current_dir()?.join("_qa");
+    let root = qa.join("stage620/mixed");
+    let prod = root.join("synthetic.keys");
+    let keys = KeySet::load(&prod, None)?;
+    let cancel = AtomicBool::new(false);
+    let temp = tempfile::tempdir()?;
+    let source = root.join("patch.nca");
+    let base = root.join("base.nca");
+    let original = fs::read(&source)?;
+    let original_base = fs::read(&base)?;
+    let input = temp.path().join("mixed");
+    assert!(
+        crate::ops::native_fs::unpack_patched_nca(
+            &source, &base, &input, &keys, &cancel, true, true
+        )
+        .is_err()
+    );
+    assert!(!input.exists());
+    crate::ops::native_fs::unpack_patched_nca_generic(&source, &base, &input, &keys, &cancel)?;
+    let r1 = input.join("romfs-section1");
+    let r2 = input.join("romfs-section2");
+    let exefs = input.join("exefs");
+    assert_eq!(
+        stage590_tree(&r1)?,
+        stage590_tree(&root.join("reference/section1"))?
+    );
+    assert_eq!(
+        stage590_tree(&r2)?,
+        stage590_tree(&root.join("reference/section2"))?
+    );
+    let secondary = stage590_tree(&r2)?;
+    fs::write(r1.join("stage620.txt"), b"primary only")?;
+    let rebuilt = temp.path().join("rebuilt.nca");
+    let stats = repack_nca_indexed(&source, &input, Some(&exefs), &rebuilt, &keys, &cancel)?;
+    assert_eq!((stats.romfs_files, stats.exefs_files), (9, 3));
+    let native = temp.path().join("native");
+    crate::ops::native_fs::unpack_nca(&rebuilt, &native, &keys, &cancel)?;
+    let reference = temp.path().join("oracle");
+    fs::create_dir(&reference)?;
+    let ref1 = reference.join("s1");
+    let ref2 = reference.join("s2");
+    let refexe = reference.join("exefs");
+    stage590_reference(
+        &rebuilt,
+        &prod,
+        &[
+            ("--section1dir", &ref1),
+            ("--section2dir", &ref2),
+            ("--exefsdir", &refexe),
+        ],
+        &reference,
+    )?;
+    for (expected, got, oracle) in [
+        (&r1, native.join("romfs-section1"), ref1),
+        (&r2, native.join("romfs-section2"), ref2),
+        (&exefs, native.join("exefs"), refexe),
+    ] {
+        assert_eq!(stage590_tree(expected)?, stage590_tree(&got)?);
+        assert_eq!(stage590_tree(expected)?, stage590_tree(&oracle)?);
+    }
+    assert_eq!(stage590_tree(&native.join("romfs-section2"))?, secondary);
+    assert_eq!(fs::read(&base)?, original_base);
+    assert_eq!(fs::read(&source)?, original);
+    let info = decrypt_header(&original, &keys)?;
+    let second = info.sections.iter().find(|s| s.index == 2).unwrap();
+    let mut bad = original.clone();
+    bad[second.offset as usize] ^= 1;
+    let bad_path = temp.path().join("bad.nca");
+    fs::write(&bad_path, bad)?;
+    let bad_out = temp.path().join("bad-output");
+    let err = crate::ops::native_fs::unpack_patched_nca_generic(
+        &bad_path, &base, &bad_out, &keys, &cancel,
+    )
+    .unwrap_err();
+    assert!(crate::integrity::is_mismatch(&err));
+    // Independent LibHac-qualified plaintext indirect source. Rebuild its
+    // logical RomFS without inventing an AES-CTR key or retaining the map.
+    let root = qa.join("stage620/plain_program");
+    let prod = root.join("synthetic.keys");
+    let keys = KeySet::load(&prod, None)?;
+    let source = root.join("patch.nca");
+    let base = root.join("base.nca");
+    let input = temp.path().join("plain");
+    crate::ops::native_fs::unpack_patched_nca(&source, &base, &input, &keys, &cancel, true, false)?;
+    assert_eq!(
+        stage590_tree(&input.join("romfs"))?,
+        stage590_tree(&root.join("reference/section1"))?
+    );
+    let plain = temp.path().join("plain-rebuilt.nca");
+    repack_nca(
+        &source,
+        Some(&input.join("romfs")),
+        None,
+        &plain,
+        &keys,
+        &cancel,
+    )?;
+    let oracle = temp.path().join("plain-oracle");
+    stage590_reference(&plain, &prod, &[("--section1dir", &oracle)], temp.path())?;
+    assert_eq!(
+        stage590_tree(&oracle)?,
+        stage590_tree(&input.join("romfs"))?
+    );
+    println!(
+        "STAGE608 mixed 12 files exact, secondary preserved, corrupted replacement rejected; plain indirect 4 files exact"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "LibHac independent readback of newly encoded multi-leaf compressed RomFS"]
+fn stage615_compressed_multileaf_control_independent_readback() -> Result<()> {
+    let root = std::env::current_dir()?.join("_qa/stage590/fixtures");
+    let prod = root.join("synthetic.keys");
+    let keys = KeySet::load(&prod, None)?;
+    let cancel = AtomicBool::new(false);
+    let temp = tempfile::tempdir()?;
+    let source = root.join("control_ctr.nca");
+    let input = temp.path().join("input");
+    crate::ops::native_fs::unpack_nca(&source, &input, &keys, &cancel)?;
+    let romfs = input.join("romfs");
+    // >683 blocks requires multiple BucketTree entry leaves. Sparse zeros
+    // and nonzero marker blocks exercise both zero and LZ4 storage entries.
+    let p = romfs.join("large.bin");
+    let mut f = File::create_new(&p)?;
+    f.set_len(46 * 1024 * 1024 + 123)?;
+    for offset in [0, 32 * 1024 * 1024, 45 * 1024 * 1024] {
+        f.seek(SeekFrom::Start(offset))?;
+        f.write_all(&vec![0xa6; 65536])?;
+    }
+    f.flush()?;
+    drop(f);
+    let output = temp.path().join("multi.nca");
+    let stats = repack_nca(&source, Some(&romfs), None, &output, &keys, &cancel)?;
+    assert!(stats.bytes < 2 * 1024 * 1024);
+    let info = decrypt_header(&fs::read(&output)?, &keys)?;
+    let header = &info.decrypted_header[0x400..0x600];
+    let count = u32::from_le_bytes(header[0x190..0x194].try_into()?);
+    assert!(count > 682);
+    let oracle = temp.path().join("oracle");
+    stage590_reference(&output, &prod, &[("--romfsdir", &oracle)], temp.path())?;
+    assert_eq!(stage590_tree(&oracle)?, stage590_tree(&romfs)?);
+    println!(
+        "STAGE615 encoded_entries={count} rebuilt_bytes={} logical_payload={} LibHac_exact=true",
+        stats.bytes,
+        fs::metadata(p)?.len()
+    );
     Ok(())
 }
 
@@ -354,6 +514,60 @@ fn keys() -> KeySet {
         prod,
         title: HashMap::new(),
     }
+}
+
+#[test]
+fn stage596_invalid_native_cnmt_does_not_retry_helper() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("meta");
+    fs::create_dir(&dir)?;
+    let mut invalid = vec![0u8; 0x40];
+    invalid[0x0c] = 0x80;
+    invalid[0x10..0x12].copy_from_slice(&100u16.to_le_bytes());
+    fs::write(dir.join("invalid.cnmt"), invalid)?;
+    let (mut header, section) = fake_exefs_section(&dir, temp.path())?;
+    header[0x2c..0x30].copy_from_slice(&2u32.to_le_bytes());
+    let keys = keys();
+    let nca = temp.path().join("invalid.cnmt.nca");
+    synthetic_nca(&nca, &keys, 1, &[(header, section)])?;
+    let prod = temp.path().join("synthetic.keys");
+    let body = keys
+        .prod
+        .iter()
+        .map(|(k, v)| format!("{k} = {}\n", hex::encode(v)))
+        .collect::<String>();
+    fs::write(&prod, body)?;
+    let helper = temp.path().join("hactoolnet.exe");
+    fs::write(
+        &helper,
+        b"not executable; native semantic errors must not launch it",
+    )?;
+    let output = temp.path().join("no-retry");
+    let cancel = AtomicBool::new(false);
+    assert!(
+        crate::ops::cnmt::parse_cnmt_nca_file(
+            &nca,
+            "invalid.cnmt.nca",
+            &output,
+            &helper,
+            &prod,
+            &cancel
+        )
+        .is_err()
+    );
+    assert!(!output.exists());
+    let nsp = temp.path().join("invalid.nsp");
+    crate::formats::pfs0::build_from_paths(&[("invalid.cnmt.nca".into(), nca)], &nsp)?;
+    let entries = crate::ops::container::list_entries(&nsp, true)?;
+    let error = crate::ops::cnmt::read_cnmt_from_container_entry(&nsp, &entries[0], &keys, &cancel)
+        .unwrap_err();
+    assert!(crate::integrity::is_mismatch(&error));
+    let error =
+        crate::ops::cnmt::extract_and_parse_cnmts(&nsp, &entries, &output, &helper, &prod, &cancel)
+            .unwrap_err();
+    assert!(crate::integrity::is_mismatch(&error));
+    assert!(fs::read_dir(output)?.next().is_none());
+    Ok(())
 }
 
 #[test]

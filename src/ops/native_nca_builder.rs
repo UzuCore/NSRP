@@ -14,7 +14,10 @@ mod stage62_tests;
 use crate::{
     crypto::{nca_ctr_xcrypt_range, nca_xts_transform, nca_xts_transform_range},
     formats::{
-        bktr::{collect_relocations_from_reader, verify_patch_metadata_integrity},
+        bktr::{
+            collect_plain_indirect, collect_relocations_from_reader, plain_indirect_extent,
+            verify_patch_metadata_integrity,
+        },
         nca::{
             NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, decrypt_header, derive_section_key,
             derive_xts_section_key,
@@ -24,7 +27,8 @@ use crate::{
     keys::KeySet,
     ops::{
         native_compressed::{
-            CompressedBktrReader, validate_compressed_bktr_layout_after_verified_patch,
+            CompressedBktrReader, encode_storage,
+            validate_compressed_bktr_layout_after_verified_patch,
             validate_standalone_compressed_layout,
         },
         native_meta::{SectionReader, supports_xts_partition, supports_xts_romfs},
@@ -158,7 +162,7 @@ fn flattened_bktr_header(header: &[u8]) -> Vec<u8> {
     // The newly materialized full section instead uses ordinary AES-CTR (3).
     // Keep the original CTR nonce and IVFC geometry, but remove both trees
     // and the obsolete compression mapping over the IVFC data level.
-    result[4] = 3;
+    result[4] = if header[4] == 1 { 1 } else { 3 };
     result[5] = 0;
     result[0x100..0x140].fill(0);
     result[0x178..0x1a0].fill(0);
@@ -556,7 +560,8 @@ fn repack_nca_impl(
             .collect::<HashSet<_>>();
         ensure!(
             info.content_type == 0
-                && slots == HashSet::from([(1usize, 4u8), (2, 4)])
+                && (slots == HashSet::from([(1usize, 4u8), (2, 4)])
+                    || slots == HashSet::from([(1usize, 4u8), (2, 1)]))
                 && sections.len() == 3
                 && sections
                     .iter()
@@ -599,7 +604,9 @@ fn repack_nca_impl(
             && matches!(section.encryption_type, 1..=3)
             && fs[0xc8..0xe8].iter().any(|b| *b != 0)
             && validate_standalone_compressed_layout(fs, section.size).is_ok();
-        let flatten_bktr = section.encryption_type == 4
+        let plain_indirect =
+            section.encryption_type == 1 && plain_indirect_extent(fs, section.size).is_some();
+        let flatten_bktr = (section.encryption_type == 4 || plain_indirect)
             && info.content_type == 0
             && (modified_romfs.is_some() || indexed_root.is_some())
             && (fs[2], fs[3]) == (0, 3);
@@ -617,7 +624,7 @@ fn repack_nca_impl(
                 && metadata_type_supported,
             "NCA contains compressed, sparse or unsupported filesystem storage"
         );
-        if flatten_bktr {
+        if flatten_bktr && !plain_indirect {
             validate_bktr_header(fs, section.size)?;
         }
         let at = 0x280 + section.index * 0x20;
@@ -671,11 +678,29 @@ fn repack_nca_impl(
     // physical patch section. Validate its relocation tree and logical end
     // before using those descriptors to allocate the new standalone image.
     for section in &sections {
+        let at = 0x400 + section.index * 0x200;
+        let fs_header = &info.decrypted_header[at..at + 0x200];
+        if section.encryption_type == 1 && plain_indirect_extent(fs_header, section.size).is_some()
+        {
+            let (relocations, _) = collect_plain_indirect(
+                &mut input,
+                0,
+                nca_size,
+                section.offset,
+                section.size,
+                fs_header,
+            )?;
+            ensure!(
+                relocations.virtual_size <= MAX_OUTPUT && !relocations.entries.is_empty(),
+                "Invalid plain overlay logical size"
+            );
+            ivfc_levels(fs_header, relocations.virtual_size)?;
+            bktr_logical_sizes[section.index] = Some(relocations.virtual_size);
+            continue;
+        }
         if section.encryption_type != 4 {
             continue;
         }
-        let at = 0x400 + section.index * 0x200;
-        let fs_header = &info.decrypted_header[at..at + 0x200];
         // The newer patch metadata hash extension must authenticate both
         // physical lookup trees before flattening them to plain AES-CTR.
         verify_patch_metadata_integrity(
@@ -740,7 +765,7 @@ fn repack_nca_impl(
             let dest = scratch
                 .path()
                 .join(format!("section_{}.bin", section.index));
-            let mut normalized = if section.encryption_type == 4 {
+            let mut normalized = if bktr_logical_sizes[section.index].is_some() {
                 flattened_bktr_header(fs_header)
             } else {
                 fs_header.to_vec()
@@ -748,7 +773,61 @@ fn repack_nca_impl(
             // The new RomFS tree contains logical decompressed files.
             normalized[0x178..0x1a0].fill(0);
             let logical_size = bktr_logical_sizes[section.index].unwrap_or(section.size);
-            let header = rebuild_romfs_section(&normalized, logical_size, &image, &dest, cancel)?;
+            // Preserve compression on independently qualified standalone
+            // Control sections when it actually saves space. Existing BKTR
+            // Program flattening semantics stay unchanged.
+            let encoded_image = scratch
+                .path()
+                .join(format!("compressed-{}.img", section.index));
+            let compressed =
+                if info.content_type == 2 && fs_header[0x178..0x1a0].iter().any(|b| *b != 0) {
+                    let mut src = File::open(&image)?;
+                    let length = src.metadata()?.len();
+                    let mut encoded = File::create_new(&encoded_image)?;
+                    let result = encode_storage(&mut src, length, &mut encoded, cancel)?;
+                    encoded.flush()?;
+                    result
+                } else {
+                    None
+                };
+            let mut header = rebuild_romfs_section(
+                &normalized,
+                logical_size,
+                if compressed.is_some() {
+                    &encoded_image
+                } else {
+                    &image
+                },
+                &dest,
+                cancel,
+            )?;
+            if let Some(layout) = compressed {
+                layout.write_descriptor(&mut header);
+                let mut physical = File::open(&dest)?;
+                let len = physical.metadata()?.len();
+                verify_ivfc_reader(&mut physical, &header, len, cancel)?;
+                let mut decoded = CompressedBktrReader::open_standalone(physical, &header, len)?;
+                let mut original = File::open(&image)?;
+                let expected_len = original.metadata()?.len();
+                ensure!(
+                    decoded.logical_size() == expected_len,
+                    "Compressed Control readback length mismatch"
+                );
+                let mut expected = vec![0u8; COPY_BUFFER];
+                let mut actual = vec![0u8; COPY_BUFFER];
+                let mut left = expected_len;
+                while left > 0 {
+                    check(cancel)?;
+                    let n = left.min(COPY_BUFFER as u64) as usize;
+                    original.read_exact(&mut expected[..n])?;
+                    decoded.read_exact(&mut actual[..n])?;
+                    crate::integrity::require_match(
+                        expected[..n] == actual[..n],
+                        "Compressed Control logical readback mismatch",
+                    )?;
+                    left -= n as u64;
+                }
+            }
             images.push(RebuiltSection {
                 index: section.index,
                 image: dest,
@@ -826,7 +905,7 @@ fn repack_nca_impl(
             size
         } else {
             ensure!(
-                section.encryption_type != 4,
+                bktr_logical_sizes[section.index].is_none(),
                 "BKTR sections cannot be copied into a standalone NCA"
             );
             let unchanged_key = if section.encryption_type == 3 {

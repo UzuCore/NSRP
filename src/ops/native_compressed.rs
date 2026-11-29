@@ -13,8 +13,11 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::VecDeque,
-    io::{self, Read, Seek, SeekFrom},
-    sync::Arc,
+    io::{self, Read, Seek, SeekFrom, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -27,6 +30,176 @@ const DECODE_CACHE_BLOCKS: usize = 4;
 const MAX_IMAGE: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_INDEX_ENTRIES: usize = 1_000_000;
 const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Encode an independent LZ4 block using a bounded four-byte match table.
+/// The final five bytes are always literals and the final match starts at
+/// least twelve bytes before the end, as required by the LZ4 block format.
+/// No external codec or executable is needed.
+fn encode_lz4_block(src: &[u8], table: &mut [usize], out: &mut Vec<u8>) {
+    fn length(out: &mut Vec<u8>, mut n: usize) {
+        while n >= 255 {
+            out.push(255);
+            n -= 255;
+        }
+        out.push(n as u8);
+    }
+    table.fill(usize::MAX);
+    out.clear();
+    let mut anchor = 0usize;
+    let mut i = 0usize;
+    while i + 12 <= src.len() {
+        let word = u32::from_le_bytes(src[i..i + 4].try_into().unwrap());
+        let hash = (word.wrapping_mul(0x9e3779b1) >> 16) as usize;
+        let prior = std::mem::replace(&mut table[hash], i);
+        if prior == usize::MAX
+            || i - prior > u16::MAX as usize
+            || src[prior..prior + 4] != src[i..i + 4]
+        {
+            i += 1;
+            continue;
+        }
+        let mut matched = 4;
+        while i + matched < src.len() - 5 && src[prior + matched] == src[i + matched] {
+            matched += 1;
+        }
+        let literals = i - anchor;
+        let m = matched - 4;
+        out.push(((literals.min(15) << 4) | m.min(15)) as u8);
+        if literals >= 15 {
+            length(out, literals - 15);
+        }
+        out.extend_from_slice(&src[anchor..i]);
+        out.extend_from_slice(&((i - prior) as u16).to_le_bytes());
+        if m >= 15 {
+            length(out, m - 15);
+        }
+        i += matched;
+        anchor = i;
+    }
+    let literals = src.len() - anchor;
+    out.push((literals.min(15) << 4) as u8);
+    if literals >= 15 {
+        length(out, literals - 15);
+    }
+    out.extend_from_slice(&src[anchor..]);
+}
+
+/// Description of a compressed physical data layer (data + BucketTree).
+/// Only use this after the caller has built a fully verified logical image.
+pub(crate) struct EncodedStorage {
+    pub(crate) size: u64,
+    pub(crate) index_offset: u64,
+    pub(crate) index_bytes: u64,
+    pub(crate) entry_count: u32,
+}
+
+impl EncodedStorage {
+    pub(crate) fn write_descriptor(&self, fs: &mut [u8]) {
+        fs[0x178..0x1a0].fill(0);
+        fs[0x178..0x180].copy_from_slice(&self.index_offset.to_le_bytes());
+        fs[0x180..0x188].copy_from_slice(&self.index_bytes.to_le_bytes());
+        fs[0x188..0x18c].copy_from_slice(b"BKTR");
+        fs[0x18c..0x190].copy_from_slice(&1u32.to_le_bytes());
+        fs[0x190..0x194].copy_from_slice(&self.entry_count.to_le_bytes());
+    }
+}
+
+/// Write a compact physical data layer in bounded 64 KiB blocks. The caller
+/// supplies private scratch output, not an existing published archive. Return
+/// None if compression plus the index would not save bytes. In that case the
+/// scratch output is disposable and the original logical image is retained.
+pub(crate) fn encode_storage<R: Read, W: Write>(
+    source: &mut R,
+    length: u64,
+    output: &mut W,
+    cancel: &AtomicBool,
+) -> Result<Option<EncodedStorage>> {
+    ensure!(
+        (1..=MAX_IMAGE).contains(&length),
+        "Compression logical size outside supported range"
+    );
+    let count = usize::try_from(length.div_ceil(MAX_BLOCK as u64))?;
+    let per_leaf = (NODE_SIZE - 0x10) / RECORD_SIZE;
+    let buckets = count.div_ceil(per_leaf);
+    let index_bytes = (buckets + 1) * NODE_SIZE;
+    if index_bytes > MAX_INDEX_BYTES
+        || buckets > (NODE_SIZE - 0x10) / 8
+        || count > MAX_INDEX_ENTRIES
+        || index_bytes as u64 >= length
+    {
+        return Ok(None);
+    }
+    let mut index = vec![0u8; index_bytes];
+    index[4..8].copy_from_slice(&(buckets as u32).to_le_bytes());
+    index[8..16].copy_from_slice(&length.to_le_bytes());
+    let mut buffer = vec![0u8; MAX_BLOCK];
+    let mut dictionary = vec![usize::MAX; 65536];
+    let mut encoded = Vec::with_capacity(MAX_BLOCK + 512);
+    let mut physical = 0u64;
+    for i in 0..count {
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        let logical = i as u64 * MAX_BLOCK as u64;
+        let n = (length - logical).min(MAX_BLOCK as u64) as usize;
+        source.read_exact(&mut buffer[..n])?;
+        let block = &buffer[..n];
+        let bucket = i / per_leaf;
+        let leaf = (bucket + 1) * NODE_SIZE;
+        if i % per_leaf == 0 {
+            let root_at = 0x10 + bucket * 8;
+            index[root_at..root_at + 8].copy_from_slice(&logical.to_le_bytes());
+            index[leaf..leaf + 4].copy_from_slice(&(bucket as u32).to_le_bytes());
+            index[leaf + 4..leaf + 8]
+                .copy_from_slice(&((count - i).min(per_leaf) as u32).to_le_bytes());
+            let end = (logical + per_leaf as u64 * MAX_BLOCK as u64).min(length);
+            index[leaf + 8..leaf + 16].copy_from_slice(&end.to_le_bytes());
+        }
+        let at = leaf + 0x10 + (i % per_leaf) * RECORD_SIZE;
+        index[at..at + 8].copy_from_slice(&logical.to_le_bytes());
+        // Keep the first block plain, including small filesystem headers.
+        let mut kind = 0u8;
+        let mut payload = block;
+        if i != 0 {
+            if block.iter().all(|b| *b == 0) {
+                kind = 1;
+                payload = &[];
+            } else {
+                encode_lz4_block(block, &mut dictionary, &mut encoded);
+                let padding = (16 - physical % 16) % 16;
+                if encoded.len() as u64 + padding < n as u64 {
+                    output.write_all(&[0; 16][..padding as usize])?;
+                    physical += padding;
+                    kind = 3;
+                    payload = &encoded;
+                }
+            }
+        }
+        index[at + 8..at + 16].copy_from_slice(&physical.to_le_bytes());
+        index[at + 16] = kind;
+        index[at + 20..at + 24].copy_from_slice(&(payload.len() as i32).to_le_bytes());
+        output.write_all(payload)?;
+        physical += payload.len() as u64;
+        // Physical storage only grows, so there is no later savings once
+        // the maximum possible final size has already been reached.
+        if physical + index_bytes as u64 >= length {
+            return Ok(None);
+        }
+    }
+    let padding = (512 - physical % 512) % 512;
+    let index_offset = physical + padding;
+    let size = index_offset + index_bytes as u64;
+    if size >= length {
+        return Ok(None);
+    }
+    output.write_all(&[0; 512][..padding as usize])?;
+    output.write_all(&index)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    Ok(Some(EncodedStorage {
+        size,
+        index_offset,
+        index_bytes: index_bytes as u64,
+        entry_count: count as u32,
+    }))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Compression {
@@ -714,6 +887,59 @@ impl<R> Seek for CompressedBktrReader<R> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn stage613_lz4_encoder_boundaries_and_incompressible_storage() -> Result<()> {
+        let mut table = vec![usize::MAX; 65536];
+        let mut encoded = Vec::new();
+        let mut state = 0x12345678u32;
+        for size in [1, 5, 11, 12, 15, 16, 255, 256, 4095, 65535, 65536] {
+            let random = (0..size)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    state as u8
+                })
+                .collect::<Vec<_>>();
+            for bytes in [
+                random,
+                vec![0x53; size],
+                (0..size).map(|i| (i % 127) as u8).collect(),
+            ] {
+                encode_lz4_block(&bytes, &mut table, &mut encoded);
+                assert_eq!(expand_lz4_block(&encoded, bytes.len())?, bytes);
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let random = (0..200000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            encode_storage(
+                &mut Cursor::new(&random),
+                random.len() as u64,
+                &mut Vec::new(),
+                &cancel
+            )?
+            .is_none()
+        );
+        assert!(
+            encode_storage(
+                &mut Cursor::new(&random),
+                random.len() as u64,
+                &mut Vec::new(),
+                &AtomicBool::new(true)
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn stage454_bounded_decode_cache_avoids_repeated_decompression() -> Result<()> {

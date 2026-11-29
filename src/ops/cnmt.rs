@@ -102,7 +102,13 @@ pub(crate) fn read_cnmt_from_container_entry(
         )?
     };
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    parse_cnmt(&raw, name)
+    parse_cnmt(&raw, name).map_err(|error| {
+        // A successfully extracted payload cannot become valid merely by
+        // running another NCA reader. Do not retry semantic CNMT corruption.
+        crate::integrity::require_match(false, "Native CNMT payload is invalid")
+            .unwrap_err()
+            .context(error)
+    })
 }
 
 /// XCI/XCZ에서 secure 파티션을 우선 사용하되, 구형 병합 도구가 Update/DLC의
@@ -599,19 +605,18 @@ pub fn parse_cnmt_nca_file(
 ) -> Result<CnmtInfo> {
     // No temporary plaintext or external process for supported CNMT NCAs.
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    let native = (|| -> Result<CnmtInfo> {
+    let native = (|| -> Result<Vec<u8>> {
         let keys = KeySet::load_with_local_title_keys(prod_keys)?;
-        let raw = read_cnmt_from_nca_region_with_cancel(
+        read_cnmt_from_nca_region_with_cancel(
             nca_path,
             0,
             fs::metadata(nca_path)?.len(),
             &keys,
             Some(cancel),
-        )?;
-        parse_cnmt(&raw, nca_name.to_owned())
+        )
     })();
     let native_error = match native {
-        Ok(info) => return Ok(info),
+        Ok(raw) => return parse_cnmt(&raw, nca_name.to_owned()),
         Err(error) => error,
     };
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");

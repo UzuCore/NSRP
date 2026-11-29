@@ -85,7 +85,7 @@ pub(crate) fn read_cnmt_from_nca_bytes_with_cancel(
     )
 }
 
-fn read_cnmt_from_nca_reader<R: Read + Seek>(
+pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
     file: &mut R,
     container_size: u64,
     nca_offset: u64,

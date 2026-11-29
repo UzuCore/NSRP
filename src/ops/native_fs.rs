@@ -403,23 +403,38 @@ fn unpack_patched_nca_impl(
             qualified_indirect_overlay(fs, section)
         })
         .collect::<Vec<_>>();
-    let multiple = overlays.len() > 1;
-    ensure!(
-        !overlays.is_empty() && (!multiple || allow_multiple),
-        "Multiple indirect RomFS overlays require compatibility validation"
-    );
     let romfs_count = patch_info
         .sections
         .iter()
         .filter(|s| patch_info.decrypted_header[0x402 + s.index * 0x200] == 0)
         .count();
+    let multiple = romfs_count > 1;
     ensure!(
-        romfs_count == overlays.len(),
-        "Mixed replacement and indirect RomFS require separate qualification"
+        !overlays.is_empty() && romfs_count >= overlays.len() && (!multiple || allow_multiple),
+        "Multiple RomFS sections require indexed extraction"
     );
+    // Only the qualified two-slot mixed layout is new here: one overlay
+    // and one fully authenticated, ordinary plaintext replacement.
+    if romfs_count > overlays.len() {
+        ensure!(
+            romfs_count == 2
+                && overlays.len() == 1
+                && overlays[0].index == 1
+                && overlays[0].encryption_type == 4
+                && patch_info.sections.iter().any(|s| {
+                    let f = &patch_info.decrypted_header
+                        [0x400 + s.index * 0x200..0x600 + s.index * 0x200];
+                    s.index == 2
+                        && f[2..6] == [0, 3, 1, 0]
+                        && f[0xc8..0xe8].iter().any(|b| *b != 0)
+                        && f[0x100..0x200].iter().all(|b| *b == 0)
+                }),
+            "Mixed RomFS layout is not the qualified replacement/overlay pair"
+        );
+    }
     if multiple {
         ensure!(
-            patch_info.sections.len() - overlays.len() <= 1,
+            patch_info.sections.len() - romfs_count <= 1,
             "Multiple PartitionFS companions require separate qualification"
         );
     }
@@ -471,7 +486,8 @@ fn unpack_patched_nca_impl(
                 && fs[4] == section.encryption_type
                 && (matches!(section.encryption_type, 1 | 3)
                     || overlay
-                    || supports_xts_partition(fs, section)),
+                    || supports_xts_partition(fs, section)
+                    || supports_xts_romfs(fs, section)),
             "Patch NCA section type requires legacy fallback"
         );
         if !overlay {
@@ -598,7 +614,9 @@ fn unpack_patched_nca_impl(
             if (!want_romfs && fs[2] == 0) || (!want_exefs && fs[2] == 1) {
                 continue;
             }
-            let mut reader = if section.encryption_type == 2 {
+            let mut reader = if section.encryption_type == 2 && fs[2] == 0 {
+                SectionReader::new_xts_romfs(&mut patch, 0, section, &patch_info, keys)?
+            } else if section.encryption_type == 2 {
                 SectionReader::new_verified_xts_partition(
                     &mut patch,
                     0,
@@ -616,7 +634,11 @@ fn unpack_patched_nca_impl(
                 fs,
                 section.size,
                 output,
-                "romfs",
+                &if multiple {
+                    format!("romfs-section{}", section.index)
+                } else {
+                    "romfs".to_owned()
+                },
                 cancel,
                 &mut stats,
                 want_romfs,

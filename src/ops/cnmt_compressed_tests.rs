@@ -190,6 +190,7 @@ fn stage451_real_native_merge_compress_split_patch() -> Result<()> {
     fs::create_dir_all(&patch)?;
     let marker = b"NSRP isolated native patch verification\n";
     fs::write(patch.join("nsrp_qa_probe.txt"), marker)?;
+    let patch_started = std::time::Instant::now();
     let patched = patch_packages(
         &split,
         &[patch.parent().unwrap().to_path_buf()],
@@ -207,6 +208,10 @@ fn stage451_real_native_merge_compress_split_patch() -> Result<()> {
         &mut log,
     )?;
     let entries = crate::ops::container::list_entries(&patched, true)?;
+    println!(
+        "STAGE616_PATCH_LATENCY elapsed_ms={}",
+        patch_started.elapsed().as_millis()
+    );
     let infos = entries
         .iter()
         .filter(|e| is_cnmt_container_entry(&e.name))
