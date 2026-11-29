@@ -144,7 +144,7 @@ pub(crate) fn validate_compressed_bktr_layout_after_verified_patch(
 }
 
 /// The same bounded CompressionStorage geometry is supported on a
-/// standalone plain/CTR RomFS. Never treat sparse or indirect storage as
+/// standalone plain/CTR RomFS or authenticated PartitionFS. Never treat sparse or indirect storage as
 /// a standalone physical reader.
 pub(crate) fn validate_standalone_compressed_layout(
     fs: &[u8],
@@ -181,18 +181,25 @@ fn validate_compressed_bktr_layout_inner(
                 && fs[5] == 0
                 && fs[0xc8..0xe8].iter().any(|&b| b != 0))
     };
+    let partition = standalone
+        && (fs[2], fs[3]) == (1, 2)
+        && read_u32(fs, 0x2c)? == 2
+        && fs[8..40].iter().any(|b| *b != 0);
     ensure!(
-        (fs[2], fs[3]) == (0, 3)
+        (partition || ((fs[2], fs[3]) == (0, 3) && &fs[8..12] == b"IVFC"))
             && crypto_supported
             && metadata_storage_supported
-            && &fs[8..12] == b"IVFC"
             && fs[0x148..0x178].iter().all(|&b| b == 0)
             && fs[0x194..0x1a0].iter().all(|&b| b == 0),
         "unsupported compressed BKTR filesystem"
     );
-    let levels = read_u32(fs, 0x14)?;
-    ensure!((2..=7).contains(&levels), "invalid compressed IVFC levels");
-    let level_at = 0x18 + (levels as usize - 2) * 0x18;
+    let level_at = if partition {
+        0x40
+    } else {
+        let levels = read_u32(fs, 0x14)?;
+        ensure!((2..=7).contains(&levels), "invalid compressed IVFC levels");
+        0x18 + (levels as usize - 2) * 0x18
+    };
     let data_offset = read_u64(fs, level_at)?;
     let physical_data_size = read_u64(fs, level_at + 8)?;
     let data_end = data_offset
@@ -205,7 +212,8 @@ fn validate_compressed_bktr_layout_inner(
     let aligned_end = data_end.checked_add(0x3fff).map(|n| n & !0x3fff);
     ensure!(
         data_end == physical_virtual_size
-            || (fs[0xc8..0xe8].iter().any(|&b| b != 0)
+            || (!partition
+                && fs[0xc8..0xe8].iter().any(|&b| b != 0)
                 && aligned_end == Some(physical_virtual_size)),
         "compressed data-level range mismatch: data_end={data_end} storage={physical_virtual_size}"
     );

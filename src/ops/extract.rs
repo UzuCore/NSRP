@@ -32,8 +32,26 @@ pub struct ExtractOptions {
     pub unpack_nca: bool,
 }
 
-/// Resolve only unambiguous single-Program Application/Patch pairs. The
-/// update extended header must identify the exact Application title.
+/// Resolve unambiguous Application/Patch Program pairs by content ID and
+/// IdOffset, never the order of rows. Reject incomplete/duplicate tables.
+fn program_offsets(info: &CnmtInfo) -> Option<BTreeMap<u8, &CnmtContent>> {
+    let mut offsets = BTreeMap::new();
+    let mut ids = std::collections::HashSet::new();
+    for content in info.contents.iter().filter(|c| c.content_type == 1) {
+        let row = crate::ops::title_support::find_cnmt_content_row(&info.raw, &content.nca_id)?;
+        if info.raw.get(row + 0x36) != Some(&1) || !ids.insert(content.nca_id.to_ascii_lowercase())
+        {
+            return None;
+        }
+        let offset = *info.raw.get(row + 0x37)?;
+        if offsets.insert(offset, content).is_some() {
+            return None;
+        }
+    }
+    Some(offsets)
+}
+
+/// The update extended header must identify the exact Application title.
 fn paired_program<'a>(
     cnmts: &'a [CnmtInfo],
     output_name: &str,
@@ -50,11 +68,10 @@ fn paired_program<'a>(
     if updates.next().is_some() || update.raw.len() < 0x30 {
         return None;
     }
-    let mut programs = update.contents.iter().filter(|c| c.content_type == 1);
-    let patch = programs.next()?;
-    if programs.next().is_some() {
-        return None;
-    }
+    let programs = program_offsets(update)?;
+    let (&offset, &patch) = programs
+        .iter()
+        .find(|(_, c)| c.nca_id.eq_ignore_ascii_case(patch_id))?;
     let ext = u16::from_le_bytes(update.raw[0x0e..0x10].try_into().ok()?);
     if ext < 0x10 {
         return None;
@@ -71,19 +88,28 @@ fn paired_program<'a>(
     if bases.next().is_some() {
         return None;
     }
-    let mut programs = base.contents.iter().filter(|c| c.content_type == 1);
-    let original = programs.next()?;
-    if programs.next().is_some() || original.nca_id.eq_ignore_ascii_case(&patch.nca_id) {
-        return None;
-    }
-    let offset = |m: &CnmtInfo, c: &CnmtContent| {
-        let row = crate::ops::title_support::find_cnmt_content_row(&m.raw, &c.nca_id)?;
-        m.raw.get(row + 0x37).copied()
-    };
-    if offset(base, original)? != offset(update, patch)? {
+    let originals = program_offsets(base)?;
+    let &original = originals.get(&offset)?;
+    if original.nca_id.eq_ignore_ascii_case(&patch.nca_id) {
         return None;
     }
     Some((original, patch))
+}
+
+/// A resolved pair is not eligible for a compatibility retry until both
+/// inputs are verified. I/O and decoder failures are not necessarily hash
+/// mismatches, so retain their original error and a separate typed reason.
+#[derive(Debug)]
+struct UnverifiedProgramPair;
+impl std::fmt::Display for UnverifiedProgramPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Selected Program pair could not be verified; compatibility retry refused")
+    }
+}
+impl std::error::Error for UnverifiedProgramPair {}
+
+fn pair_retry_blocked(error: &anyhow::Error) -> bool {
+    crate::integrity::is_mismatch(error) || error.downcast_ref::<UnverifiedProgramPair>().is_some()
 }
 
 fn verify_program_record(
@@ -147,7 +173,7 @@ fn unpack_paired_program(
     let Some((base, patch)) = paired_program(cnmts, output_name) else {
         return Ok(None);
     };
-    let expected = expected_ncas(cnmts)?;
+    let expected = expected_ncas(cnmts).context(UnverifiedProgramPair)?;
     let base_name = format!("{}.nca", base.nca_id);
     let base_ncz = format!("{}.ncz", base.nca_id);
     let mut matches = entries.iter().filter(|e| {
@@ -159,21 +185,22 @@ fn unpack_paired_program(
     if matches.next().is_some() {
         return Ok(None);
     }
-    let Some(base_record) = expected.get(&base_name.to_ascii_lowercase()) else {
-        return Ok(None);
-    };
-    let Some(patch_record) = expected.get(&format!("{}.nca", patch.nca_id.to_ascii_lowercase()))
-    else {
-        return Ok(None);
-    };
-    verify_program_record(patch_path, patch_record, keys, cancel)?;
-    let guard = crate::atomic_file::open_stable_input(package)?;
-    let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+    let base_record = expected
+        .get(&base_name.to_ascii_lowercase())
+        .context(UnverifiedProgramPair)?;
+    let patch_record = expected
+        .get(&format!("{}.nca", patch.nca_id.to_ascii_lowercase()))
+        .context(UnverifiedProgramPair)?;
+    verify_program_record(patch_path, patch_record, keys, cancel).context(UnverifiedProgramPair)?;
+    let guard = crate::atomic_file::open_stable_input(package).context(UnverifiedProgramPair)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&guard).context(UnverifiedProgramPair)?;
     let work = tempfile::Builder::new()
         .prefix("nsrp_program_pair_")
-        .tempdir_in(scratch)?;
+        .tempdir_in(scratch)
+        .context(UnverifiedProgramPair)?;
     let base_path = work.path().join("base.nca");
-    crate::disk_space::ensure_disk_space(work.path(), base_record.size)?;
+    crate::disk_space::ensure_disk_space(work.path(), base_record.size)
+        .context(UnverifiedProgramPair)?;
     let decoded = materialize_entry_verified(
         package,
         base_entry,
@@ -181,13 +208,16 @@ fn unpack_paired_program(
         Some(base_record),
         Some(keys),
         cancel,
-    )?;
+    )
+    .context(UnverifiedProgramPair)?;
     if decoded.is_none() {
-        verify_program_record(&base_path, base_record, keys, cancel)?;
+        verify_program_record(&base_path, base_record, keys, cancel)
+            .context(UnverifiedProgramPair)?;
     }
     let stats =
         native_fs::unpack_patched_nca(patch_path, &base_path, output, keys, cancel, true, true)?;
-    crate::atomic_file::check_stable_input(package, &guard, &stamp)?;
+    crate::atomic_file::check_stable_input(package, &guard, &stamp)
+        .context(UnverifiedProgramPair)?;
     Ok(Some((stats, base_entry.name.clone())))
 }
 
@@ -224,6 +254,127 @@ fn stage484_program_pair_rejects_ambiguous_metadata() -> Result<()> {
     let mut multiple = patch.clone();
     multiple.contents.push(base.contents[0].clone());
     assert!(paired_program(&[base, multiple], &name).is_none());
+    Ok(())
+}
+
+#[cfg(test)]
+fn stage530_test_program_meta(
+    kind: u8,
+    app: u64,
+    rows: &[([u8; 32], u64, u8)],
+) -> Result<CnmtInfo> {
+    let ext = if kind == 0x80 { 16usize } else { 24 };
+    let start = 0x20 + ext;
+    let mut raw = vec![0u8; start + rows.len() * 0x38 + 32];
+    let id = if kind == 0x80 { app } else { app + 0x800 };
+    raw[..8].copy_from_slice(&id.to_le_bytes());
+    raw[0x0c] = kind;
+    raw[0x0e..0x10].copy_from_slice(&(ext as u16).to_le_bytes());
+    raw[0x10..0x12].copy_from_slice(&(rows.len() as u16).to_le_bytes());
+    raw[0x20..0x28].copy_from_slice(&app.to_le_bytes());
+    for (i, (hash, size, offset)) in rows.iter().enumerate() {
+        let at = start + i * 0x38;
+        raw[at..at + 32].copy_from_slice(hash);
+        raw[at + 32..at + 48].copy_from_slice(&hash[..16]);
+        raw[at + 48..at + 54].copy_from_slice(&size.to_le_bytes()[..6]);
+        raw[at + 54] = 1;
+        raw[at + 55] = *offset;
+    }
+    crate::ops::cnmt::parse_cnmt(&raw, "synthetic.cnmt.nca")
+}
+
+#[test]
+fn stage507_multiple_programs_match_exact_id_offset() -> Result<()> {
+    let app = 0x0100000000020000;
+    let b = stage530_test_program_meta(0x80, app, &[([0x11; 32], 16, 0), ([0x22; 32], 16, 3)])?;
+    let u = stage530_test_program_meta(0x81, app, &[([0x33; 32], 16, 3), ([0x44; 32], 16, 0)])?;
+    let infos = [b.clone(), u.clone()];
+    for (p, expected) in [(0, 0x22), (1, 0x11)] {
+        let name = format!("{}.nca", u.contents[p].nca_id);
+        let (base, patch) =
+            paired_program(&infos, &name).context("Missing exact multi-Program pair")?;
+        assert_eq!(base.hash, [expected; 32]);
+        assert_eq!(patch.hash, u.contents[p].hash);
+    }
+    let duplicate =
+        stage530_test_program_meta(0x80, app, &[([0x11; 32], 16, 3), ([0x22; 32], 16, 3)])?;
+    assert!(
+        paired_program(
+            &[duplicate, u.clone()],
+            &format!("{}.nca", u.contents[0].nca_id)
+        )
+        .is_none()
+    );
+    let duplicate_id =
+        stage530_test_program_meta(0x81, app, &[([0x33; 32], 16, 3), ([0x33; 32], 16, 0)])?;
+    assert!(paired_program(&[b, duplicate_id], &format!("{}.nca", u.contents[0].nca_id)).is_none());
+    Ok(())
+}
+
+#[test]
+fn stage503_unverified_compressed_base_never_enters_compatibility_retry() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let f = crate::ops::cnmt::compressed_tests::fixture(temp.path(), false)?;
+    let base_hash: [u8; 32] = Sha256::digest(&f.nca).into();
+    let patch = temp.path().join("patch.nca");
+    fs::write(&patch, b"verified synthetic patch bytes")?;
+    let patch_hash: [u8; 32] = Sha256::digest(fs::read(&patch)?).into();
+    let app = 0x0100000000020000;
+    let infos = [
+        stage530_test_program_meta(0x80, app, &[(base_hash, f.nca.len() as u64, 0)])?,
+        stage530_test_program_meta(0x81, app, &[(patch_hash, fs::metadata(&patch)?.len(), 0)])?,
+    ];
+    let name = format!("{}.nca", hex::encode(&patch_hash[..16]));
+    let base_name = format!("{}.ncz", hex::encode(&base_hash[..16]));
+    let entry = crate::ops::container::list_entries(&f.nsz, true)?
+        .into_iter()
+        .find(|e| e.name.ends_with(".ncz"))
+        .context("Missing fixture NCZ")?;
+    let mut malformed = entry.clone();
+    malformed.name = base_name.clone();
+    malformed.size = 8;
+    let mut wrong_size = entry.clone();
+    wrong_size.name = base_name;
+    let scratch = temp.path().join("scratch");
+    fs::create_dir(&scratch)?;
+    let out = temp.path().join("output");
+    let cancel = AtomicBool::new(false);
+    let error = unpack_paired_program(
+        &patch,
+        &name,
+        &f.nsz,
+        &[malformed],
+        &infos,
+        &scratch,
+        &out,
+        &f.keys,
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(pair_retry_blocked(&error));
+    let wrong = [
+        stage530_test_program_meta(0x80, app, &[(base_hash, f.nca.len() as u64 + 1, 0)])?,
+        infos[1].clone(),
+    ];
+    let error = unpack_paired_program(
+        &patch,
+        &name,
+        &f.nsz,
+        &[wrong_size],
+        &wrong,
+        &scratch,
+        &out,
+        &f.keys,
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(pair_retry_blocked(&error));
+    assert!(!out.exists());
+    assert_eq!(fs::read_dir(scratch)?.count(), 0);
+    assert_eq!(fs::read(patch)?, b"verified synthetic patch bytes");
+    assert!(!pair_retry_blocked(&anyhow::anyhow!(
+        "unsupported filesystem"
+    )));
     Ok(())
 }
 
@@ -373,20 +524,18 @@ pub fn extract(
         let cnmt_temp = tempfile::Builder::new()
             .prefix("nsrp_extract_cnmt_")
             .tempdir_in(workspace)?;
-        let repair_cnmts = if let Some(cnmts) = discovered_cnmts.clone() {
-            Some(cnmts)
-        } else {
-            extract_and_parse_cnmts(
-                input,
-                &entries,
-                cnmt_temp.path(),
-                hactool,
-                prod_keys,
-                cancel,
-            )
-            .ok()
-        };
-        if let Some(cnmts) = repair_cnmts {
+        if let Some(cnmts) = discovered_cnmts.as_deref() {
+            // Reuse the discovered raw metadata rather than cloning every
+            // CNMT and content table when selected entries contain NCZs.
+            legacy_repair = expected_ncas(cnmts)?;
+        } else if let Ok(cnmts) = extract_and_parse_cnmts(
+            input,
+            &entries,
+            cnmt_temp.path(),
+            hactool,
+            prod_keys,
+            cancel,
+        ) {
             legacy_repair = expected_ncas(&cnmts)?;
         }
         // An extracted NCA must remain usable without relying on title keys
@@ -553,7 +702,7 @@ pub fn extract(
                                     program_base = Some(matched);
                                     return Some(stats);
                                 }
-                                Err(error) if crate::integrity::is_mismatch(&error) => {
+                                Err(error) if pair_retry_blocked(&error) => {
                                     integrity_error = Some(error);
                                     return None;
                                 }
@@ -627,7 +776,7 @@ pub fn extract(
                 "Native NCA extraction failed; LibHac compatibility backend unavailable".to_owned();
             if let Some(error) = integrity_error {
                 detail = format!(
-                    "Native integrity validation failed; compatibility retry refused: {error:#}"
+                    "Native input verification failed; compatibility retry refused: {error:#}"
                 );
             } else if let Ok(hactoolnet) = crate::process::nca_compatibility_tool(hactool) {
                 let mut net_args = vec![

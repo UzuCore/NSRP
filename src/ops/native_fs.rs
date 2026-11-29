@@ -335,8 +335,7 @@ pub fn unpack_patched_nca(
     let patch_size = patch_stamp.length;
     let mut patch_header = [0u8; NCA_XTS_HEADER_SIZE];
     patch.read_exact(&mut patch_header)?;
-    let patch_info = decrypt_header(&patch_header, keys)?;
-    crate::formats::nca::validate_extraction_fs_hashes(&patch_info)?;
+    let patch_info = read_extraction_header(&patch_header, keys)?;
     patch_info.validate_region_size(patch_size)?;
     // A complete replacement filesystem is independent of the base.
     if !patch_info.sections.iter().any(|section| {
@@ -351,16 +350,30 @@ pub fn unpack_patched_nca(
     let base_size = base_stamp.length;
     let mut base_header = [0u8; NCA_XTS_HEADER_SIZE];
     base.read_exact(&mut base_header)?;
-    let base_info = decrypt_header(&base_header, keys)?;
-    crate::formats::nca::validate_extraction_fs_hashes(&base_info)?;
+    let base_info = read_extraction_header(&base_header, keys)?;
     base_info.validate_region_size(base_size)?;
+    // Atmosphere NcaFileSystemDriver opens the original with the exact
+    // patch filesystem index, not the first RomFS in the base NCA.
+    let mut overlays = patch_info.sections.iter().filter(|section| {
+        let fs = &patch_info.decrypted_header
+            [0x400 + section.index * 0x200..0x600 + section.index * 0x200];
+        qualified_indirect_overlay(fs, section)
+    });
+    let overlay_index = overlays.next().context("Missing patch overlay")?.index;
+    ensure!(
+        overlays.next().is_none(),
+        "Multiple indirect RomFS overlays require compatibility validation"
+    );
     let base_romfs = base_info
         .sections
         .iter()
         .find(|section| {
             let fs = &base_info.decrypted_header
                 [0x400 + section.index * 0x200..0x600 + section.index * 0x200];
-            fs[2] == 0 && fs[3] == 3 && matches!(section.encryption_type, 1 | 3)
+            section.index == overlay_index
+                && fs[2] == 0
+                && fs[3] == 3
+                && matches!(section.encryption_type, 1 | 3)
         })
         .context("Base Program has no supported RomFS section")?;
     let base_fs_at = 0x400 + base_romfs.index * 0x200;
@@ -393,7 +406,9 @@ pub fn unpack_patched_nca(
         ensure!(
             matches!((fs[2], fs[3]), (0, 3) | (1, 2))
                 && fs[4] == section.encryption_type
-                && (matches!(section.encryption_type, 1 | 3) || overlay),
+                && (matches!(section.encryption_type, 1 | 3)
+                    || overlay
+                    || supports_xts_partition(fs, section)),
             "Patch NCA section type requires legacy fallback"
         );
         if !overlay {
@@ -516,8 +531,25 @@ pub fn unpack_patched_nca(
             }
             reader_template.validate_sources()?;
         } else {
-            let key = (section.encryption_type == 3).then_some(patch_key);
-            let mut reader = SectionReader::new(&mut patch, 0, section, key);
+            // The patch can include a fully replaced XTS PartitionFS
+            // alongside the BKTR RomFS. Reuse the standalone reader's
+            // verified hash hierarchy and section-relative sector tweaks.
+            if (!want_romfs && fs[2] == 0) || (!want_exefs && fs[2] == 1) {
+                continue;
+            }
+            let mut reader = if section.encryption_type == 2 {
+                SectionReader::new_verified_xts_partition(
+                    &mut patch,
+                    0,
+                    section,
+                    &patch_info,
+                    keys,
+                    Some(cancel),
+                )?
+            } else {
+                let key = (section.encryption_type == 3).then_some(patch_key);
+                SectionReader::new(&mut patch, 0, section, key)
+            };
             extract_section(
                 &mut reader,
                 fs,
@@ -853,7 +885,16 @@ fn extract_section<R: Read + Seek>(
             if fs_header[4] != 2 && read_u32(fs_header, 0x2c)? == 2 {
                 verify_partitionfs_hashes(reader, fs_header, logical_size, Some(cancel))?;
             }
-            extract_pfs0(reader, pfs_offset, pfs_size, output, cancel)?
+            if fs_header[0x178..0x1a0].iter().any(|b| *b != 0) {
+                // Hash the compressed physical data and index before opening
+                // any logical PartitionFS bytes. No XTS/sparse compound route.
+                let mut compressed =
+                    CompressedBktrReader::open_standalone(reader, fs_header, logical_size)?;
+                let size = compressed.logical_size();
+                extract_pfs0(&mut compressed, 0, size, output, cancel)?
+            } else {
+                extract_pfs0(reader, pfs_offset, pfs_size, output, cancel)?
+            }
         }
         _ => bail!("NCA filesystem type={fs_type} hash={hash_type} requires fallback"),
     };
@@ -2158,6 +2199,147 @@ mod tests {
         );
         assert_eq!(fs::read(source)?, original);
         println!("STAGE365_SKIP_HASH clear_encrypted_boundary=4 extracted=4 corruption_rejected=3");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent compressed PartitionFS references with plain/zero/LZ4 blocks"]
+    fn stage506_compressed_partitionfs_metadata_and_generic_extraction() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage530/compressed_pfs");
+        let prod = root.join("synthetic.keys");
+        let keys = KeySet::load(&prod, None)?;
+        let expected = fs::read(root.join("expected.cnmt"))?;
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let helper = temp.path().join("hactoolnet.exe");
+        fs::write(&helper, b"inert compatibility executable")?;
+        for case in ["plain", "ctr"] {
+            let source = root.join(format!("{case}.nca"));
+            let bytes = fs::read(&source)?;
+            let meta = crate::ops::cnmt::parse_cnmt_nca_file(
+                &source,
+                "fixture.cnmt.nca",
+                &temp.path().join("metadata"),
+                &helper,
+                &prod,
+                &cancel,
+            )?;
+            assert_eq!(meta.raw, expected);
+            let out = temp.path().join(case);
+            let stats = unpack_nca(&source, &out, &keys, &cancel)?;
+            assert_eq!((stats.romfs_files, stats.pfs0_files), (0, 2));
+            for name in ["fixture.cnmt", "payload.bin"] {
+                assert_eq!(
+                    fs::read(out.join("section0").join(name))?,
+                    fs::read(root.join(format!("{case}_libhac")).join(name))?
+                );
+            }
+            let info = read_extraction_header(&bytes[..NCA_XTS_HEADER_SIZE], &keys)?;
+            let sec = &info.sections[0];
+            let fs_header = &info.decrypted_header[0x400..0x600];
+            for (i, at) in [
+                sec.offset,
+                sec.offset + read_u64(fs_header, 0x40)? + 17,
+                sec.offset + read_u64(fs_header, 0x40)? + read_u64(fs_header, 0x178)? + 32,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut bad = bytes.clone();
+                bad[at as usize] ^= 1;
+                let corrupt = temp.path().join(format!("{case}-bad-{i}.nca"));
+                fs::write(&corrupt, bad)?;
+                let error = crate::ops::cnmt::parse_cnmt_nca_file(
+                    &corrupt,
+                    "fixture.cnmt.nca",
+                    &temp.path().join("bad-meta"),
+                    &helper,
+                    &prod,
+                    &cancel,
+                )
+                .unwrap_err();
+                assert!(crate::integrity::is_mismatch(&error));
+                let rejected = temp.path().join(format!("{case}-reject-{i}"));
+                let error = unpack_nca(&corrupt, &rejected, &keys, &cancel).unwrap_err();
+                assert!(crate::integrity::is_mismatch(&error));
+                assert!(!rejected.exists());
+            }
+            assert_eq!(fs::read(source)?, bytes);
+            println!(
+                "STAGE506 {case} native metadata + 2 extracted files exact; 3 corruptions rejected"
+            );
+        }
+        assert_eq!(fs::read(helper)?, b"inert compatibility executable");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independently constructed compound XTS/BKTR NCA3 and NCA2 references"]
+    fn stage514_compound_xts_bktr_and_same_index_base_match_libhac() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage530/compound_no_npdm");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let base = root.join("base.nca");
+        let original_base = fs::read(&base)?;
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        for name in ["patch", "patch_nca2"] {
+            let source = root.join(format!("{name}.nca"));
+            let bytes = fs::read(&source)?;
+            let output = temp.path().join(name);
+            let stats = unpack_patched_nca(&source, &base, &output, &keys, &cancel, true, true)?;
+            assert_eq!((stats.romfs_files, stats.pfs0_files), (4, 3));
+            let reference = root.join(format!("{name}_libhac"));
+            for entry in walkdir::WalkDir::new(&reference) {
+                let entry = entry?;
+                if entry.file_type().is_file() {
+                    assert_eq!(
+                        fs::read(output.join(entry.path().strip_prefix(&reference)?))?,
+                        fs::read(entry.path())?
+                    );
+                }
+            }
+            assert_eq!(
+                walkdir::WalkDir::new(&output)
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_type().is_file())
+                    .count(),
+                7
+            );
+            let rom_only = temp.path().join(format!("{name}-rom-only"));
+            let stats = unpack_patched_nca(&source, &base, &rom_only, &keys, &cancel, true, false)?;
+            assert_eq!((stats.romfs_files, stats.pfs0_files), (4, 0));
+            assert!(!rom_only.join("exefs").exists());
+            let mut corrupt = bytes.clone();
+            let info = read_extraction_header(&bytes[..NCA_XTS_HEADER_SIZE], &keys)?;
+            corrupt[info.sections[0].offset as usize] ^= 1;
+            let bad = temp.path().join(format!("{name}-bad.nca"));
+            fs::write(&bad, corrupt)?;
+            let rejected = temp.path().join(format!("{name}-reject"));
+            let error =
+                unpack_patched_nca(&bad, &base, &rejected, &keys, &cancel, true, true).unwrap_err();
+            assert!(crate::integrity::is_mismatch(&error));
+            assert!(!rejected.exists());
+            let wrong = temp.path().join(format!("{name}-wrong-index"));
+            assert!(
+                unpack_patched_nca(
+                    &source,
+                    &root.join("wrong_base_index.nca"),
+                    &wrong,
+                    &keys,
+                    &cancel,
+                    true,
+                    true
+                )
+                .is_err()
+            );
+            assert!(!wrong.exists());
+            assert_eq!(fs::read(source)?, bytes);
+            println!(
+                "STAGE514 {name} 7 files exact, invalid companion and wrong base index rejected"
+            );
+        }
+        assert_eq!(fs::read(base)?, original_base);
         Ok(())
     }
 

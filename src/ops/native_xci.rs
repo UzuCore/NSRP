@@ -255,6 +255,17 @@ fn inspect_supported_sources(
     Ok(Some(files))
 }
 
+/// Independently compared ordinary auxiliary XML/text/image files and
+/// extensionless README/LICENSE. Preserve the existing filename safety
+/// checks; unknown extensions and empty files are not silently admitted.
+fn verified_auxiliary_name(lower: &str) -> bool {
+    matches!(lower, "readme" | "license")
+        || matches!(
+            lower.rsplit_once('.').map(|(_, ext)| ext),
+            Some("nca" | "tik" | "cert" | "bin" | "dat" | "xml" | "txt" | "jpg" | "jpeg" | "png")
+        )
+}
+
 fn inspect_partition_sources(
     sources: &[XciSource],
     require_nca: bool,
@@ -280,14 +291,7 @@ fn inspect_partition_sources(
         let name = source.name.as_str();
         validate_container_filename(name)?;
         let lower = name.to_ascii_lowercase();
-        // Stage225 additionally compared opaque .bin/.dat files in secure
-        // and .dat files in system partitions. Secure still requires an NCA.
-        if !lower.ends_with(".nca")
-            && !lower.ends_with(".tik")
-            && !lower.ends_with(".cert")
-            && !lower.ends_with(".bin")
-            && !lower.ends_with(".dat")
-        {
+        if !verified_auxiliary_name(&lower) {
             return Ok(None);
         }
         let is_nca = lower.ends_with(".nca");
@@ -435,10 +439,7 @@ fn inspect_virtual_sources(
         }
         let lower = name.to_ascii_lowercase();
         validate_container_filename(name)?;
-        if !matches!(
-            lower.rsplit_once('.').map(|(_, extension)| extension),
-            Some("nca" | "tik" | "cert" | "bin" | "dat")
-        ) {
+        if !verified_auxiliary_name(&lower) {
             return Ok(None);
         }
         if !names.insert(lower) {
@@ -982,6 +983,76 @@ mod tests {
                 "size {bytes}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent Stage530 hacbuild auxiliary filename fixtures"]
+    fn stage518_xml_text_image_and_readme_xci_native_parity() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage530/xci_aux_v2");
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        for case in ["xml_txt", "images", "extensionless", "secure_only"] {
+            let work = root.join(case);
+            let expected = fs::read(root.join(format!("{case}.xci")))?;
+            let out = temp.path().join(format!("{case}.xci"));
+            assert!(supports_layout(&work, GAME_INFO_PRESET)?);
+            build_default_xci(&out, &work, &cancel)?;
+            let actual = fs::read(out)?;
+            let matches = if case == "secure_only" {
+                // The 8-entry child index occupies two sectors. As in
+                // Stage174/289, preserve the stronger native full-index hash.
+                checked_reference_bytes(actual, true)?
+                    == checked_reference_bytes(expected.clone(), false)?
+            } else {
+                actual[0x100..] == expected[0x100..]
+            };
+            ensure!(matches, "Unaccounted XCI reference difference: {case}");
+            println!("STAGE518 {case} payload/layout exact; full index verification retained");
+            if case == "secure_only" {
+                let mut sources = Vec::new();
+                for item in fs::read_dir(work.join("secure"))? {
+                    let item = item?;
+                    sources.push(XciSource {
+                        name: item
+                            .file_name()
+                            .into_string()
+                            .map_err(|_| anyhow::anyhow!("invalid fixture name"))?,
+                        path: item.path(),
+                        offset: 0,
+                        length: item.metadata()?.len(),
+                    });
+                }
+                let direct = temp.path().join("direct.xci");
+                build_default_xci_from_sources(&direct, &sources, GAME_INFO_PRESET, &cancel)?;
+                ensure!(
+                    checked_reference_bytes(fs::read(direct)?, true)?
+                        == checked_reference_bytes(expected.clone(), false)?,
+                    "Direct auxiliary layout differs"
+                );
+                let virtual_entries = sources
+                    .iter()
+                    .map(|s| (s.name.clone(), s.length))
+                    .collect::<Vec<_>>();
+                let virtual_path = temp.path().join("virtual.xci");
+                build_default_xci_from_virtual_sources(
+                    &virtual_path,
+                    &virtual_entries,
+                    GAME_INFO_PRESET,
+                    &cancel,
+                    |i, out| {
+                        out.write_all(&fs::read(&sources[i].path)?)?;
+                        Ok(())
+                    },
+                )?;
+                ensure!(
+                    checked_reference_bytes(fs::read(virtual_path)?, true)?
+                        == checked_reference_bytes(expected, false)?,
+                    "Virtual auxiliary layout differs"
+                );
+            }
+        }
+        assert!(!supports_layout(&root.join("empty_aux"), GAME_INFO_PRESET)?);
         Ok(())
     }
 
@@ -2053,11 +2124,11 @@ mod tests {
         let work = temp.path().join("work");
         synthetic_work(&work, 32)?;
         assert!(!supports_layout(&work, b"[XCI_Header]\r\ncustom")?);
-        fs::write(work.join("normal").join("content.txt"), b"not empty")?;
+        fs::write(work.join("normal").join("content.zip"), b"not empty")?;
         assert!(!supports_layout(&work, GAME_INFO_PRESET)?);
-        fs::remove_file(work.join("normal").join("content.txt"))?;
+        fs::remove_file(work.join("normal").join("content.zip"))?;
         fs::write(
-            work.join("secure").join("unexpected.txt"),
+            work.join("secure").join("unexpected.zip"),
             b"not part of XCI",
         )?;
         assert!(!supports_layout(&work, GAME_INFO_PRESET)?);

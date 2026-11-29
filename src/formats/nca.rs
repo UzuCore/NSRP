@@ -318,8 +318,24 @@ pub fn derive_section_key(info: &NcaInfo, keys: &KeySet) -> Result<[u8; 16]> {
 /// A rights-free NCA3 XTS section uses the first two key-area slots.
 /// Title-rights storage and other header generations remain unsupported.
 pub(crate) fn derive_xts_section_key(info: &NcaInfo, keys: &KeySet) -> Result<[u8; 32]> {
+    derive_xts_section_key_impl(info, keys, false)
+}
+
+/// Read-only historical NCA2 has the same rights-free section key slots.
+/// Its filesystem header must already have passed the legacy header digest
+/// checks. Writers continue to require NCA3 via the strict entry point.
+pub(crate) fn derive_xts_section_key_for_read(info: &NcaInfo, keys: &KeySet) -> Result<[u8; 32]> {
+    derive_xts_section_key_impl(info, keys, true)
+}
+
+fn derive_xts_section_key_impl(
+    info: &NcaInfo,
+    keys: &KeySet,
+    legacy_read: bool,
+) -> Result<[u8; 32]> {
     ensure!(
-        &info.decrypted_header[0x200..0x204] == b"NCA3"
+        (&info.decrypted_header[0x200..0x204] == b"NCA3"
+            || (legacy_read && &info.decrypted_header[0x200..0x204] == b"NCA2"))
             && info.rights_id.iter().all(|&b| b == 0)
             && info.key_area_index <= 2,
         "unsupported XTS key-area layout"

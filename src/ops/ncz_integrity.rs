@@ -212,10 +212,10 @@ pub(crate) fn materialize_entry_verified(
     let size =
         crate::formats::ncz_stream::reconstructed_nca_size(&mut reader, entry.offset, entry.size)?;
     if let Some(record) = expected {
-        ensure!(
+        crate::integrity::require_match(
             record.size == size,
-            "NCZ reconstructed size differs from CNMT"
-        );
+            "NCZ reconstructed size differs from CNMT",
+        )?;
     }
     let parent = output
         .parent()
@@ -289,8 +289,8 @@ pub(crate) fn verify_decoded_ncz<R: Read + Seek>(
     cancel: &AtomicBool,
 ) -> Result<NczVerification> {
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    ensure!(size == expected.size, "NCZ decoded size differs from CNMT");
-    ensure!(expected.hash != [0; 32], "NCZ expected digest is absent");
+    crate::integrity::require_match(size == expected.size, "NCZ decoded size differs from CNMT")?;
+    crate::integrity::require_match(expected.hash != [0; 32], "NCZ expected digest is absent")?;
     let stage_len = stage.metadata()?.len();
     ensure!(
         start.checked_add(size).is_some_and(|end| end <= stage_len),
@@ -358,7 +358,10 @@ pub(crate) fn verify_decoded_ncz<R: Read + Seek>(
                 cancel,
             )?
         };
-        ensure!(recovered, "NCZ reconstruction SHA256 does not match CNMT");
+        crate::integrity::require_match(
+            recovered,
+            "NCZ reconstruction SHA256 does not match CNMT",
+        )?;
         Ok(NczVerification::CounterRecovered)
     })();
     stage

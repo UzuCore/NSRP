@@ -8,13 +8,16 @@ use crate::{
     crypto::{nca_ctr_xcrypt_range, nintendo_tweak},
     formats::{
         nca::{
-            NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, derive_section_key, derive_xts_section_key,
-            read_extraction_header,
+            NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, derive_section_key,
+            derive_xts_section_key_for_read, read_extraction_header,
         },
         pfs0::Pfs0Index,
     },
     keys::KeySet,
-    ops::native_sparse::{SparseMap, supports_sparse, validate_region_for_read},
+    ops::{
+        native_compressed::CompressedBktrReader,
+        native_sparse::{SparseMap, supports_sparse, validate_region_for_read},
+    },
 };
 use aes::{Aes128, cipher::KeyInit};
 use anyhow::{Context, Result, bail, ensure};
@@ -122,13 +125,18 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
         let fs = &info.decrypted_header[fs_at..fs_at + 0x200];
         let hash_at = 0x280 + section.index * 32;
         let header_hash = &info.decrypted_header[hash_at..hash_at + 32];
-        // Plain CTR cannot interpret sparse/compressed storage or skip-layer
-        // hash encryption. Keep those on their explicit compatibility path.
+        // CompressionStorage follows the authenticated physical PFS0 hash
+        // layer. Never parse compressed bytes directly as a logical PFS0.
+        let compressed = (fs[2], fs[3]) == (1, 2)
+            && matches!(section.encryption_type, 1 | 3)
+            && fs[0x178..0x1a0].iter().any(|b| *b != 0)
+            && fs[0x148..0x178].iter().all(|b| *b == 0)
+            && fs[0x1a0..0x200].iter().all(|b| *b == 0);
         let sparse = supports_sparse(fs, section, &info, nca_size);
         if !sparse
             && (fs[5] != 0
                 || fs[0x100..0x140].iter().any(|b| *b != 0)
-                || fs[0x148..0x200].iter().any(|b| *b != 0))
+                || (!compressed && fs[0x148..0x200].iter().any(|b| *b != 0)))
         {
             continue;
         }
@@ -160,6 +168,19 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
         if authenticated && section.encryption_type != 2 {
             verify_partitionfs_hashes(&mut plaintext, fs, section.size, cancel)?;
         }
+        if compressed {
+            ensure!(
+                authenticated,
+                "Compressed PartitionFS requires a complete verified hash tree"
+            );
+            let mut reader = CompressedBktrReader::open_standalone(plaintext, fs, section.size)?;
+            let size = reader.logical_size();
+            if let Some(payload) = read_cnmt_payload_region(&mut reader, 0, size, true, cancel)? {
+                ensure!(found.is_none(), "Ambiguous CNMT across NCA sections");
+                found = Some(payload);
+            }
+            continue;
+        }
         let declared_offset = u64::from_le_bytes(fs[0x40..0x48].try_into()?);
         let declared_size = u64::from_le_bytes(fs[0x48..0x50].try_into()?);
         let mut regions = [
@@ -185,44 +206,62 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
             if pfs_size < 16 {
                 continue;
             }
-            let pfs = match Pfs0Index::parse_reader(&mut plaintext, pfs_base, pfs_size) {
-                Ok(index) => index,
-                Err(error) if authenticated => {
-                    return Err(error).context("Authenticated PartitionFS index is invalid");
-                }
-                Err(_) => continue,
-            };
-            let mut candidates = pfs
-                .entries
-                .iter()
-                .filter(|entry| entry.name.to_ascii_lowercase().ends_with(".cnmt"));
-            let Some(entry) = candidates.next() else {
-                continue;
-            };
-            ensure!(
-                candidates.next().is_none(),
-                "Ambiguous CNMT payloads in PartitionFS"
-            );
-            if !(0x20..=MAX_CNMT_SIZE).contains(&entry.size) {
-                bail!("CNMT size is outside the accepted range");
+            if let Some(payload) =
+                read_cnmt_payload_region(&mut plaintext, pfs_base, pfs_size, authenticated, cancel)?
+            {
+                ensure!(found.is_none(), "Ambiguous CNMT across NCA sections");
+                found = Some(payload);
+                break;
             }
-            let data_start = pfs
-                .data_start
-                .checked_add(entry.offset)
-                .context("CNMT payload offset overflow")?;
-            plaintext.seek(SeekFrom::Start(data_start))?;
-            let mut payload = vec![0u8; entry.size as usize];
-            for chunk in payload.chunks_mut(1024 * 1024) {
-                check()?;
-                plaintext.read_exact(chunk)?;
-            }
-            ensure!(found.is_none(), "Ambiguous CNMT across NCA sections");
-            found = Some(payload);
-            break;
         }
     }
     check()?;
     found.context("No supported CNMT PartitionFS section was found")
+}
+
+fn read_cnmt_payload_region<R: Read + Seek>(
+    reader: &mut R,
+    base: u64,
+    size: u64,
+    authenticated: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Vec<u8>>> {
+    let pfs = match Pfs0Index::parse_reader(reader, base, size) {
+        Ok(index) => index,
+        Err(error) if authenticated => {
+            return Err(error).context("Authenticated PartitionFS index is invalid");
+        }
+        Err(_) => return Ok(None),
+    };
+    let mut candidates = pfs
+        .entries
+        .iter()
+        .filter(|entry| entry.name.to_ascii_lowercase().ends_with(".cnmt"));
+    let Some(entry) = candidates.next() else {
+        return Ok(None);
+    };
+    ensure!(
+        candidates.next().is_none(),
+        "Ambiguous CNMT payloads in PartitionFS"
+    );
+    ensure!(
+        (0x20..=MAX_CNMT_SIZE).contains(&entry.size),
+        "CNMT size is outside the accepted range"
+    );
+    let data_start = pfs
+        .data_start
+        .checked_add(entry.offset)
+        .context("CNMT payload offset overflow")?;
+    reader.seek(SeekFrom::Start(data_start))?;
+    let mut payload = vec![0u8; entry.size as usize];
+    for chunk in payload.chunks_mut(1024 * 1024) {
+        ensure!(
+            !cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
+            "operation cancelled"
+        );
+        reader.read_exact(chunk)?;
+    }
+    Ok(Some(payload))
 }
 
 pub(crate) struct SectionReader<'a, R: Read + Seek> {
@@ -425,7 +464,7 @@ impl<'a, R: Read + Seek> SectionReader<'a, R> {
             info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
             "XTS filesystem header digest mismatch",
         )?;
-        let key = derive_xts_section_key(info, keys)?;
+        let key = derive_xts_section_key_for_read(info, keys)?;
         let cipher = Xts128::new(
             Aes128::new_from_slice(&key[..16])?,
             Aes128::new_from_slice(&key[16..])?,
