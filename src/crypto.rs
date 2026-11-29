@@ -43,19 +43,29 @@ pub(crate) fn nintendo_tweak(sector_index: u128) -> Array<u8, aes::cipher::const
 }
 
 pub fn nca_xts_transform(data: &mut [u8], header_key: &[u8], encrypt: bool) -> Result<()> {
+    nca_xts_transform_range(data, header_key, 0, encrypt)
+}
+
+/// Section-relative XTS sectors allow bounded streaming of rebuilt images.
+pub(crate) fn nca_xts_transform_range(
+    data: &mut [u8],
+    header_key: &[u8],
+    offset: u64,
+    encrypt: bool,
+) -> Result<()> {
     if header_key.len() != 32 {
         bail!("header_key는 32바이트여야 합니다");
     }
-    if !data.len().is_multiple_of(0x200) {
+    if !data.len().is_multiple_of(0x200) || !offset.is_multiple_of(0x200) {
         bail!("NCA XTS 데이터는 0x200 정렬이어야 합니다");
     }
     let c1 = Aes128::new_from_slice(&header_key[..16]).context("XTS key1 오류")?;
     let c2 = Aes128::new_from_slice(&header_key[16..]).context("XTS key2 오류")?;
     let xts = Xts128::new(c1, c2);
     if encrypt {
-        xts.encrypt_area(data, 0x200, 0, nintendo_tweak);
+        xts.encrypt_area(data, 0x200, u128::from(offset / 0x200), nintendo_tweak);
     } else {
-        xts.decrypt_area(data, 0x200, 0, nintendo_tweak);
+        xts.decrypt_area(data, 0x200, u128::from(offset / 0x200), nintendo_tweak);
     }
     Ok(())
 }

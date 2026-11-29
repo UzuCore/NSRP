@@ -81,7 +81,11 @@ pub fn repack_control_resized(
     let fs_start = 0x400 + section.index * 0x200;
     let mut fs_header = header[fs_start..fs_start + 0x200].to_vec();
     ensure!(
-        (fs_header[2], fs_header[3], fs_header[4]) == (0, 3, 3) && &fs_header[8..12] == b"IVFC",
+        (fs_header[2], fs_header[3], fs_header[4]) == (0, 3, 3)
+            && &fs_header[8..12] == b"IVFC"
+            && fs_header[5] == 0
+            && fs_header[0x100..0x140].iter().all(|b| *b == 0)
+            && fs_header[0x148..0x200].iter().all(|b| *b == 0),
         "Unsupported Control IVFC layout"
     );
     let fs_hash_at = 0x280 + section.index * 0x20;

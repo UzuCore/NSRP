@@ -418,7 +418,9 @@ pub fn parse_cnmt(data: &[u8], cnmt_nca_name: impl Into<String>) -> Result<CnmtI
         hash.copy_from_slice(&data[row..row + 0x20]);
         let nca_id = hex::encode(&data[row + 0x20..row + 0x30]);
         let mut size_bytes = [0u8; 8];
-        size_bytes[..6].copy_from_slice(&data[row + 0x30..row + 0x36]);
+        // Newer ContentInfo stores attributes in byte 0x35, separate
+        // from the five-byte content length.
+        size_bytes[..5].copy_from_slice(&data[row + 0x30..row + 0x35]);
         let size = u64::from_le_bytes(size_bytes);
         let content_type = data[row + 0x36];
         contents.push(CnmtContent {

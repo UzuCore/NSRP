@@ -212,13 +212,17 @@ pub(crate) fn find_cnmt_content_row(data: &[u8], nca_id: &str) -> Option<usize> 
     let count = u16::from_le_bytes(data[0x10..0x12].try_into().ok()?) as usize;
     let base = 0x20 + ext;
     let expected = hex::decode(nca_id).ok()?;
-    for i in 0..count {
-        let row = base + i * 0x38;
-        if row + 0x38 <= data.len() && data[row + 0x20..row + 0x30] == expected {
-            return Some(row);
-        }
+    if expected.len() != 16 {
+        return None;
     }
-    None
+    let end = base.checked_add(count.checked_mul(0x38)?)?;
+    let rows = data.get(base..end)?.as_chunks::<0x38>().0;
+    let mut matches = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row[0x20..0x30] == expected);
+    let (i, _) = matches.next()?;
+    matches.next().is_none().then_some(base + i * 0x38)
 }
 
 /// The retired plaintext/XOR fallback could write an unchanged hash tree

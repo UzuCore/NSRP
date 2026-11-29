@@ -66,7 +66,11 @@ pub fn repack_control_same_size(
     let mut header = info.decrypted_header.clone();
     let mut fs_header = header[fs_offset..fs_offset + 0x200].to_vec();
     ensure!(
-        (fs_header[2], fs_header[3], fs_header[4]) == (0, 3, 3) && &fs_header[8..12] == b"IVFC",
+        (fs_header[2], fs_header[3], fs_header[4]) == (0, 3, 3)
+            && &fs_header[8..12] == b"IVFC"
+            && fs_header[5] == 0
+            && fs_header[0x100..0x140].iter().all(|b| *b == 0)
+            && fs_header[0x148..0x200].iter().all(|b| *b == 0),
         "Unsupported Control filesystem layout"
     );
     let hash_offset = 0x280 + section.index * 0x20;

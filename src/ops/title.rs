@@ -253,7 +253,11 @@ pub fn patch_title(
         .context("CNMT Control 콘텐츠 위치를 찾지 못했습니다")?;
     cnmt_data[row..row + 0x20].copy_from_slice(&new_hash);
     cnmt_data[row + 0x20..row + 0x30].copy_from_slice(new_id);
-    cnmt_data[row + 0x30..row + 0x36].copy_from_slice(&new_size.to_le_bytes()[..6]);
+    anyhow::ensure!(
+        new_size < (1u64 << 40),
+        "Control content exceeds CNMT size field"
+    );
+    cnmt_data[row + 0x30..row + 0x35].copy_from_slice(&new_size.to_le_bytes()[..5]);
     let new_meta = patch_cnmt_nca(&meta_path, &base.raw, &cnmt_data, keys, temp.path(), cancel)?;
     progress(0.64);
 

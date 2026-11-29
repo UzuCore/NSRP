@@ -272,42 +272,52 @@ pub fn patch_packages(
     ));
     progress(0.25);
 
-    let merged_romfs = temp.path().join("merged_romfs");
-    let merged_exefs = temp.path().join("merged_exefs");
-    fs::create_dir_all(&merged_romfs)?;
-    fs::create_dir_all(&merged_exefs)?;
-    let base_for_update = if update.is_some() {
-        Some(base_program_path.as_path())
+    let indexed =
+        crate::ops::native_nca_builder::needs_indexed_program_rebuild(&target_program_path, keys)?;
+    let indexed_root = temp.path().join("indexed_program");
+    let base_for_update = update.as_ref().map(|_| base_program_path.as_path());
+    let (merged_romfs, merged_exefs) = if indexed {
+        let base =
+            base_for_update.context("Indexed Program rebuild requires a verified Base NCA")?;
+        // Generic extraction retains the separate authenticated overlay trees.
+        // Ordinary RomFS patches address the qualified primary section 1;
+        // section 2 is preserved logically and never merged into section 1.
+        native_fs::unpack_patched_nca_generic(
+            &target_program_path,
+            base,
+            &indexed_root,
+            keys,
+            cancel,
+        )?;
+        for name in ["romfs-section1", "romfs-section2", "exefs"] {
+            validate_staged_program(&indexed_root.join(name), cancel)?;
+        }
+        (
+            indexed_root.join("romfs-section1"),
+            indexed_root.join("exefs"),
+        )
     } else {
-        None
+        let romfs = temp.path().join("merged_romfs");
+        let exefs = temp.path().join("merged_exefs");
+        fs::create_dir_all(&romfs)?;
+        fs::create_dir_all(&exefs)?;
+        // Both outputs share one native extraction and publication transaction.
+        if let Err(error) = extract_program(
+            &target_program_path,
+            base_for_update,
+            Some(&romfs),
+            Some(&exefs),
+            hactool,
+            prod_keys,
+            keys,
+            cancel,
+        ) {
+            return Err(preserve_patch_workspace_if_needed(temp, error));
+        }
+        (romfs, exefs)
     };
-    if let Err(error) = extract_program(
-        &target_program_path,
-        base_for_update,
-        Some(&merged_romfs),
-        None,
-        hactool,
-        prod_keys,
-        keys,
-        cancel,
-    ) {
-        return Err(preserve_patch_workspace_if_needed(temp, error));
-    }
     overlay_tree(&patch_romfs, &merged_romfs)?;
     progress(0.38);
-
-    if let Err(error) = extract_program(
-        &target_program_path,
-        base_for_update,
-        None,
-        Some(&merged_exefs),
-        hactool,
-        prod_keys,
-        keys,
-        cancel,
-    ) {
-        return Err(preserve_patch_workspace_if_needed(temp, error));
-    }
     overlay_tree(&patch_exefs, &merged_exefs)?;
     patch_npdm_title_id(&merged_exefs.join("main.npdm"), &repack_title_id)?;
     progress(0.50);
@@ -319,14 +329,11 @@ pub fn patch_packages(
         .join("main.npdm")
         .is_file()
         .then_some(merged_exefs.as_path());
-    let stats = crate::ops::native_nca_builder::repack_nca(
-        &target_program_path,
-        Some(&merged_romfs),
-        native_exefs,
-        &native_output,
-        keys,
-        cancel,
-    )
+    let stats = if indexed {
+        crate::ops::native_nca_builder::repack_nca_indexed(&target_program_path,&indexed_root,native_exefs,&native_output,keys,cancel)
+    } else {
+        crate::ops::native_nca_builder::repack_nca(&target_program_path,Some(&merged_romfs),native_exefs,&native_output,keys,cancel)
+    }
     .context(
         "Program NCA의 안전한 Rust 재패킹을 완료하지 못했습니다. 지원하지 않는 NCA 형상이므로 기존 결과물은 보존합니다",
     )?;
@@ -1751,11 +1758,18 @@ fn patch_one_cnmt(
     if let Some(program_name) = replace_program_name {
         let program_id = program_name.strip_suffix(".nca").unwrap_or(program_name);
         let row = find_cnmt_content_row(&new_cnmt, program_id)
-            .or_else(|| find_program_row(&new_cnmt))
             .context("CNMT Program content entry를 찾지 못했습니다")?;
         new_cnmt[row..row + 0x20].copy_from_slice(new_hash);
         new_cnmt[row + 0x20..row + 0x30].copy_from_slice(&new_hash[..16]);
-        new_cnmt[row + 0x30..row + 0x36].copy_from_slice(&new_size.to_le_bytes()[..6]);
+        ensure!(
+            new_cnmt[row + 0x36] == 1,
+            "Selected CNMT row is not Program content"
+        );
+        ensure!(
+            new_size < (1u64 << 40),
+            "Program content exceeds CNMT size field"
+        );
+        new_cnmt[row + 0x30..row + 0x35].copy_from_slice(&new_size.to_le_bytes()[..5]);
     }
     let out_dir = temp_root.join(format!(
         "patched_meta_{}_{}",
@@ -1787,22 +1801,6 @@ fn write_required_system_version(data: &mut [u8], version: u64) -> Result<()> {
     let value = u32::try_from(version).context("RequiredSystemVersion exceeds its 32-bit field")?;
     data[0x28..0x2c].copy_from_slice(&value.to_le_bytes());
     Ok(())
-}
-
-fn find_program_row(data: &[u8]) -> Option<usize> {
-    if data.len() < 0x20 {
-        return None;
-    }
-    let ext = u16::from_le_bytes(data[0x0e..0x10].try_into().ok()?) as usize;
-    let count = u16::from_le_bytes(data[0x10..0x12].try_into().ok()?) as usize;
-    let base = 0x20 + ext;
-    for i in 0..count {
-        let row = base + i * 0x38;
-        if row + 0x38 <= data.len() && data[row + 0x36] == 1 {
-            return Some(row);
-        }
-    }
-    None
 }
 
 fn finalize_same_format(

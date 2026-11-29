@@ -238,7 +238,12 @@ fn unpack_nca_region_selected(
         }
     }
     let mut stats = NativeFsStats::default();
-
+    let multiple_romfs = info
+        .sections
+        .iter()
+        .filter(|s| info.decrypted_header[0x402 + s.index * 0x200] == 0)
+        .count()
+        > 1;
     for section in &info.sections {
         ensure_not_cancelled(cancel)?;
         let fs_offset = 0x400 + section.index * 0x200;
@@ -290,6 +295,11 @@ fn unpack_nca_region_selected(
             fs_header,
             section.size,
             output,
+            &if multiple_romfs {
+                format!("romfs-section{}", section.index)
+            } else {
+                "romfs".to_owned()
+            },
             cancel,
             &mut stats,
             want_romfs,
@@ -606,6 +616,7 @@ fn unpack_patched_nca_impl(
                 fs,
                 section.size,
                 output,
+                "romfs",
                 cancel,
                 &mut stats,
                 want_romfs,
@@ -894,6 +905,7 @@ fn extract_section<R: Read + Seek>(
     fs_header: &[u8],
     logical_size: u64,
     output: &Path,
+    romfs_name: &str,
     cancel: &AtomicBool,
     stats: &mut NativeFsStats,
     want_romfs: bool,
@@ -915,14 +927,14 @@ fn extract_section<R: Read + Seek>(
                     CompressedBktrReader::open_standalone(reader, fs_header, logical_size)?;
                 let size = compressed.logical_size();
                 stats.romfs_files +=
-                    extract_romfs(&mut compressed, 0, size, &output.join("romfs"), cancel)?;
+                    extract_romfs(&mut compressed, 0, size, &output.join(romfs_name), cancel)?;
             } else {
                 if fs_header[0xc8..0xe8].iter().any(|&b| b != 0) {
                     verify_ivfc_reader(reader, fs_header, logical_size, cancel)?;
                 }
                 let (offset, size) = ivfc_image_bounds(fs_header, logical_size)?;
                 stats.romfs_files +=
-                    extract_romfs(reader, offset, size, &output.join("romfs"), cancel)?;
+                    extract_romfs(reader, offset, size, &output.join(romfs_name), cancel)?;
             }
             return Ok(());
         }
@@ -2448,10 +2460,14 @@ mod tests {
                 let mut changed = meta.raw.clone();
                 changed[8] ^= 1;
                 let repacked = temp.path().join(format!("{case}-repacked.nca"));
-                // The read-only qualification must not widen strict writers.
-                assert!(!crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
-                    &source, &meta.raw, &changed, &repacked, &keys, &cancel
-                )?);
+                // Stage590 admits qualified NCA3 compressed metadata edits,
+                // but a version-changing identity edit is still forbidden.
+                assert!(!matches!(
+                    crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                        &source, &meta.raw, &changed, &repacked, &keys, &cancel
+                    ),
+                    Ok(true)
+                ));
                 assert!(!repacked.exists());
             } else {
                 let control = temp.path().join("control-wrapper");

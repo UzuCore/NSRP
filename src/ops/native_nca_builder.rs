@@ -12,18 +12,24 @@
 mod stage62_tests;
 
 use crate::{
-    crypto::{nca_ctr_xcrypt_range, nca_xts_transform},
+    crypto::{nca_ctr_xcrypt_range, nca_xts_transform, nca_xts_transform_range},
     formats::{
         bktr::{collect_relocations_from_reader, verify_patch_metadata_integrity},
-        nca::{NCA_XTS_HEADER_SIZE, NcaSection, decrypt_header, derive_section_key},
+        nca::{
+            NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, decrypt_header, derive_section_key,
+            derive_xts_section_key,
+        },
         pfs0::{Pfs0Index, build_from_paths},
     },
     keys::KeySet,
     ops::{
-        native_compressed::validate_compressed_bktr_layout_after_verified_patch,
-        native_meta::SectionReader,
-        native_repack::{IvfcLevel, ivfc_levels},
-        native_romfs::{RomfsBuildStats, build_romfs},
+        native_compressed::{
+            CompressedBktrReader, validate_compressed_bktr_layout_after_verified_patch,
+            validate_standalone_compressed_layout,
+        },
+        native_meta::{SectionReader, supports_xts_partition, supports_xts_romfs},
+        native_repack::{IvfcLevel, ivfc_levels, verify_ivfc_reader},
+        native_romfs::build_romfs,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -383,6 +389,9 @@ fn original_is_exefs(
     section: &NcaSection,
     fs_header: &[u8],
     key: Option<[u8; 16]>,
+    info: &NcaInfo,
+    keys: &KeySet,
+    cancel: &AtomicBool,
 ) -> Result<bool> {
     let at = u64::from_le_bytes(fs_header[0x40..0x48].try_into()?);
     let size = u64::from_le_bytes(fs_header[0x48..0x50].try_into()?);
@@ -390,7 +399,11 @@ fn original_is_exefs(
         at.checked_add(size).is_some_and(|end| end <= section.size),
         "PFS0 section outside NCA"
     );
-    let mut reader = SectionReader::new(source, 0, section, key);
+    let mut reader = if section.encryption_type == 2 {
+        SectionReader::new_verified_xts_partition(source, 0, section, info, keys, Some(cancel))?
+    } else {
+        SectionReader::new(source, 0, section, key)
+    };
     let index = Pfs0Index::parse_reader(&mut reader, at, size)?;
     Ok(index
         .entries
@@ -438,6 +451,21 @@ fn copy_nca_section(
 /// Full rebuild of standard Program or Control sections, including a fully
 /// materialized BKTR update RomFS. Unrecognized storage is rejected before
 /// any result becomes externally visible.
+/// Determine whether the Program's RomFS trees must be kept separate.
+pub(crate) fn needs_indexed_program_rebuild(source: &Path, keys: &KeySet) -> Result<bool> {
+    let mut input = crate::atomic_file::open_stable_input(source)?;
+    let mut header = [0; NCA_XTS_HEADER_SIZE];
+    input.read_exact(&mut header)?;
+    let info = crate::formats::nca::read_extraction_header(&header, keys)?;
+    Ok(info.content_type == 0
+        && info
+            .sections
+            .iter()
+            .filter(|s| info.decrypted_header[0x402 + s.index * 0x200] == 0)
+            .count()
+            > 1)
+}
+
 pub fn repack_nca(
     source: &Path,
     modified_romfs: Option<&Path>,
@@ -446,8 +474,50 @@ pub fn repack_nca(
     keys: &KeySet,
     cancel: &AtomicBool,
 ) -> Result<NcaRebuildStats> {
+    repack_nca_impl(
+        source,
+        modified_romfs,
+        None,
+        modified_exefs,
+        output,
+        keys,
+        cancel,
+    )
+}
+
+/// The caller has fully authenticated and extracted the independent
+/// base/patch overlays into a private indexed tree. Never merge their
+/// contents into a single RomFS. Only slots 1 and 2 are qualified.
+pub(crate) fn repack_nca_indexed(
+    source: &Path,
+    indexed_root: &Path,
+    modified_exefs: Option<&Path>,
+    output: &Path,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<NcaRebuildStats> {
+    repack_nca_impl(
+        source,
+        None,
+        Some(indexed_root),
+        modified_exefs,
+        output,
+        keys,
+        cancel,
+    )
+}
+
+fn repack_nca_impl(
+    source: &Path,
+    modified_romfs: Option<&Path>,
+    indexed_root: Option<&Path>,
+    modified_exefs: Option<&Path>,
+    output: &Path,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<NcaRebuildStats> {
     ensure!(
-        modified_romfs.is_some() || modified_exefs.is_some(),
+        modified_romfs.is_some() || indexed_root.is_some() || modified_exefs.is_some(),
         "No filesystem input provided"
     );
     ensure!(
@@ -457,8 +527,9 @@ pub fn repack_nca(
     let parent = output.parent().context("NCA output has no parent")?;
     fs::create_dir_all(parent)?;
     ensure!(source != output, "NCA source equals output");
-    let mut input = File::open(source)?;
-    let nca_size = input.metadata()?.len();
+    let mut input = crate::atomic_file::open_stable_input(source)?;
+    let source_stamp = crate::atomic_file::SourceStamp::capture(&input)?;
+    let nca_size = source_stamp.length;
     ensure!(
         (NCA_XTS_HEADER_SIZE as u64..=MAX_OUTPUT).contains(&nca_size),
         "NCA source exceeds safety limit"
@@ -467,12 +538,38 @@ pub fn repack_nca(
     input.read_exact(&mut encrypted_header)?;
     let info = decrypt_header(&encrypted_header, keys)?;
     ensure!(
+        &info.decrypted_header[0x200..0x204] == b"NCA3",
+        "Native writer requires NCA3"
+    );
+    ensure!(
         matches!(info.content_type, 0 | 2),
         "Native builder supports only Program/Control NCAs"
     );
     ensure!(!info.sections.is_empty(), "NCA has no sections");
     let mut sections = info.sections.clone();
     sections.sort_by_key(|s| s.offset);
+    if let Some(root) = indexed_root {
+        let slots = sections
+            .iter()
+            .filter(|s| info.decrypted_header[0x402 + s.index * 0x200] == 0)
+            .map(|s| (s.index, s.encryption_type))
+            .collect::<HashSet<_>>();
+        ensure!(
+            info.content_type == 0
+                && slots == HashSet::from([(1usize, 4u8), (2, 4)])
+                && sections.len() == 3
+                && sections
+                    .iter()
+                    .any(|s| s.index == 0 && info.decrypted_header[0x402] == 1),
+            "Indexed rebuild requires the qualified dual-overlay Program layout"
+        );
+        for index in [1, 2] {
+            ensure!(
+                root.join(format!("romfs-section{index}")).is_dir(),
+                "Missing verified indexed RomFS tree"
+            );
+        }
+    }
     let mut prior_end = NCA_XTS_HEADER_SIZE as u64;
     let mut bktr_logical_sizes = [None::<u64>; 4];
     for section in &sections {
@@ -492,10 +589,19 @@ pub fn repack_nca(
         let normal = matches!(section.encryption_type, 1 | 3)
             && matches!((fs[2], fs[3]), (0, 3) | (1, 2))
             && fs[0x100..0x140].iter().all(|value| *value == 0)
-            && fs[0x148..0x1d0].iter().all(|value| *value == 0);
+            && fs[0x148..0x200].iter().all(|value| *value == 0);
+        let xts_normal = (supports_xts_partition(fs, section) || supports_xts_romfs(fs, section))
+            && fs[0x178..0x1a0].iter().all(|b| *b == 0);
+        let compressed_control = info.content_type == 2
+            && modified_romfs.is_some()
+            && (fs[2], fs[3]) == (0, 3)
+            && fs[0x178..0x1a0].iter().any(|b| *b != 0)
+            && matches!(section.encryption_type, 1..=3)
+            && fs[0xc8..0xe8].iter().any(|b| *b != 0)
+            && validate_standalone_compressed_layout(fs, section.size).is_ok();
         let flatten_bktr = section.encryption_type == 4
             && info.content_type == 0
-            && modified_romfs.is_some()
+            && (modified_romfs.is_some() || indexed_root.is_some())
             && (fs[2], fs[3]) == (0, 3);
         // Metadata hash type 1 is supported *only* on a BKTR section whose
         // complete authenticated lookup IVFC is subsequently verified.
@@ -506,7 +612,9 @@ pub fn repack_nca(
             fs[5] == 0
         };
         ensure!(
-            (normal || flatten_bktr) && section.encryption_type == fs[4] && metadata_type_supported,
+            (normal || flatten_bktr || xts_normal || compressed_control)
+                && section.encryption_type == fs[4]
+                && metadata_type_supported,
             "NCA contains compressed, sparse or unsupported filesystem storage"
         );
         if flatten_bktr {
@@ -518,6 +626,30 @@ pub fn repack_nca(
             info.decrypted_header[at..at + 32] == expected,
             "NCA filesystem header hash mismatch"
         );
+        // The newly qualified compressed and XTS RomFS writers require
+        // the original physical integrity tree, not just its header.
+        if compressed_control || (xts_normal && fs[2] == 0) {
+            let mut reader = if section.encryption_type == 2 {
+                SectionReader::new_xts_romfs(&mut input, 0, section, &info, keys)?
+            } else {
+                SectionReader::new(
+                    &mut input,
+                    0,
+                    section,
+                    (section.encryption_type == 3)
+                        .then(|| derive_section_key(&info, keys))
+                        .transpose()?,
+                )
+            };
+            verify_ivfc_reader(&mut reader, fs, section.size, cancel)?;
+            if compressed_control {
+                let compressed = CompressedBktrReader::open_standalone(reader, fs, section.size)?;
+                ensure!(
+                    compressed.logical_size() <= MAX_OUTPUT,
+                    "Compressed Control exceeds logical size limit"
+                );
+            }
+        }
     }
     ensure!(
         prior_end == nca_size,
@@ -528,6 +660,12 @@ pub fn repack_nca(
     } else {
         None
     };
+
+    let xts_key = sections
+        .iter()
+        .any(|s| s.encryption_type == 2)
+        .then(|| derive_xts_section_key(&info, keys))
+        .transpose()?;
 
     // BKTR IVFC descriptors describe *virtual* storage much larger than the
     // physical patch section. Validate its relocation tree and logical end
@@ -571,7 +709,7 @@ pub fn repack_nca(
         .prefix("nsrp_native_build_")
         .tempdir_in(parent)?;
     let mut images = Vec::new();
-    let mut romfs_stats = None::<RomfsBuildStats>;
+    let mut romfs_files = 0usize;
     let mut exefs_files = 0;
     let mut used_romfs = false;
     let mut used_exefs = false;
@@ -584,20 +722,31 @@ pub fn repack_nca(
         } else {
             None
         };
-        let is_exefs = fs_header[2] == 1 && original_is_exefs(&mut input, section, fs_header, key)?;
-        if let Some(romfs_dir) = modified_romfs.filter(|_| fs_header[2] == 0) {
-            ensure!(!used_romfs, "NCA has multiple RomFS sections");
+        let is_exefs = fs_header[2] == 1
+            && original_is_exefs(&mut input, section, fs_header, key, &info, keys, cancel)?;
+        let indexed_dir =
+            indexed_root.map(|root| root.join(format!("romfs-section{}", section.index)));
+        if let Some(romfs_dir) = modified_romfs
+            .or(indexed_dir.as_deref())
+            .filter(|_| fs_header[2] == 0)
+        {
+            ensure!(
+                !used_romfs || indexed_root.is_some(),
+                "NCA has multiple RomFS sections"
+            );
             used_romfs = true;
-            let image = scratch.path().join("romfs.img");
-            romfs_stats = Some(build_romfs(romfs_dir, &image, cancel)?);
+            let image = scratch.path().join(format!("romfs-{}.img", section.index));
+            romfs_files += build_romfs(romfs_dir, &image, cancel)?.files;
             let dest = scratch
                 .path()
                 .join(format!("section_{}.bin", section.index));
-            let normalized = if section.encryption_type == 4 {
+            let mut normalized = if section.encryption_type == 4 {
                 flattened_bktr_header(fs_header)
             } else {
                 fs_header.to_vec()
             };
+            // The new RomFS tree contains logical decompressed files.
+            normalized[0x178..0x1a0].fill(0);
             let logical_size = bktr_logical_sizes[section.index].unwrap_or(section.size);
             let header = rebuild_romfs_section(&normalized, logical_size, &image, &dest, cancel)?;
             images.push(RebuiltSection {
@@ -622,7 +771,7 @@ pub fn repack_nca(
         }
     }
     ensure!(
-        modified_romfs.is_none() || used_romfs,
+        (modified_romfs.is_none() && indexed_root.is_none()) || used_romfs,
         "NCA has no supported RomFS section"
     );
     ensure!(
@@ -658,6 +807,13 @@ pub fn repack_nca(
                         &section_key.context("NCA crypto key missing")?,
                         &section.counter,
                         start + copied,
+                    )?;
+                } else if section.encryption_type == 2 {
+                    nca_xts_transform_range(
+                        &mut buffer[..take],
+                        &xts_key.context("NCA XTS key missing")?,
+                        copied,
+                        true,
                     )?;
                 }
                 out.write_all(&buffer[..take])?;
@@ -707,9 +863,11 @@ pub fn repack_nca(
         out.metadata()?.len() == next,
         "NCA rebuilt size does not match header"
     );
+    crate::atomic_file::check_stable_input(source, &input, &source_stamp)?;
+    check(cancel)?;
     staged.persist_noclobber(output)?;
     Ok(NcaRebuildStats {
-        romfs_files: romfs_stats.map_or(0, |v| v.files),
+        romfs_files,
         exefs_files,
         bytes: next,
     })

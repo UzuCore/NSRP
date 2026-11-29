@@ -11,6 +11,341 @@ use crate::{
 };
 use std::collections::HashMap;
 
+// These tests use only independently constructed synthetic source archives.
+// The external reader is invoked solely as an independent QA oracle.
+fn stage590_tree(root: &Path) -> Result<std::collections::BTreeMap<String, [u8; 32]>> {
+    let mut result = std::collections::BTreeMap::new();
+    for file in walkdir::WalkDir::new(root) {
+        let file = file?;
+        if file.file_type().is_file() {
+            result.insert(
+                file.path()
+                    .strip_prefix(root)?
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+                Sha256::digest(fs::read(file.path())?).into(),
+            );
+        }
+    }
+    Ok(result)
+}
+
+fn stage590_reference(
+    source: &Path,
+    prod: &Path,
+    dirs: &[(&str, &Path)],
+    work: &Path,
+) -> Result<()> {
+    let helper = std::env::current_dir()?.join("bin/hactoolnet.exe");
+    let profile = work.join("profile");
+    fs::create_dir_all(&profile)?;
+    let mut cmd = std::process::Command::new(helper);
+    cmd.current_dir(work)
+        .env("HOME", &profile)
+        .env("USERPROFILE", &profile)
+        .env("LOCALAPPDATA", &profile)
+        .env("APPDATA", &profile)
+        .args(["-k"])
+        .arg(prod)
+        .args(["--disablekeywarns", "--enablehash", "--verify", "-t", "nca"]);
+    for (flag, path) in dirs {
+        fs::create_dir_all(path)?;
+        cmd.arg(flag).arg(path);
+    }
+    let result = cmd.arg(source).output()?;
+    fs::write(work.join("libhac.stdout"), &result.stdout)?;
+    fs::write(work.join("libhac.stderr"), &result.stderr)?;
+    ensure!(
+        result.status.success(),
+        "Independent LibHac extraction failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "independent compact compressed metadata plain/CTR/XTS fixtures"]
+fn stage574_compressed_metadata_rebuild_and_expansion() -> Result<()> {
+    let root = std::env::current_dir()?.join("_qa/stage590/fixtures");
+    let prod = root.join("synthetic.keys");
+    let keys = KeySet::load(&prod, None)?;
+    let cancel = AtomicBool::new(false);
+    let temp = tempfile::tempdir()?;
+    for case in ["meta_plain", "meta_ctr", "meta_xts"] {
+        let source = root.join(format!("{case}.nca"));
+        let original = fs::read(&source)?;
+        let reference = root.join(format!("{case}_libhac"));
+        let old = fs::read(reference.join("fixture.cnmt"))?;
+        let mut requested = old.clone();
+        requested[0x28..0x2c].copy_from_slice(&0x1234567u32.to_le_bytes());
+        let at = requested.len() - 32;
+        let mut expected = requested.clone();
+        let hash = Sha256::digest(&expected[..at]);
+        expected[at..].copy_from_slice(&hash);
+        let work = temp.path().join(case);
+        fs::create_dir(&work)?;
+        let out = crate::ops::title_support::patch_cnmt_nca(
+            &source, &old, &requested, &keys, &work, &cancel,
+        )?;
+        let rebuilt = fs::read(&out)?;
+        assert!(rebuilt.len() > original.len());
+        assert_eq!(
+            crate::ops::native_meta::read_cnmt_from_nca_bytes(&rebuilt, &keys)?,
+            expected
+        );
+        let info = decrypt_header(&rebuilt, &keys)?;
+        let sec = &info.sections[0];
+        let h = &info.decrypted_header[0x400..0x600];
+        assert_eq!(
+            sec.encryption_type,
+            match case {
+                "meta_plain" => 1,
+                "meta_ctr" => 3,
+                _ => 2,
+            }
+        );
+        assert!(h[0x178..0x1a0].iter().all(|b| *b == 0));
+        let native = work.join("native");
+        crate::ops::native_fs::unpack_nca(&out, &native, &keys, &cancel)?;
+        let oracle = work.join("oracle");
+        stage590_reference(&out, &prod, &[("--section0dir", &oracle)], &work)?;
+        assert_eq!(
+            stage590_tree(&native.join("section0"))?,
+            stage590_tree(&oracle)?
+        );
+        assert_eq!(fs::read(oracle.join("fixture.cnmt"))?, expected);
+        assert_eq!(
+            fs::read(oracle.join("payload.bin"))?,
+            fs::read(reference.join("payload.bin"))?
+        );
+        let noop = work.join("noop.nca");
+        assert!(crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+            &source, &old, &old, &noop, &keys, &cancel
+        )?);
+        assert_eq!(fs::read(noop)?, original);
+        let rejected = work.join("reject.nca");
+        let mut bad = original.clone();
+        bad[0x4000] ^= 1;
+        let corrupt = work.join("corrupt.nca");
+        fs::write(&corrupt, bad)?;
+        let error = crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+            &corrupt, &old, &requested, &rejected, &keys, &cancel,
+        )
+        .unwrap_err();
+        assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+        let mut wrong = old.clone();
+        wrong[0x28] ^= 1;
+        assert!(
+            crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                &source, &wrong, &requested, &rejected, &keys, &cancel
+            )
+            .is_err()
+        );
+        assert!(
+            crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                &source,
+                &old,
+                &requested,
+                &rejected,
+                &keys,
+                &AtomicBool::new(true)
+            )
+            .is_err()
+        );
+        assert!(!rejected.exists());
+        assert_eq!(fs::read(&source)?, original);
+        println!(
+            "STAGE574 {case} source={} output={} two_files_exact=true no_op_exact=true corrupt_wrong_cancel_rejected=true",
+            original.len(),
+            rebuilt.len()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "independent compressed Control plain/CTR/XTS fixtures"]
+fn stage575_compressed_control_rebuild_matches_libhac() -> Result<()> {
+    let root = std::env::current_dir()?.join("_qa/stage590/fixtures");
+    let prod = root.join("synthetic.keys");
+    let keys = KeySet::load(&prod, None)?;
+    let cancel = AtomicBool::new(false);
+    let temp = tempfile::tempdir()?;
+    for case in ["control_plain", "control_ctr", "control_xts"] {
+        let source = root.join(format!("{case}.nca"));
+        let original = fs::read(&source)?;
+        let work = temp.path().join(case);
+        fs::create_dir(&work)?;
+        let input = work.join("input");
+        crate::ops::native_fs::unpack_nca(&source, &input, &keys, &cancel)?;
+        let romfs = input.join("romfs");
+        assert_eq!(
+            stage590_tree(&romfs)?,
+            stage590_tree(&root.join(format!("{case}_libhac")))?
+        );
+        let mut nacp = fs::read(romfs.join("control.nacp"))?;
+        nacp[..16].fill(0);
+        nacp[..9].copy_from_slice(b"Stage 590");
+        fs::write(romfs.join("control.nacp"), nacp)?;
+        fs::write(
+            romfs.join("icon_AmericanEnglish.dat"),
+            vec![0x39; 1_300_017],
+        )?;
+        fs::write(romfs.join("new.bin"), b"additional logical control file")?;
+        let out = work.join("rebuilt.nca");
+        let stats = repack_nca(&source, Some(&romfs), None, &out, &keys, &cancel)?;
+        assert_eq!(stats.romfs_files, 4);
+        let oracle = work.join("oracle");
+        stage590_reference(&out, &prod, &[("--romfsdir", &oracle)], &work)?;
+        assert_eq!(stage590_tree(&oracle)?, stage590_tree(&romfs)?);
+        let native = work.join("native");
+        crate::ops::native_fs::unpack_nca(&out, &native, &keys, &cancel)?;
+        assert_eq!(
+            stage590_tree(&native.join("romfs"))?,
+            stage590_tree(&romfs)?
+        );
+        let new_info = decrypt_header(&fs::read(&out)?, &keys)?;
+        assert_eq!(
+            new_info.sections[0].encryption_type,
+            match case {
+                "control_plain" => 1,
+                "control_ctr" => 3,
+                _ => 2,
+            }
+        );
+        assert!(
+            new_info.decrypted_header[0x578..0x5a0]
+                .iter()
+                .all(|b| *b == 0)
+        );
+        let rejected = work.join("reject.nca");
+        let corrupt = work.join("bad.nca");
+        let mut bad = original.clone();
+        bad[0x4000] ^= 1;
+        fs::write(&corrupt, bad)?;
+        let error =
+            repack_nca(&corrupt, Some(&romfs), None, &rejected, &keys, &cancel).unwrap_err();
+        assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+        assert!(!rejected.exists());
+        assert!(
+            repack_nca(
+                &source,
+                Some(&romfs),
+                None,
+                &rejected,
+                &keys,
+                &AtomicBool::new(true)
+            )
+            .is_err()
+        );
+        assert!(!rejected.exists());
+        assert_eq!(fs::read(&source)?, original);
+        println!(
+            "STAGE575 {case} rebuilt_bytes={} four_files_exact=true full_physical_corruption_rejected=true",
+            stats.bytes
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "independent dual-overlay Program and XTS companion fixture"]
+fn stage570_dual_overlay_rebuild_preserves_slot_identity() -> Result<()> {
+    let root = std::env::current_dir()?.join("_qa/stage560/multi_v2");
+    let prod = root.join("synthetic.keys");
+    let keys = KeySet::load(&prod, None)?;
+    let cancel = AtomicBool::new(false);
+    let temp = tempfile::tempdir()?;
+    let source = root.join("patch.nca");
+    let base = root.join("base.nca");
+    let source_before = fs::read(&source)?;
+    let base_before = fs::read(&base)?;
+    assert!(needs_indexed_program_rebuild(&source, &keys)?);
+    let input = temp.path().join("input");
+    crate::ops::native_fs::unpack_patched_nca_generic(&source, &base, &input, &keys, &cancel)?;
+    let r1 = input.join("romfs-section1");
+    let r2 = input.join("romfs-section2");
+    let exefs = input.join("exefs");
+    let unchanged = stage590_tree(&r2)?;
+    fs::write(r1.join("stage590.txt"), b"explicit primary-section patch")?;
+    // Force XTS encryption to span several independent streaming chunks.
+    fs::write(exefs.join("main"), vec![0x69; 2_300_017])?;
+    let output = temp.path().join("rebuilt.nca");
+    let stats = repack_nca_indexed(&source, &input, Some(&exefs), &output, &keys, &cancel)?;
+    assert_eq!((stats.romfs_files, stats.exefs_files), (9, 3));
+    let info = decrypt_header(&fs::read(&output)?, &keys)?;
+    assert_eq!(
+        info.sections
+            .iter()
+            .map(|s| (s.index, s.encryption_type))
+            .collect::<Vec<_>>(),
+        vec![(0, 2), (1, 3), (2, 3)]
+    );
+    let native = temp.path().join("native");
+    crate::ops::native_fs::unpack_nca(&output, &native, &keys, &cancel)?;
+    let reference = temp.path().join("oracle");
+    fs::create_dir(&reference)?;
+    let ref1 = reference.join("section1");
+    let ref2 = reference.join("section2");
+    let refexe = reference.join("exefs");
+    stage590_reference(
+        &output,
+        &prod,
+        &[
+            ("--section1dir", &ref1),
+            ("--section2dir", &ref2),
+            ("--exefsdir", &refexe),
+        ],
+        &reference,
+    )?;
+    for (expected, native_dir, oracle) in [
+        (&r1, native.join("romfs-section1"), ref1),
+        (&r2, native.join("romfs-section2"), ref2),
+        (&exefs, native.join("exefs"), refexe),
+    ] {
+        assert_eq!(stage590_tree(expected)?, stage590_tree(&native_dir)?);
+        assert_eq!(stage590_tree(expected)?, stage590_tree(&oracle)?);
+    }
+    assert_eq!(stage590_tree(&native.join("romfs-section2"))?, unchanged);
+    let rejected = temp.path().join("reject.nca");
+    assert!(repack_nca(&source, Some(&r1), Some(&exefs), &rejected, &keys, &cancel).is_err());
+    assert!(!rejected.exists());
+    fs::rename(&r2, input.join("missing-slot"))?;
+    assert!(repack_nca_indexed(&source, &input, Some(&exefs), &rejected, &keys, &cancel).is_err());
+    assert!(!rejected.exists());
+    assert_eq!(fs::read(&source)?, source_before);
+    assert_eq!(fs::read(&base)?, base_before);
+    println!(
+        "STAGE570 9 RomFS + 3 ExeFS exact; independent section2 preserved; slot mismatch rejected"
+    );
+    Ok(())
+}
+
+#[test]
+fn stage562_cnmt_attributes_are_not_content_size() -> Result<()> {
+    let mut raw = vec![0u8; 0x20 + 0x18 + 0x38 + 32];
+    raw[0x0c] = 0x80;
+    raw[0x0e..0x10].copy_from_slice(&0x18u16.to_le_bytes());
+    raw[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+    let row = 0x38;
+    raw[row + 0x30..row + 0x35].copy_from_slice(&0x12345678u64.to_le_bytes()[..5]);
+    raw[row + 0x35] = 0x5a;
+    raw[row + 0x36] = 1;
+    let meta = crate::ops::cnmt::parse_cnmt(&raw, "synthetic.cnmt.nca")?;
+    assert_eq!(meta.contents[0].size, 0x12345678);
+    assert_eq!(meta.raw[row + 0x35], 0x5a);
+    let id = hex::encode(&raw[row + 0x20..row + 0x30]);
+    assert_eq!(
+        crate::ops::title_support::find_cnmt_content_row(&raw, &id),
+        Some(row)
+    );
+    let second = raw[row..row + 0x38].to_vec();
+    raw.splice(row + 0x38..row + 0x38, second);
+    raw[0x10..0x12].copy_from_slice(&2u16.to_le_bytes());
+    assert!(crate::ops::title_support::find_cnmt_content_row(&raw, &id).is_none());
+    Ok(())
+}
+
 fn keys() -> KeySet {
     let mut prod = HashMap::new();
     prod.insert("header_key".to_owned(), (0..32u8).collect());
