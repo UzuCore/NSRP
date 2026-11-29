@@ -128,7 +128,7 @@ fn read_cnmt_from_nca_reader<R: Read + Seek>(
         // CompressionStorage follows the authenticated physical PFS0 hash
         // layer. Never parse compressed bytes directly as a logical PFS0.
         let compressed = (fs[2], fs[3]) == (1, 2)
-            && matches!(section.encryption_type, 1 | 3)
+            && matches!(section.encryption_type, 1..=3)
             && fs[0x178..0x1a0].iter().any(|b| *b != 0)
             && fs[0x148..0x178].iter().all(|b| *b == 0)
             && fs[0x1a0..0x200].iter().all(|b| *b == 0);
@@ -281,7 +281,7 @@ struct XtsSectionState {
     sector: [u8; 0x200],
 }
 
-/// Independently verified scope: rights-free NCA3, two-layer SHA256 PFS0,
+/// Independently verified scope: rights-free NCA2/NCA3, two-layer SHA256 PFS0,
 /// section-relative 512-byte XTS sectors. Unknown storage is not guessed.
 pub(crate) fn supports_xts_partition(fs: &[u8], section: &NcaSection) -> bool {
     fs.len() == 0x200
@@ -290,12 +290,12 @@ pub(crate) fn supports_xts_partition(fs: &[u8], section: &NcaSection) -> bool {
         && section.offset >= NCA_XTS_HEADER_SIZE as u64
         && section.offset.is_multiple_of(0x200)
         && section.size.is_multiple_of(0x200)
-        && fs[0x100..0x200].iter().all(|&b| b == 0)
+        && qualified_xts_extensions(fs, section)
         && fs[0x2c..0x30] == 2u32.to_le_bytes()
 }
 
 /// Qualified XTS RomFS scope: standard unsalted IVFC, declared master
-/// digest, and no extra storage descriptors. Full IVFC verification is
+/// digest, optionally qualified compression storage. Full IVFC verification is
 /// performed before extracting any file.
 pub(crate) fn supports_xts_romfs(fs: &[u8], section: &NcaSection) -> bool {
     fs.len() == 0x200
@@ -307,7 +307,18 @@ pub(crate) fn supports_xts_romfs(fs: &[u8], section: &NcaSection) -> bool {
         && section.offset >= NCA_XTS_HEADER_SIZE as u64
         && section.offset.is_multiple_of(0x200)
         && section.size.is_multiple_of(0x200)
-        && fs[0x100..0x200].iter().all(|&b| b == 0)
+        && qualified_xts_extensions(fs, section)
+}
+
+fn qualified_xts_extensions(fs: &[u8], section: &NcaSection) -> bool {
+    fs[0x100..0x178].iter().all(|&b| b == 0)
+        && fs[0x1a0..0x200].iter().all(|&b| b == 0)
+        && (fs[0x178..0x1a0].iter().all(|&b| b == 0)
+            || crate::ops::native_compressed::validate_standalone_compressed_layout(
+                fs,
+                section.size,
+            )
+            .is_ok())
 }
 
 /// Source-qualified standalone AesCtrSkipLayerHash (type 5) IVFC

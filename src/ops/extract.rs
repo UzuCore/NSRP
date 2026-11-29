@@ -215,7 +215,7 @@ fn unpack_paired_program(
             .context(UnverifiedProgramPair)?;
     }
     let stats =
-        native_fs::unpack_patched_nca(patch_path, &base_path, output, keys, cancel, true, true)?;
+        native_fs::unpack_patched_nca_generic(patch_path, &base_path, output, keys, cancel)?;
     crate::atomic_file::check_stable_input(package, &guard, &stamp)
         .context(UnverifiedProgramPair)?;
     Ok(Some((stats, base_entry.name.clone())))

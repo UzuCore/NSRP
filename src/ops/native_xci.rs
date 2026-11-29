@@ -142,6 +142,8 @@ struct VerifiedHeaderPreset {
     package_id: u64,
     initial_data_hash: [u8; 32],
     kek_index: u8,
+    gamecard_iv: [u8; 16],
+    encrypted_info: [u8; 0x70],
 }
 
 /// Independently compared public header fields and byte-sized KEK index may
@@ -152,6 +154,8 @@ fn verified_header_preset(bytes: &[u8]) -> Option<VerifiedHeaderPreset> {
             package_id: PACKAGE_ID,
             initial_data_hash: INITIAL_DATA_HASH,
             kek_index: 0,
+            gamecard_iv: GAMECARD_IV,
+            encrypted_info: *GAMECARD_DEFAULT_INFO,
         });
     }
     let mut fields = preset_fields(bytes)?;
@@ -185,7 +189,116 @@ fn verified_header_preset(bytes: &[u8]) -> Option<VerifiedHeaderPreset> {
         package_id,
         initial_data_hash,
         kek_index,
+        gamecard_iv: GAMECARD_IV,
+        encrypted_info: *GAMECARD_DEFAULT_INFO,
     })
+}
+
+/// Serialize only the documented hacbuild INI fields. The reserved bytes,
+/// update-partition hash and padding stay zero as in the reference layout.
+/// No key material is embedded or obtained from another executable.
+fn exact_custom_preset(bytes: &[u8]) -> Option<(VerifiedHeaderPreset, [u8; 0x70])> {
+    let mut fields = preset_fields(bytes)?;
+    let mut pop = |section: &str, name: &str| fields.remove(&(section.to_owned(), name.to_owned()));
+    fn hex_bytes<const N: usize>(s: &str) -> Option<[u8; N]> {
+        let mut out = [0; N];
+        let mut parts = s.split('-');
+        for v in &mut out {
+            let p = parts.next()?;
+            if p.len() != 2 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            *v = u8::from_str_radix(p, 16).ok()?;
+        }
+        parts.next().is_none().then_some(out)
+    }
+    let package_id = pop("xci_header", "packageid")?.parse().ok()?;
+    let initial_data_hash = hex_bytes(&pop("xci_header", "initialdatahash")?)?;
+    let kek_index = pop("xci_header", "kekindex")?.parse().ok()?;
+    let gamecard_iv = hex_bytes(&pop("xci_header", "gamecardiv")?)?;
+    let mut plain = [0u8; 0x70];
+    let version: u64 = pop("gamecard_info", "version")?.parse().ok()?;
+    plain[..8].copy_from_slice(&version.to_le_bytes());
+    for (i, name) in [
+        "accesscontrolflags",
+        "readwaittime",
+        "readwaittime2",
+        "writewritetime",
+        "writewritetime2",
+        "firmwaremode",
+        "cupversion",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let v: u32 = pop("gamecard_info", name)?.parse().ok()?;
+        let at = 8 + 4 * i;
+        plain[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let cup_id: u64 = pop("gamecard_info", "cupid")?.parse().ok()?;
+    plain[48..56].copy_from_slice(&cup_id.to_le_bytes());
+    if !fields.is_empty() {
+        return None;
+    }
+    Some((
+        VerifiedHeaderPreset {
+            package_id,
+            initial_data_hash,
+            kek_index,
+            gamecard_iv,
+            encrypted_info: [0; 0x70],
+        },
+        plain,
+    ))
+}
+
+fn encrypt_gamecard_info(plain: &[u8; 0x70], iv: &[u8; 16], key: &[u8]) -> Option<[u8; 0x70]> {
+    let mut previous = *iv;
+    previous.reverse();
+    let mut out = [0u8; 0x70];
+    for (src, dst) in plain
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<16>().0.iter_mut())
+    {
+        let mut block = [0u8; 16];
+        for i in 0..16 {
+            block[i] = src[i] ^ previous[i];
+        }
+        previous = crate::crypto::aes_ecb_encrypt_block(&block, key).ok()?;
+        dst.copy_from_slice(&previous);
+    }
+    Some(out)
+}
+
+/// Use a caller-provided key only if it reproduces the independently
+/// observed default ciphertext, binding the key and serialization to the
+/// reference. A missing/incorrect key must not silently emit a bogus card.
+fn keyed_header_preset(
+    bytes: &[u8],
+    key: &[u8],
+    reference: &[u8; 0x70],
+) -> Option<VerifiedHeaderPreset> {
+    if key.len() != 16 {
+        return None;
+    }
+    let (baseline, plain) = exact_custom_preset(GAME_INFO_PRESET)?;
+    if &encrypt_gamecard_info(&plain, &baseline.gamecard_iv, key)? != reference {
+        return None;
+    }
+    let (mut preset, plain) = exact_custom_preset(bytes)?;
+    preset.encrypted_info = encrypt_gamecard_info(&plain, &preset.gamecard_iv, key)?;
+    Some(preset)
+}
+
+pub(crate) fn supports_preset(bytes: &[u8]) -> bool {
+    verified_header_preset(bytes).is_some()
+}
+
+fn resolve_header_preset(bytes: &[u8], key: Option<&[u8]>) -> Option<VerifiedHeaderPreset> {
+    verified_header_preset(bytes)
+        .or_else(|| keyed_header_preset(bytes, key?, GAMECARD_DEFAULT_INFO))
 }
 
 // Account for the root table, empty partitions, secure index and every
@@ -329,8 +442,9 @@ type PartitionSources = Vec<(String, Vec<XciSource>)>;
 fn inspect_supported_layout(
     work_root: &Path,
     game_info: &[u8],
+    key: Option<&[u8]>,
 ) -> Result<Option<PartitionSources>> {
-    if verified_header_preset(game_info).is_none() {
+    if resolve_header_preset(game_info, key).is_none() {
         return Ok(None);
     }
     let mut partitions = Vec::new();
@@ -393,14 +507,23 @@ fn inspect_supported_layout(
 /// before attempting to publish; unsupported inputs use hacbuild unchanged.
 #[cfg(test)]
 pub(crate) fn supports_layout(work_root: &Path, game_info: &[u8]) -> Result<bool> {
-    Ok(inspect_supported_layout(work_root, game_info)?.is_some())
+    Ok(inspect_supported_layout(work_root, game_info, None)?.is_some())
 }
 
+#[cfg(test)]
 pub(crate) fn planned_partitioned_layout_size(
     work_root: &Path,
     game_info: &[u8],
 ) -> Result<Option<u64>> {
-    let Some(parts) = inspect_supported_layout(work_root, game_info)? else {
+    planned_partitioned_layout_size_with_key(work_root, game_info, None)
+}
+
+pub(crate) fn planned_partitioned_layout_size_with_key(
+    work_root: &Path,
+    game_info: &[u8],
+    key: Option<&[u8]>,
+) -> Result<Option<u64>> {
+    let Some(parts) = inspect_supported_layout(work_root, game_info, key)? else {
         return Ok(None);
     };
     Ok(Some(parts.iter().try_fold(
@@ -635,15 +758,27 @@ pub(crate) fn build_default_xci(
     build_verified_xci(staged, work_root, GAME_INFO_PRESET, cancel)
 }
 
+#[cfg(test)]
 pub(crate) fn build_verified_xci(
     staged: &Path,
     work_root: &Path,
     game_info: &[u8],
     cancel: &AtomicBool,
 ) -> Result<()> {
+    build_verified_xci_with_key(staged, work_root, game_info, None, cancel)
+}
+
+pub(crate) fn build_verified_xci_with_key(
+    staged: &Path,
+    work_root: &Path,
+    game_info: &[u8],
+    key: Option<&[u8]>,
+    cancel: &AtomicBool,
+) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    let preset = verified_header_preset(game_info).context("Native XCI preset not supported")?;
-    let parts = inspect_supported_layout(work_root, game_info)?
+    let preset =
+        resolve_header_preset(game_info, key).context("Native XCI preset not supported")?;
+    let parts = inspect_supported_layout(work_root, game_info, key)?
         .context("Native XCI layout not supported")?;
     let names = parts
         .iter()
@@ -828,7 +963,7 @@ where
     header[0x10d] = card_size_code;
     header[0x110..0x118].copy_from_slice(&preset.package_id.to_le_bytes());
     header[0x118..0x11c].copy_from_slice(&last_sector.to_le_bytes());
-    header[0x120..0x130].copy_from_slice(&GAMECARD_IV);
+    header[0x120..0x130].copy_from_slice(&preset.gamecard_iv);
     header[0x130..0x138].copy_from_slice(&ROOT_OFFSET.to_le_bytes());
     header[0x138..0x140].copy_from_slice(&ROOT_HASH_SIZE.to_le_bytes());
     header[0x140..0x160].copy_from_slice(&root_hash);
@@ -836,7 +971,7 @@ where
     header[0x180..0x184].copy_from_slice(&1u32.to_le_bytes());
     header[0x184..0x188].copy_from_slice(&2u32.to_le_bytes());
     header[0x18c..0x190].copy_from_slice(&secure_sector.to_le_bytes());
-    header[0x190..0x200].copy_from_slice(GAMECARD_DEFAULT_INFO);
+    header[0x190..0x200].copy_from_slice(&preset.encrypted_info);
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
     output.seek(SeekFrom::Start(0))?;
     output.write_all(&header)?;
@@ -904,6 +1039,48 @@ where
 mod tests {
     use super::*;
     use std::io::BufReader;
+
+    #[test]
+    #[ignore = "independent synthetic AES-CBC GameCard_Info reference vectors"]
+    fn stage551_keyed_custom_gamecard_preset_checks_reference() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage560/keyed_xci");
+        let reference: [u8; 0x70] = fs::read(root.join("baseline.bin"))?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid reference"))?;
+        let custom = fs::read(root.join("custom.ini"))?;
+        let expected = fs::read(root.join("custom.bin"))?;
+        let key: Vec<u8> = (0..16).collect();
+        let preset = keyed_header_preset(&custom, &key, &reference)
+            .context("synthetic reference mismatch")?;
+        assert_eq!(preset.encrypted_info.as_slice(), expected);
+        assert!(keyed_header_preset(&custom, &[0xff; 16], &reference).is_none());
+        assert!(keyed_header_preset(&custom, &key[..15], &reference).is_none());
+        assert!(resolve_header_preset(&custom, Some(&key)).is_none());
+        assert!(resolve_header_preset(&custom, None).is_none());
+        let invalid = String::from_utf8(custom.clone())?
+            .replace("ReadWaitTime=123456", "ReadWaitTime=4294967296");
+        assert!(keyed_header_preset(invalid.as_bytes(), &key, &reference).is_none());
+        let temp = tempfile::tempdir()?;
+        let out = temp.path().join("keyed.xci");
+        let cancel = AtomicBool::new(false);
+        build_default_xci_streamed_contents(
+            &out,
+            &["test.nca".into()],
+            preset,
+            &cancel,
+            |_, f| {
+                f.write_all(&[0x34; 1025])?;
+                Ok(())
+            },
+        )?;
+        let bytes = fs::read(out)?;
+        assert_eq!(&bytes[0x120..0x130], &preset.gamecard_iv);
+        assert_eq!(&bytes[0x190..0x200], &expected);
+        println!(
+            "STAGE551 custom ciphertext exact, header layout validated, wrong production reference refused"
+        );
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires independent Stage288 hacbuild references"]

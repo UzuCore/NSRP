@@ -278,13 +278,30 @@ pub(crate) fn build_xci_auto_verified(
         "XCI package has no expected NCAs"
     );
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    if let Some(expected_bytes) = native_xci::planned_partitioned_layout_size(work_root, game_info)?
+    // The normal preset remains keyless. A custom GameCard_Info may use
+    // an already configured key, but only if it matches the independent
+    // default reference. Never copy or print this key for native output.
+    let keyed = (!native_xci::supports_preset(game_info))
+        .then(|| KeySet::load(prod_keys, None).ok())
+        .flatten();
+    let gamecard_key = keyed.as_ref().and_then(|keys| {
+        keys.prod_key("gamecard_header_key")
+            .or_else(|| keys.prod_key("xci_header_key"))
+    });
+    if let Some(expected_bytes) =
+        native_xci::planned_partitioned_layout_size_with_key(work_root, game_info, gamecard_key)?
     {
         let parent = output.parent().context("XCI destination has no parent")?;
         fs::create_dir_all(parent)?;
         ensure_disk_space(parent, expected_bytes)?;
         build_xci_verified(output, expected_ncas, cancel, |staged| {
-            native_xci::build_verified_xci(staged, work_root, game_info, cancel)?;
+            native_xci::build_verified_xci_with_key(
+                staged,
+                work_root,
+                game_info,
+                gamecard_key,
+                cancel,
+            )?;
             ensure!(
                 fs::metadata(staged)?.len() == expected_bytes,
                 "Native XCI partitioned output size mismatch"

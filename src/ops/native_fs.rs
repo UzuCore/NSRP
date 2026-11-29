@@ -41,7 +41,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Instant,
 };
 
@@ -321,6 +321,36 @@ pub fn unpack_patched_nca(
     want_romfs: bool,
     want_exefs: bool,
 ) -> Result<NativeFsStats> {
+    unpack_patched_nca_impl(
+        patch_path, base_path, output, keys, cancel, want_romfs, want_exefs, false,
+    )
+}
+
+/// Generic extraction can preserve independent RomFS trees. The rebuild
+/// and Manual paths deliberately retain the single-overlay contract.
+pub(crate) fn unpack_patched_nca_generic(
+    patch_path: &Path,
+    base_path: &Path,
+    output: &Path,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<NativeFsStats> {
+    unpack_patched_nca_impl(
+        patch_path, base_path, output, keys, cancel, true, true, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unpack_patched_nca_impl(
+    patch_path: &Path,
+    base_path: &Path,
+    output: &Path,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+    want_romfs: bool,
+    want_exefs: bool,
+    allow_multiple: bool,
+) -> Result<NativeFsStats> {
     ensure!(
         want_romfs || want_exefs,
         "No patch filesystem was requested"
@@ -354,44 +384,67 @@ pub fn unpack_patched_nca(
     base_info.validate_region_size(base_size)?;
     // Atmosphere NcaFileSystemDriver opens the original with the exact
     // patch filesystem index, not the first RomFS in the base NCA.
-    let mut overlays = patch_info.sections.iter().filter(|section| {
-        let fs = &patch_info.decrypted_header
-            [0x400 + section.index * 0x200..0x600 + section.index * 0x200];
-        qualified_indirect_overlay(fs, section)
-    });
-    let overlay_index = overlays.next().context("Missing patch overlay")?.index;
-    ensure!(
-        overlays.next().is_none(),
-        "Multiple indirect RomFS overlays require compatibility validation"
-    );
-    let base_romfs = base_info
+    let overlays = patch_info
         .sections
         .iter()
-        .find(|section| {
-            let fs = &base_info.decrypted_header
+        .filter(|section| {
+            let fs = &patch_info.decrypted_header
                 [0x400 + section.index * 0x200..0x600 + section.index * 0x200];
-            section.index == overlay_index
-                && fs[2] == 0
-                && fs[3] == 3
-                && matches!(section.encryption_type, 1 | 3)
+            qualified_indirect_overlay(fs, section)
         })
-        .context("Base Program has no supported RomFS section")?;
-    let base_fs_at = 0x400 + base_romfs.index * 0x200;
-    let base_fs = &base_info.decrypted_header[base_fs_at..base_fs_at + 0x200];
-    let base_hash_at = 0x280 + base_romfs.index * 32;
-    validate_standard_storage(
-        base_fs,
-        base_romfs,
-        &base_info.decrypted_header[base_hash_at..base_hash_at + 32],
-    )?;
-    // The indirect layer references the original raw (decrypted physical)
-    // storage, before the IVFC and CompressionStorage layers. A compressed
-    // base is therefore valid when its own geometry is qualified and the
-    // completed overlay's full physical IVFC hierarchy verifies.
-    // Reference: Atmosphere-libs NcaFileSystemDriver::
-    // OpenIndirectableStorageAsOriginal/CreateStorageByRawStorage.
-    let compressed_base = base_fs[0x178..0x1a0].iter().any(|&b| b != 0);
-    let mut has_patch_section = false;
+        .collect::<Vec<_>>();
+    let multiple = overlays.len() > 1;
+    ensure!(
+        !overlays.is_empty() && (!multiple || allow_multiple),
+        "Multiple indirect RomFS overlays require compatibility validation"
+    );
+    let romfs_count = patch_info
+        .sections
+        .iter()
+        .filter(|s| patch_info.decrypted_header[0x402 + s.index * 0x200] == 0)
+        .count();
+    ensure!(
+        romfs_count == overlays.len(),
+        "Mixed replacement and indirect RomFS require separate qualification"
+    );
+    if multiple {
+        ensure!(
+            patch_info.sections.len() - overlays.len() <= 1,
+            "Multiple PartitionFS companions require separate qualification"
+        );
+    }
+    let mut bases = Vec::with_capacity(overlays.len());
+    for overlay in &overlays {
+        let original = base_info
+            .sections
+            .iter()
+            .find(|section| {
+                let fs = &base_info.decrypted_header
+                    [0x400 + section.index * 0x200..0x600 + section.index * 0x200];
+                section.index == overlay.index
+                    && (fs[2], fs[3]) == (0, 3)
+                    && matches!(section.encryption_type, 1 | 3)
+            })
+            .context("Base Program has no matching supported RomFS section")?;
+        let at = 0x400 + original.index * 0x200;
+        let fs = &base_info.decrypted_header[at..at + 0x200];
+        let hash_at = 0x280 + original.index * 32;
+        validate_standard_storage(
+            fs,
+            original,
+            &base_info.decrypted_header[hash_at..hash_at + 32],
+        )?;
+        ensure!(
+            original
+                .offset
+                .checked_add(original.size)
+                .is_some_and(|v| v <= base_size),
+            "Base NCA RomFS exceeds the file"
+        );
+        // Each indirect mapping addresses decrypted physical storage before
+        // IVFC/CompressionStorage; qualify its own matching base section.
+        bases.push((original, fs[0x178..0x1a0].iter().any(|&b| b != 0)));
+    }
     for section in &patch_info.sections {
         ensure!(
             section
@@ -426,24 +479,8 @@ pub fn unpack_patched_nca(
                 patch_info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
                 "BKTR filesystem header SHA256 does not match NCA section descriptor",
             )?;
-            ensure!(
-                !has_patch_section,
-                "Multiple indirect RomFS overlays require compatibility validation"
-            );
-            has_patch_section = true;
         }
     }
-    ensure!(
-        has_patch_section,
-        "NCA has no supported BKTR update section"
-    );
-    ensure!(
-        base_romfs
-            .offset
-            .checked_add(base_romfs.size)
-            .is_some_and(|v| v <= base_size),
-        "Base NCA RomFS exceeds the file"
-    );
     let patch_key = if patch_info
         .sections
         .iter()
@@ -453,11 +490,11 @@ pub fn unpack_patched_nca(
     } else {
         [0; 16]
     };
-    let base_key = match base_romfs.encryption_type {
-        1 => None,
-        3 => Some(derive_section_key(&base_info, keys)?),
-        _ => bail!("Base NCA encryption needs a fallback"),
-    };
+    let base_ctr_key = bases
+        .iter()
+        .any(|(s, _)| s.encryption_type == 3)
+        .then(|| derive_section_key(&base_info, keys))
+        .transpose()?;
 
     let mut stats = NativeFsStats::default();
     for section in &patch_info.sections {
@@ -468,6 +505,20 @@ pub fn unpack_patched_nca(
             if !want_romfs {
                 continue;
             }
+            let &(base_romfs, compressed_base) = bases
+                .iter()
+                .find(|(s, _)| s.index == section.index)
+                .context("Missing preflighted base")?;
+            let base_key = if base_romfs.encryption_type == 3 {
+                base_ctr_key
+            } else {
+                None
+            };
+            let romfs_output = output.join(if multiple {
+                format!("romfs-section{}", section.index)
+            } else {
+                "romfs".to_owned()
+            });
             let mut reader = BktrVirtualReader::open(
                 base_path, patch_path, base_romfs, section, fs, base_key, patch_key,
             )?;
@@ -475,7 +526,7 @@ pub fn unpack_patched_nca(
             // All verification and extraction workers reuse the validated
             // immutable map with independent source handles.
             let reader_template = reader.shared_template(base_path, patch_path)?;
-            if compressed_base || section.encryption_type != 4 {
+            if multiple || compressed_base || section.encryption_type != 4 {
                 ensure!(
                     fs[0xc8..0xe8].iter().any(|&b| b != 0),
                     "Qualified indirect overlay requires authenticated IVFC"
@@ -499,7 +550,7 @@ pub fn unpack_patched_nca(
                     &mut compressed,
                     0,
                     logical,
-                    &output.join("romfs"),
+                    &romfs_output,
                     cancel,
                     || {
                         let overlay = reader_template.open()?;
@@ -524,7 +575,7 @@ pub fn unpack_patched_nca(
                     &mut reader,
                     offset,
                     size,
-                    &output.join("romfs"),
+                    &romfs_output,
                     cancel,
                     || reader_template.open(),
                 )?;
@@ -1081,6 +1132,47 @@ fn romfs_worker_pool(workers: usize) -> Result<rayon::ThreadPool> {
         .build()?)
 }
 
+/// Keep one reader per long-lived worker rather than per Rayon split job.
+/// This preserves validated mappings, cipher schedules and decoded blocks
+/// across adjacent work items. Stop admitting tasks after the first error.
+fn run_romfs_tasks<R: Send, T: Sync>(
+    pool: &rayon::ThreadPool,
+    jobs: &[T],
+    cancel: &AtomicBool,
+    create_reader: impl Fn() -> Result<R> + Sync + Send,
+    process: impl Fn(&mut R, &T) -> Result<()> + Sync + Send,
+) -> Result<()> {
+    let next = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
+    let result = pool.install(|| {
+        (0..pool.current_num_threads().min(jobs.len()))
+            .into_par_iter()
+            .try_for_each(|_| -> Result<()> {
+                let result = (|| {
+                    let mut worker = create_reader()?;
+                    loop {
+                        ensure_not_cancelled(cancel)?;
+                        if abort.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(i) else {
+                            break;
+                        };
+                        process(&mut worker, job)?;
+                    }
+                    Ok(())
+                })();
+                if result.is_err() {
+                    abort.store(true, Ordering::Release);
+                }
+                result
+            })
+    });
+    result?;
+    ensure_not_cancelled(cancel)
+}
+
 fn extract_romfs_parallel<R, F>(
     scanner: &mut R,
     base: u64,
@@ -1136,14 +1228,8 @@ where
         if source_order {
             jobs.sort_unstable_by_key(|entry| entry.offset);
         }
-        pool.install(|| {
-            jobs.par_iter()
-                .try_for_each_init(&create_reader, |state, &entry| -> Result<()> {
-                    let worker = state
-                        .as_mut()
-                        .map_err(|error| anyhow::anyhow!("BKTR worker start failed: {error:#}"))?;
-                    copy_romfs_entry(worker, base, entry, output, cancel)
-                })
+        run_romfs_tasks(&pool, &jobs, cancel, &create_reader, |worker, &entry| {
+            copy_romfs_entry(worker, base, entry, output, cancel)
         })?;
     } else {
         mode = "chunks";
@@ -1185,28 +1271,26 @@ where
         }
         let pool = romfs_worker_pool(workers)?;
         task_count = tasks.len();
-        pool.install(|| {
-            tasks.par_iter().try_for_each_init(
-                create_reader,
-                |state, &(file_index, from, length)| {
-                    let worker = state
-                        .as_mut()
-                        .map_err(|error| anyhow::anyhow!("BKTR worker start failed: {error:#}"))?;
-                    ensure_not_cancelled(cancel)?;
-                    let entry = &plan.files[file_index];
-                    let virtual_offset = base
-                        .checked_add(entry.offset)
-                        .and_then(|position| position.checked_add(from))
-                        .context("BKTR parallel task offset overflow")?;
-                    worker.seek(SeekFrom::Start(virtual_offset))?;
-                    let mut file = OpenOptions::new()
-                        .write(true)
-                        .open(output.join(&entry.relative))?;
-                    file.seek(SeekFrom::Start(from))?;
-                    copy_exact(worker, &mut file, length, cancel)
-                },
-            )
-        })?;
+        run_romfs_tasks(
+            &pool,
+            &tasks,
+            cancel,
+            create_reader,
+            |worker, &(file_index, from, length)| {
+                ensure_not_cancelled(cancel)?;
+                let entry = &plan.files[file_index];
+                let virtual_offset = base
+                    .checked_add(entry.offset)
+                    .and_then(|position| position.checked_add(from))
+                    .context("BKTR parallel task offset overflow")?;
+                worker.seek(SeekFrom::Start(virtual_offset))?;
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .open(output.join(&entry.relative))?;
+                file.seek(SeekFrom::Start(from))?;
+                copy_exact(worker, &mut file, length, cancel)
+            },
+        )?;
     }
     if std::env::var_os("NSRP_STAGE14_PROFILE").is_some() {
         eprintln!(
@@ -1805,6 +1889,49 @@ mod tests {
     }
 
     #[test]
+    fn stage536_worker_reader_reuse_is_bounded_and_complete() -> Result<()> {
+        let pool = romfs_worker_pool(4)?;
+        let starts = AtomicUsize::new(0);
+        let jobs = (0..1024usize).collect::<Vec<_>>();
+        let counts = (0..jobs.len())
+            .map(|_| AtomicUsize::new(0))
+            .collect::<Vec<_>>();
+        let cancel = AtomicBool::new(false);
+        run_romfs_tasks(
+            &pool,
+            &jobs,
+            &cancel,
+            || {
+                starts.fetch_add(1, Ordering::Relaxed);
+                Ok(0usize)
+            },
+            |reader, &job| {
+                *reader += 1;
+                counts[job].fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )?;
+        assert!((1..=4).contains(&starts.load(Ordering::Relaxed)));
+        assert!(counts.iter().all(|n| n.load(Ordering::Relaxed) == 1));
+        assert!(
+            run_romfs_tasks(
+                &pool,
+                &jobs,
+                &cancel,
+                || Ok(()),
+                |_, &job| {
+                    ensure!(job != 8, "synthetic worker failure");
+                    Ok(())
+                }
+            )
+            .is_err()
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert!(run_romfs_tasks(&pool, &jobs, &cancel, || Ok(()), |_, _| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn parallel_romfs_large_single_file_disjoint_chunks_match_source() -> Result<()> {
         // A single large asset must be split among workers rather than
         // leaving AES-CTR decryption serialized on just one Rayon worker.
@@ -2199,6 +2326,194 @@ mod tests {
         );
         assert_eq!(fs::read(source)?, original);
         println!("STAGE365_SKIP_HASH clear_encrypted_boundary=4 extracted=4 corruption_rejected=3");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independently generated ordinary and compressed dual BKTR overlay"]
+    fn stage548_generic_dual_overlay_extraction_matches_libhac() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage560/multi_v2");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let source = root.join("patch.nca");
+        let base = root.join("base.nca");
+        let original = fs::read(&source)?;
+        let base_original = fs::read(&base)?;
+        let strict = temp.path().join("strict");
+        assert!(unpack_patched_nca(&source, &base, &strict, &keys, &cancel, true, true).is_err());
+        assert!(!strict.exists());
+        let missing = temp.path().join("missing");
+        assert!(
+            unpack_patched_nca_generic(&source, &root.join("wrong.nca"), &missing, &keys, &cancel)
+                .is_err()
+        );
+        assert!(!missing.exists());
+        let output = temp.path().join("generic");
+        let stats = unpack_patched_nca_generic(&source, &base, &output, &keys, &cancel)?;
+        assert_eq!((stats.romfs_files, stats.pfs0_files), (8, 3));
+        for slot in [1, 2] {
+            let reference = root.join("reference").join(format!("section{slot}"));
+            let actual = output.join(format!("romfs-section{slot}"));
+            for f in walkdir::WalkDir::new(&reference) {
+                let f = f?;
+                if f.file_type().is_file() {
+                    assert_eq!(
+                        fs::read(actual.join(f.path().strip_prefix(&reference)?))?,
+                        fs::read(f.path())?
+                    );
+                }
+            }
+            assert_eq!(
+                walkdir::WalkDir::new(actual)
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .filter(|f| f.file_type().is_file())
+                    .count(),
+                4
+            );
+        }
+        let exefs =
+            std::env::current_dir()?.join("_qa/stage530/compound_no_npdm/patch_libhac/exefs");
+        for f in fs::read_dir(exefs)? {
+            let f = f?;
+            assert_eq!(
+                fs::read(output.join("exefs").join(f.file_name()))?,
+                fs::read(f.path())?
+            );
+        }
+        let info = read_extraction_header(&original[..NCA_XTS_HEADER_SIZE], &keys)?;
+        for s in info
+            .sections
+            .iter()
+            .filter(|s| s.index == 1 || s.index == 2)
+        {
+            let mut bad = original.clone();
+            bad[s.offset as usize] ^= 1;
+            let path = temp.path().join(format!("bad-{}.nca", s.index));
+            fs::write(&path, bad)?;
+            // Caller-owned scratch is never published if a later overlay fails.
+            let stage = tempfile::tempdir()?;
+            let error =
+                unpack_patched_nca_generic(&path, &base, stage.path(), &keys, &cancel).unwrap_err();
+            assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+        }
+        assert_eq!(fs::read(source)?, original);
+        assert_eq!(fs::read(base)?, base_original);
+        println!(
+            "STAGE548 two independent overlays: 8 RomFS + 3 ExeFS exact; strict rebuild and missing base rejected; both hash corruptions rejected"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent XTS compressed CNMT/Control references"]
+    fn stage542_xts_compression_metadata_control_and_generic_parity() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage560/storage");
+        let prod = root.join("synthetic.keys");
+        let keys = KeySet::load(&prod, None)?;
+        let temp = tempfile::tempdir()?;
+        let helper = temp.path().join("hactoolnet.exe");
+        fs::write(&helper, b"inert helper")?;
+        let cancel = AtomicBool::new(false);
+        for case in ["meta_xts", "meta_xts_nca2", "control_xts"] {
+            let source = root.join(format!("{case}.nca"));
+            let bytes = fs::read(&source)?;
+            let reference = root.join(format!("{case}_libhac"));
+            let is_meta = case.starts_with("meta");
+            let out = temp.path().join(case);
+            let stats = unpack_nca(&source, &out, &keys, &cancel)?;
+            assert_eq!(
+                (stats.romfs_files, stats.pfs0_files),
+                if is_meta { (0, 2) } else { (3, 0) }
+            );
+            let actual = out.join(if is_meta { "section0" } else { "romfs" });
+            for file in fs::read_dir(&reference)? {
+                let file = file?;
+                assert_eq!(
+                    fs::read(actual.join(file.file_name()))?,
+                    fs::read(file.path())?
+                );
+            }
+            if is_meta {
+                let meta = crate::ops::cnmt::parse_cnmt_nca_file(
+                    &source,
+                    "fixture.cnmt.nca",
+                    &temp.path().join("meta"),
+                    &helper,
+                    &prod,
+                    &cancel,
+                )?;
+                assert_eq!(meta.raw, fs::read(reference.join("fixture.cnmt"))?);
+                let mut changed = meta.raw.clone();
+                changed[8] ^= 1;
+                let repacked = temp.path().join(format!("{case}-repacked.nca"));
+                // The read-only qualification must not widen strict writers.
+                assert!(!crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                    &source, &meta.raw, &changed, &repacked, &keys, &cancel
+                )?);
+                assert!(!repacked.exists());
+            } else {
+                let control = temp.path().join("control-wrapper");
+                crate::ops::cnmt::extract_control_romfs(
+                    &source, &control, &helper, &prod, &cancel,
+                )?;
+                for file in fs::read_dir(&reference)? {
+                    let file = file?;
+                    assert_eq!(
+                        fs::read(control.join(file.file_name()))?,
+                        fs::read(file.path())?
+                    );
+                }
+            }
+            let info = read_extraction_header(&bytes[..NCA_XTS_HEADER_SIZE], &keys)?;
+            let sec = &info.sections[0];
+            let fs_header = &info.decrypted_header[0x400..0x600];
+            let at = if is_meta {
+                read_u64(fs_header, 0x40)?
+            } else {
+                let (_, s) = ivfc_image_bounds(fs_header, sec.size)?;
+                sec.size - s
+            };
+            for (i, pos) in [
+                sec.offset,
+                sec.offset + at,
+                sec.offset + at + read_u64(fs_header, 0x178)?,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut bad = bytes.clone();
+                bad[pos as usize] ^= 1;
+                let bad_path = temp.path().join(format!("{case}-{i}.nca"));
+                fs::write(&bad_path, bad)?;
+                let rejected = temp.path().join(format!("{case}-reject-{i}"));
+                let err = if is_meta {
+                    crate::ops::cnmt::parse_cnmt_nca_file(
+                        &bad_path,
+                        "fixture.cnmt.nca",
+                        &rejected,
+                        &helper,
+                        &prod,
+                        &cancel,
+                    )
+                    .unwrap_err()
+                } else {
+                    crate::ops::cnmt::extract_control_romfs(
+                        &bad_path, &rejected, &helper, &prod, &cancel,
+                    )
+                    .unwrap_err()
+                };
+                assert!(crate::integrity::is_mismatch(&err), "{err:#}");
+                assert!(!rejected.exists());
+            }
+            assert_eq!(fs::read(source)?, bytes);
+            println!(
+                "STAGE542 {case} exact={} corruption_rejected=3",
+                stats.total()
+            );
+        }
+        assert_eq!(fs::read(helper)?, b"inert helper");
         Ok(())
     }
 

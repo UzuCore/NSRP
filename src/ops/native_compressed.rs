@@ -144,7 +144,7 @@ pub(crate) fn validate_compressed_bktr_layout_after_verified_patch(
 }
 
 /// The same bounded CompressionStorage geometry is supported on a
-/// standalone plain/CTR RomFS or authenticated PartitionFS. Never treat sparse or indirect storage as
+/// standalone plain/CTR/XTS RomFS or authenticated PartitionFS. Never treat sparse or indirect storage as
 /// a standalone physical reader.
 pub(crate) fn validate_standalone_compressed_layout(
     fs: &[u8],
@@ -173,7 +173,10 @@ fn validate_compressed_bktr_layout_inner(
         _ => false,
     };
     let crypto_supported = if standalone {
-        matches!(fs[4], 1 | 3) && fs[5] == 0 && fs[0x100..0x140].iter().all(|&b| b == 0)
+        matches!(fs[4], 1..=3)
+            && fs[5] == 0
+            && fs[0x100..0x140].iter().all(|&b| b == 0)
+            && (fs[4] != 2 || fs[0x140..0x148].iter().all(|&b| b == 0))
     } else {
         fs[4] == 4
             || (fs[4] == 6
