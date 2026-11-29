@@ -5,7 +5,7 @@
 //! Unsupported section layouts continue through the established tool fallback.
 
 use crate::{
-    crypto::{nca_ctr_xcrypt_range, nintendo_tweak},
+    crypto::nintendo_tweak,
     formats::{
         nca::{
             NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, derive_section_key,
@@ -21,6 +21,8 @@ use crate::{
 };
 use aes::{Aes128, cipher::KeyInit};
 use anyhow::{Context, Result, bail, ensure};
+use cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+use ctr::Ctr128BE;
 use sha2::{Digest, Sha256};
 use std::{
     io::{Cursor, Read, Seek, SeekFrom},
@@ -116,6 +118,8 @@ pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
     let info = read_extraction_header(&header, keys)?;
     validate_region_for_read(&info, nca_size)?;
     let mut found = None;
+    let mut authenticated_partitions = 0usize;
+    let mut unqualified_partition = false;
     for section in &info.sections {
         check()?;
         // Use the actual hierarchical SHA-256 PartitionFS data-layer
@@ -138,9 +142,11 @@ pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
                 || fs[0x100..0x140].iter().any(|b| *b != 0)
                 || (!compressed && fs[0x148..0x200].iter().any(|b| *b != 0)))
         {
+            unqualified_partition |= fs[2] == 1;
             continue;
         }
         if !matches!((fs[2], fs[3]), (1, 2) | (0, 0)) {
+            unqualified_partition |= fs[2] == 1;
             continue;
         }
         let authenticated = partitionfs_integrity_required(fs, header_hash)?;
@@ -162,9 +168,17 @@ pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
                         &mut *file, nca_offset, section, &info, keys, cancel,
                     )?
                 }
-                _ => continue,
+                _ => {
+                    unqualified_partition = true;
+                    continue;
+                }
             }
         };
+        if authenticated {
+            authenticated_partitions += 1;
+        } else {
+            unqualified_partition = true;
+        }
         if authenticated && section.encryption_type != 2 {
             verify_partitionfs_hashes(&mut plaintext, fs, section.size, cancel)?;
         }
@@ -222,6 +236,12 @@ pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
         }
     }
     check()?;
+    if found.is_none() && authenticated_partitions != 0 && !unqualified_partition {
+        crate::integrity::require_match(
+            false,
+            "Authenticated PartitionFS contains no CNMT payload",
+        )?;
+    }
     found.context("No supported CNMT PartitionFS section was found")
 }
 
@@ -255,10 +275,10 @@ fn read_cnmt_payload_region<R: Read + Seek>(
         candidates.next().is_none(),
         "Ambiguous CNMT payloads in PartitionFS",
     )?;
-    ensure!(
+    crate::integrity::require_match(
         (0x20..=MAX_CNMT_SIZE).contains(&entry.size),
-        "CNMT size is outside the accepted range"
-    );
+        "CNMT size is outside the accepted range",
+    )?;
     let data_start = pfs
         .data_start
         .checked_add(entry.offset)
@@ -279,7 +299,9 @@ pub(crate) struct SectionReader<'a, R: Read + Seek> {
     file: &'a mut R,
     nca_base: u64,
     section: &'a NcaSection,
-    section_key: Option<[u8; 16]>,
+    ctr: Option<Box<Ctr128BE<Aes128>>>,
+    ctr_at: Option<u64>,
+    file_at: Option<u64>,
     plain_prefix: u64,
     sparse: Option<Box<SparseMap>>,
     xts: Option<Box<XtsSectionState>>,
@@ -447,7 +469,13 @@ impl<'a, R: Read + Seek> SectionReader<'a, R> {
             file,
             nca_base,
             section,
-            section_key,
+            ctr: section_key.map(|key| {
+                let mut iv = section.counter;
+                iv[8..].fill(0);
+                Box::new(Ctr128BE::<Aes128>::new(&key.into(), &iv.into()))
+            }),
+            ctr_at: None,
+            file_at: None,
             plain_prefix: 0,
             sparse: None,
             xts: None,
@@ -626,39 +654,71 @@ pub(crate) fn verify_partitionfs_hashes<R: Read + Seek>(
                 .is_some_and(|n| n <= hash_len),
         "PartitionFS hash geometry is unsupported"
     );
-    let mut hashes = vec![0; hash_len as usize];
-    reader.seek(SeekFrom::Start(hash_at))?;
-    reader.read_exact(&mut hashes)?;
+    // Authenticate all digest bytes, including unused hash-table padding,
+    // in bounded windows. Each window's data is checked before advancing;
+    // no caller sees extracted files until the final master hash passes.
+    // Keep the small-table path at one hash read plus batched data reads.
+    const HASH_WINDOW: usize = 256 * 1024;
+    let block = block as usize;
+    let blocks = data_len.div_ceil(block as u64);
+    let mut hashes = vec![0u8; HASH_WINDOW.min(hash_len as usize)];
+    let mut data = vec![0u8; ((1024 * 1024 / block).max(1) as u64).min(blocks) as usize * block];
+    let mut master = Sha256::new();
+    let mut index = 0u64;
+    let mut table_read = 0u64;
+    let mut data_read = 0u64;
+    while index < blocks {
+        check()?;
+        let window = (blocks - index).min((HASH_WINDOW / 32) as u64);
+        let used = (window * 32) as usize;
+        let remaining = hash_len - table_read;
+        // When the final window has room, include its padding in the
+        // same read; otherwise hash the remainder in the bounded loop.
+        let n = if index + window == blocks {
+            remaining.min(HASH_WINDOW as u64) as usize
+        } else {
+            used
+        };
+        reader.seek(SeekFrom::Start(hash_at + table_read))?;
+        reader.read_exact(&mut hashes[..n])?;
+        master.update(&hashes[..n]);
+        table_read += n as u64;
+        reader.seek(SeekFrom::Start(data_at + data_read))?;
+        let mut local = 0usize;
+        while local < window as usize {
+            check()?;
+            let count = (window as usize - local).min(data.len() / block);
+            let n = (data_len - data_read).min((count * block) as u64) as usize;
+            reader.read_exact(&mut data[..n])?;
+            for (chunk, digest) in data[..n]
+                .chunks(block)
+                .zip(hashes[local * 32..(local + count) * 32].as_chunks::<32>().0)
+            {
+                check()?;
+                crate::integrity::require_match(
+                    Sha256::digest(chunk).as_slice() == digest,
+                    "PartitionFS data digest mismatch",
+                )?;
+            }
+            local += count;
+            data_read += n as u64;
+        }
+        index += window;
+    }
+    while table_read < hash_len {
+        check()?;
+        let n = (hash_len - table_read).min(hashes.len() as u64) as usize;
+        reader.seek(SeekFrom::Start(hash_at + table_read))?;
+        reader.read_exact(&mut hashes[..n])?;
+        master.update(&hashes[..n]);
+        table_read += n as u64;
+    }
     crate::integrity::require_match(
-        Sha256::digest(&hashes)[..] == fs[8..40],
+        master.finalize().as_slice() == &fs[8..40],
         "PartitionFS master digest mismatch",
     )?;
-    reader.seek(SeekFrom::Start(data_at))?;
-    // Read complete batches of hash blocks instead of reopening the CTR
-    // cipher or seeking the backing reader for each tiny hash block.
-    // The last partial block retains exactly its declared byte count.
-    let block = block as usize;
-    let mut buffer = vec![0; (1024 * 1024 / block).max(1) * block];
-    let mut left = data_len;
-    let hashes = hashes.as_chunks::<32>().0;
-    let mut hash_index = 0;
-    while left > 0 {
-        check()?;
-        let count = left.min(buffer.len() as u64) as usize;
-        reader.read_exact(&mut buffer[..count])?;
-        for chunk in buffer[..count].chunks(block) {
-            check()?;
-            let hash = hashes
-                .get(hash_index)
-                .context("PartitionFS hash coverage incomplete")?;
-            crate::integrity::require_match(
-                Sha256::digest(chunk)[..] == *hash,
-                "PartitionFS data digest mismatch",
-            )?;
-            hash_index += 1;
-        }
-        left -= count as u64;
-    }
+    check()?;
+
     Ok(())
 }
 
@@ -689,24 +749,35 @@ impl<R: Read + Seek> Read for SectionReader<'_, R> {
         let actual = if let Some(map) = self.sparse.as_ref() {
             map.read_raw(self.file, self.nca_base, self.position, &mut buf[..count])?
         } else {
-            self.file.seek(SeekFrom::Start(file_position))?;
-            self.file.read(&mut buf[..count])?
+            let contiguous = self.file_at.take() == Some(file_position);
+            if !contiguous {
+                self.file.seek(SeekFrom::Start(file_position))?;
+            }
+            let actual = self.file.read(&mut buf[..count])?;
+            self.file_at = file_position.checked_add(actual as u64);
+            actual
         };
-        if let Some(key) = self.section_key {
+        if let Some(cipher) = self.ctr.as_mut() {
             let clear = self
                 .plain_prefix
                 .saturating_sub(self.position)
                 .min(actual as u64) as usize;
             if clear < actual {
-                nca_ctr_xcrypt_range(
-                    &mut buf[clear..actual],
-                    &key,
-                    &self.section.counter,
-                    nca_position
-                        .checked_add(clear as u64)
-                        .ok_or_else(|| std::io::Error::other("CTR position overflow"))?,
-                )
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                let absolute = nca_position
+                    .checked_add(clear as u64)
+                    .ok_or_else(|| std::io::Error::other("CTR position overflow"))?;
+                let end = absolute
+                    .checked_add((actual - clear) as u64)
+                    .ok_or_else(|| std::io::Error::other("CTR end overflow"))?;
+                if self.ctr_at.take() != Some(absolute) {
+                    cipher
+                        .try_seek(absolute)
+                        .map_err(|_| std::io::Error::other("CTR seek exceeds stream"))?;
+                }
+                cipher
+                    .try_apply_keystream(&mut buf[clear..actual])
+                    .map_err(|_| std::io::Error::other("CTR read exceeds stream"))?;
+                self.ctr_at = Some(end);
             }
         }
         self.position += actual as u64;
@@ -738,10 +809,126 @@ impl<R: Read + Seek> Seek for SectionReader<'_, R> {
 mod tests {
     use super::*;
     use crate::{
-        crypto::{aes_ecb_encrypt_block, nca_xts_transform},
+        crypto::{aes_ecb_encrypt_block, nca_ctr_xcrypt_range, nca_xts_transform},
         formats::pfs0::build_from_paths,
     };
     use std::{collections::HashMap, fs};
+
+    #[test]
+    fn stage704_partitionfs_bounded_windows_cover_padding_and_late_corruption() -> Result<()> {
+        let block = 512usize;
+        let data = (0..(5 * 1024 * 1024 + 11))
+            .map(|i| ((i * 11 + i / 91) % 251) as u8)
+            .collect::<Vec<_>>();
+        let mut table = data
+            .chunks(block)
+            .flat_map(|b| Sha256::digest(b).to_vec())
+            .collect::<Vec<_>>();
+        table.resize(2 * 1024 * 1024 + 7, 0x4d);
+        let mut fs = [0u8; 0x200];
+        fs[2..5].copy_from_slice(&[1, 2, 1]);
+        fs[8..40].copy_from_slice(&Sha256::digest(&table));
+        fs[0x28..0x2c].copy_from_slice(&(block as u32).to_le_bytes());
+        fs[0x2c..0x30].copy_from_slice(&2u32.to_le_bytes());
+        fs[0x38..0x40].copy_from_slice(&(table.len() as u64).to_le_bytes());
+        fs[0x40..0x48].copy_from_slice(&(table.len() as u64).to_le_bytes());
+        fs[0x48..0x50].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        let mut raw = table.clone();
+        raw.extend_from_slice(&data);
+        struct Counted<'a> {
+            cursor: Cursor<&'a [u8]>,
+            max_read: usize,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                self.max_read = self.max_read.max(b.len());
+                self.cursor.read(b)
+            }
+        }
+        impl Seek for Counted<'_> {
+            fn seek(&mut self, p: SeekFrom) -> std::io::Result<u64> {
+                self.cursor.seek(p)
+            }
+        }
+        let mut reader = Counted {
+            cursor: Cursor::new(&raw),
+            max_read: 0,
+        };
+        verify_partitionfs_hashes(&mut reader, &fs, raw.len() as u64, None)?;
+        assert!(reader.max_read <= 1024 * 1024);
+        for at in [0, 256 * 1024 + 5, table.len() - 1, raw.len() - 1] {
+            let mut bad = raw.clone();
+            bad[at] ^= 1;
+            let err =
+                verify_partitionfs_hashes(&mut Cursor::new(&bad), &fs, bad.len() as u64, None)
+                    .unwrap_err();
+            assert!(crate::integrity::is_mismatch(&err), "{err:#}");
+        }
+        println!(
+            "STAGE704 hash_table_bytes={} max_read={} corruption_rejected=4",
+            table.len(),
+            reader.max_read
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage703_cached_ctr_random_and_contiguous_reads_match_reference() -> Result<()> {
+        let key = [0x42; 16];
+        let counter = [0x31; 16];
+        let offset = 0x4000u64;
+        let nca_base = 37u64;
+        let data = (0..131087).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let mut encrypted = data.clone();
+        nca_ctr_xcrypt_range(&mut encrypted, &key, &counter, offset)?;
+        let mut bytes = vec![0u8; (offset + nca_base) as usize];
+        bytes.extend_from_slice(&encrypted);
+        struct Counted {
+            cursor: Cursor<Vec<u8>>,
+            seeks: usize,
+        }
+        impl Read for Counted {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                self.cursor.read(b)
+            }
+        }
+        impl Seek for Counted {
+            fn seek(&mut self, p: SeekFrom) -> std::io::Result<u64> {
+                self.seeks += 1;
+                self.cursor.seek(p)
+            }
+        }
+        let mut file = Counted {
+            cursor: Cursor::new(bytes),
+            seeks: 0,
+        };
+        let section = NcaSection {
+            index: 0,
+            offset,
+            size: data.len() as u64,
+            encryption_type: 3,
+            counter,
+        };
+        {
+            let mut reader = SectionReader::new(&mut file, nca_base, &section, Some(key));
+            let mut got = Vec::new();
+            for chunk in data.chunks(313) {
+                let mut b = vec![0; chunk.len()];
+                reader.read_exact(&mut b)?;
+                got.extend_from_slice(&b);
+            }
+            assert_eq!(got, data);
+        }
+        assert_eq!(file.seeks, 1, "contiguous reads should not seek per chunk");
+        let mut reader = SectionReader::new(&mut file, nca_base, &section, Some(key));
+        for at in [11, 65535, 3, 131000, 17, 0, 1001] {
+            let mut buf = [0u8; 71];
+            reader.seek(SeekFrom::Start(at))?;
+            reader.read_exact(&mut buf)?;
+            assert_eq!(&buf, &data[at as usize..at as usize + 71]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn stage250_partitionfs_batched_verification_checks_every_hash_and_cancel() -> Result<()> {

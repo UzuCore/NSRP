@@ -9,10 +9,9 @@
 use crate::disk_space::ensure_disk_space;
 use crate::{
     formats::{
-        bktr::collect_relocations_from_reader,
+        bktr::{collect_relocations_from_reader, verify_patch_metadata_integrity},
         nca::{
-            NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, decrypt_header, derive_section_key,
-            read_extraction_header,
+            NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, derive_section_key, read_extraction_header,
         },
         ncz_stream::decompress_ncz_region_to_nca,
         pfs0::Pfs0Index,
@@ -26,9 +25,7 @@ use crate::{
             SectionReader, partitionfs_integrity_required, skip_hash_romfs_prefix,
             supports_xts_partition, supports_xts_romfs, verify_partitionfs_hashes,
         },
-        native_repack::{
-            IvfcLevel, ivfc_levels, verify_ivfc, verify_ivfc_reader, verify_ivfc_reader_parallel,
-        },
+        native_repack::{verify_ivfc_reader, verify_ivfc_reader_parallel},
         native_sparse::{supports_sparse, validate_region_for_read},
     },
 };
@@ -155,7 +152,7 @@ pub(crate) fn unpack_nca_region(
     cancel: &AtomicBool,
 ) -> Result<NativeFsStats> {
     unpack_nca_region_selected(
-        container, nca_base, nca_size, output, keys, cancel, true, true,
+        container, nca_base, nca_size, output, keys, cancel, true, true, true,
     )
 }
 
@@ -178,6 +175,7 @@ pub(crate) fn unpack_nca_selected(
         cancel,
         want_romfs,
         want_exefs,
+        false,
     )
 }
 
@@ -191,6 +189,7 @@ fn unpack_nca_region_selected(
     cancel: &AtomicBool,
     want_romfs: bool,
     want_exefs: bool,
+    indexed_partitions: bool,
 ) -> Result<NativeFsStats> {
     ensure!(want_romfs || want_exefs, "No NCA filesystem requested");
     ensure_not_cancelled(cancel)?;
@@ -213,6 +212,18 @@ fn unpack_nca_region_selected(
     let info = read_extraction_header(&header, keys)?;
     validate_region_for_read(&info, nca_size)?;
     ensure!(!info.sections.is_empty(), "NCA has no filesystem sections");
+    let multiple_pfs = info
+        .sections
+        .iter()
+        .filter(|section| info.decrypted_header[0x402 + section.index * 0x200] == 1)
+        .count()
+        > 1;
+    // The generic extraction tab may publish each section independently.
+    // A Program/Control edit must never merge different PFS trees.
+    ensure!(
+        !want_exefs || !multiple_pfs || indexed_partitions,
+        "Multiple PartitionFS sections require indexed extraction"
+    );
     // Refuse unsupported mixed sections *before* extracting any files.
     // In update Programs, an ExeFS section often precedes a BKTR RomFS:
     // extracting ExeFS first would just waste time before fallback.
@@ -290,11 +301,17 @@ fn unpack_nca_region_selected(
                 .transpose()?;
             SectionReader::new(&mut file, nca_base, section, key)
         };
+        let partition_name = if multiple_pfs {
+            Some(format!("section{}", section.index))
+        } else {
+            None
+        };
         extract_section(
             &mut reader,
             fs_header,
             section.size,
             output,
+            partition_name.as_deref(),
             &if multiple_romfs {
                 format!("romfs-section{}", section.index)
             } else {
@@ -383,7 +400,17 @@ fn unpack_patched_nca_impl(
             [0x400 + section.index * 0x200..0x600 + section.index * 0x200];
         qualified_indirect_overlay(fs, section)
     }) {
-        return unpack_nca_selected(patch_path, output, keys, cancel, want_romfs, want_exefs);
+        return unpack_nca_region_selected(
+            patch_path,
+            0,
+            patch_size,
+            output,
+            keys,
+            cancel,
+            want_romfs,
+            want_exefs,
+            allow_multiple,
+        );
     }
     let mut base = crate::atomic_file::open_stable_input(base_path)?;
     let base_stamp = crate::atomic_file::SourceStamp::capture(&base)?;
@@ -432,12 +459,11 @@ fn unpack_patched_nca_impl(
             "Mixed RomFS layout is not the qualified replacement/overlay pair"
         );
     }
-    if multiple {
-        ensure!(
-            patch_info.sections.len() - romfs_count <= 1,
-            "Multiple PartitionFS companions require separate qualification"
-        );
-    }
+    let multiple_pfs = patch_info.sections.len() - romfs_count > 1;
+    ensure!(
+        !want_exefs || !multiple_pfs || allow_multiple,
+        "Multiple PartitionFS companions require indexed extraction"
+    );
     let mut bases = Vec::with_capacity(overlays.len());
     for overlay in &overlays {
         let original = base_info
@@ -682,11 +708,17 @@ fn unpack_patched_nca_impl(
                 let key = (section.encryption_type == 3).then_some(patch_key);
                 SectionReader::new(&mut patch, 0, section, key)
             };
+            let partition_name = if multiple_pfs {
+                Some(format!("section{}", section.index))
+            } else {
+                None
+            };
             extract_section(
                 &mut reader,
                 fs,
                 section.size,
                 output,
+                partition_name.as_deref(),
                 &if multiple {
                     format!("romfs-section{}", section.index)
                 } else {
@@ -739,22 +771,41 @@ impl Write for LimitedManualNcaWriter<'_> {
 fn manual_ivfc_matches(
     reader: &mut File,
     nca_base: u64,
+    nca_size: u64,
     info: &NcaInfo,
     section: &NcaSection,
     keys: &KeySet,
     fs: &[u8],
-    levels: &[IvfcLevel],
-    source_offset: u64,
     virtual_size: u64,
+    cancel: &AtomicBool,
 ) -> Result<bool> {
-    let key = (section.encryption_type == 3)
-        .then(|| derive_section_key(info, keys))
-        .transpose()?;
-    let mut image = vec![0u8; usize::try_from(virtual_size)?];
-    let mut section_reader = SectionReader::new(reader, nca_base, section, key);
-    section_reader.seek(SeekFrom::Start(source_offset))?;
-    section_reader.read_exact(&mut image)?;
-    verify_ivfc(&image, fs, levels)
+    let at = 0x400 + section.index * 0x200;
+    let base_fs = &info.decrypted_header[at..at + 0x200];
+    let mut section_reader = if supports_sparse(base_fs, section, info, nca_size) {
+        SectionReader::new_sparse(
+            reader,
+            nca_base,
+            nca_size,
+            section,
+            info,
+            keys,
+            Some(cancel),
+        )?
+    } else if section.encryption_type == 2 {
+        SectionReader::new_xts_romfs(reader, nca_base, section, info, keys)?
+    } else {
+        let key = (section.encryption_type == 3)
+            .then(|| derive_section_key(info, keys))
+            .transpose()?;
+        SectionReader::new(reader, nca_base, section, key)
+    };
+    // The single relocation is required to start at source offset zero.
+    // Verify the exact virtual extent without a full-size allocation.
+    match verify_ivfc_reader(&mut section_reader, fs, virtual_size, cancel) {
+        Ok(()) => Ok(true),
+        Err(error) if crate::integrity::is_mismatch(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Select a Manual update's base NCA/NCZ by the complete IVFC hash
@@ -762,9 +813,10 @@ fn manual_ivfc_matches(
 /// by directory order, filename, size, or the Program ID alone: a package
 /// can contain multiple different Manual NCAs for the same title.
 ///
-/// The scope is deliberately narrow: an ordinary Manual NCA or NCZ
-/// source (up to 512 MiB), a single base-only relocation, and a zero-offset 64 KiB BKTR
-/// metadata-only patch. All other layouts retain the external fallback.
+/// Qualified plain/CTR/XTS and sparse Manual sources (up to 512 MiB)
+/// may be selected only by a single zero-offset base-only relocation and
+/// the full merged IVFC. Both observed empty-physical-patch lookup layouts
+/// are supported. Other layouts retain the compatibility fallback.
 #[allow(clippy::too_many_arguments)]
 pub fn unpack_patched_manual_from_package(
     patch_path: &Path,
@@ -780,15 +832,17 @@ pub fn unpack_patched_manual_from_package(
         entries.len() <= MAX_MANUAL_CANDIDATES,
         "Manual source package contains too many entries"
     );
-    let mut patch = File::open(patch_path)?;
-    let patch_size = patch.metadata()?.len();
+    let mut patch = crate::atomic_file::open_stable_input(patch_path)?;
+    let patch_stamp = crate::atomic_file::SourceStamp::capture(&patch)?;
+    let patch_size = patch_stamp.length;
     ensure!(
         patch_size >= NCA_XTS_HEADER_SIZE as u64,
         "Manual patch NCA header is truncated"
     );
     let mut header = [0u8; NCA_XTS_HEADER_SIZE];
     patch.read_exact(&mut header)?;
-    let patch_info = decrypt_header(&header, keys)?;
+    let patch_info = read_extraction_header(&header, keys)?;
+    validate_region_for_read(&patch_info, patch_size)?;
     ensure!(
         patch_info.content_type == 3 && patch_info.sections.len() == 1,
         "NCA is not a supported Manual BKTR update"
@@ -798,10 +852,13 @@ pub fn unpack_patched_manual_from_package(
         &patch_info.decrypted_header[0x400 + section.index * 0x200..0x600 + section.index * 0x200];
     ensure!(
         section.encryption_type == 4
-            && (fs[2], fs[3], fs[4], fs[5]) == (0, 3, 4, 0)
+            && fs[2..5] == [0, 3, 4]
+            && matches!(fs[5], 0 | 1)
             && &fs[8..12] == b"IVFC"
             && fs[0x100..0x108].iter().all(|byte| *byte == 0)
-            && fs[0x148..0x200].iter().all(|byte| *byte == 0)
+            && fs[0x148..0x1a0].iter().all(|byte| *byte == 0)
+            && (fs[5] != 0 || fs[0x1a0..0x1d0].iter().all(|byte| *byte == 0))
+            && fs[0x1d0..0x200].iter().all(|byte| *byte == 0)
             && section
                 .offset
                 .checked_add(section.size)
@@ -813,6 +870,16 @@ pub fn unpack_patched_manual_from_package(
         patch_info.decrypted_header[hash_offset..hash_offset + 32] == Sha256::digest(fs)[..],
         "Manual BKTR FS header SHA-256 mismatch",
     )?;
+    let patch_key = derive_section_key(&patch_info, keys)?;
+    verify_patch_metadata_integrity(
+        &mut patch,
+        0,
+        patch_size,
+        section.offset,
+        section.size,
+        fs,
+        &patch_key,
+    )?;
     let relocation = collect_relocations_from_reader(
         &mut patch,
         0,
@@ -820,7 +887,7 @@ pub fn unpack_patched_manual_from_package(
         section.offset,
         section.size,
         fs,
-        &derive_section_key(&patch_info, keys)?,
+        &patch_key,
     )?;
     ensure!(
         relocation.entries.len() == 1
@@ -830,11 +897,14 @@ pub fn unpack_patched_manual_from_package(
             && (0x50..=MAX_MANUAL_BKTR_VIRTUAL).contains(&relocation.virtual_size),
         "Manual BKTR is not a small base-only virtual section"
     );
-    let levels = ivfc_levels(fs, relocation.virtual_size)?;
-    let source_offset = relocation.entries[0].source_offset;
+    ensure!(
+        fs[0xc8..0xe8].iter().any(|b| *b != 0),
+        "Manual overlay has no master digest"
+    );
     let program_id = &patch_info.decrypted_header[0x210..0x218];
-    let mut source = File::open(package)?;
-    let package_size = source.metadata()?.len();
+    let mut source = crate::atomic_file::open_stable_input(package)?;
+    let source_stamp = crate::atomic_file::SourceStamp::capture(&source)?;
+    let package_size = source_stamp.length;
     let work = tempfile::Builder::new()
         .prefix("nsrp_manual_bktr_")
         .tempdir_in(scratch)?;
@@ -856,7 +926,7 @@ pub fn unpack_patched_manual_from_package(
         source.seek(SeekFrom::Start(entry.offset))?;
         let mut candidate_header = [0u8; NCA_XTS_HEADER_SIZE];
         source.read_exact(&mut candidate_header)?;
-        let Ok(info) = decrypt_header(&candidate_header, keys) else {
+        let Ok(info) = read_extraction_header(&candidate_header, keys) else {
             continue;
         };
         if info.content_type != 3
@@ -870,22 +940,28 @@ pub fn unpack_patched_manual_from_package(
         let declared_size = u64::from_le_bytes(info.decrypted_header[0x208..0x210].try_into()?);
         let base_fs = &info.decrypted_header
             [0x400 + base_section.index * 0x200..0x600 + base_section.index * 0x200];
-        if (base_fs[2], base_fs[3]) != (0, 3)
-            || !matches!(base_section.encryption_type, 1 | 3)
+        let raw_size = if compressed {
+            declared_size
+        } else {
+            entry.size
+        };
+        let sparse = supports_sparse(base_fs, base_section, &info, raw_size);
+        if (base_fs[2],base_fs[3])!=(0,3)
+            || base_section.index!=section.index
+            || !(matches!(base_section.encryption_type,1|3)||supports_xts_romfs(base_fs,base_section))
+            || (!sparse && validate_standard_storage(base_fs,base_section,&info.decrypted_header[0x280+base_section.index*32..0x2a0+base_section.index*32]).is_err())
+            || base_fs[0x178..0x1a0].iter().any(|b|*b!=0)
+            || validate_region_for_read(&info,raw_size).is_err()
             // A zero-offset base-only overlay maps the original IVFC root
             // unchanged. This cheap check avoids decrypting every unrelated
             // Manual NCA for the same title; full IVFC verification follows.
             || base_fs[0xc8..0xe8] != fs[0xc8..0xe8]
             || info.decrypted_header[0x280 + base_section.index * 0x20
                 ..0x2a0 + base_section.index * 0x20] != Sha256::digest(base_fs)[..]
-            || base_section.offset.checked_add(base_section.size).is_none_or(|end| {
-                end > if compressed { declared_size } else { entry.size }
-            })
+            || (!sparse && base_section.offset.checked_add(base_section.size).is_none_or(|end|end>raw_size))
             || !(0x4000..=MAX_MANUAL_BASE_NCA).contains(&declared_size)
             || (!compressed && entry.size > MAX_MANUAL_BASE_NCA)
-            || source_offset
-                .checked_add(relocation.virtual_size)
-                .is_none_or(|end| end > base_section.size)
+            || relocation.virtual_size>base_section.size
         {
             continue;
         }
@@ -928,45 +1004,52 @@ pub fn unpack_patched_manual_from_package(
             manual_ivfc_matches(
                 temporary.as_file_mut(),
                 0,
+                declared_size,
                 &info,
                 base_section,
                 keys,
                 fs,
-                &levels,
-                source_offset,
                 relocation.virtual_size,
+                cancel,
             )?
         } else {
             manual_ivfc_matches(
                 &mut source,
                 entry.offset,
+                entry.size,
                 &info,
                 base_section,
                 keys,
                 fs,
-                &levels,
-                source_offset,
                 relocation.virtual_size,
+                cancel,
             )?
         };
         if matches {
-            ensure!(
+            crate::integrity::require_match(
                 matched.is_none(),
-                "Multiple Manual NCAs match the BKTR IVFC hash; refusing ambiguous base"
-            );
+                "Multiple Manual NCAs match the BKTR IVFC hash; refusing ambiguous base",
+            )?;
             matched = Some(entry);
             matched_ncz = staged;
         }
     }
     let base_entry = matched.context("No Manual base NCA matches the full BKTR IVFC hashes")?;
+    // Keep the cleanup guard, but close its writable handle before the
+    // verified reader requests a deny-write sharing mode on Windows.
+    let matched_ncz = matched_ncz.map(tempfile::NamedTempFile::into_temp_path);
     let base_path = if let Some(temporary) = matched_ncz.as_ref() {
-        temporary.path().to_path_buf()
+        temporary.to_path_buf()
     } else {
         let path = work.path().join("verified_manual_base.nca");
         container::extract_entry(package, base_entry, &path, cancel)?;
         path
     };
+    crate::atomic_file::check_stable_input(package, &source, &source_stamp)?;
+    crate::atomic_file::check_stable_input(patch_path, &patch, &patch_stamp)?;
     let stats = unpack_patched_nca(patch_path, &base_path, output, keys, cancel, true, false)?;
+    crate::atomic_file::check_stable_input(package, &source, &source_stamp)?;
+    crate::atomic_file::check_stable_input(patch_path, &patch, &patch_stamp)?;
     ensure!(
         stats.romfs_files > 0 && stats.pfs0_files == 0,
         "Manual BKTR extraction did not produce RomFS files"
@@ -980,6 +1063,7 @@ fn extract_section<R: Read + Seek>(
     fs_header: &[u8],
     logical_size: u64,
     output: &Path,
+    partition_name: Option<&str>,
     romfs_name: &str,
     cancel: &AtomicBool,
     stats: &mut NativeFsStats,
@@ -1029,9 +1113,9 @@ fn extract_section<R: Read + Seek>(
                 let mut compressed =
                     CompressedBktrReader::open_standalone(reader, fs_header, logical_size)?;
                 let size = compressed.logical_size();
-                extract_pfs0(&mut compressed, 0, size, output, cancel)?
+                extract_pfs0(&mut compressed, 0, size, output, partition_name, cancel)?
             } else {
-                extract_pfs0(reader, pfs_offset, pfs_size, output, cancel)?
+                extract_pfs0(reader, pfs_offset, pfs_size, output, partition_name, cancel)?
             }
         }
         _ => bail!("NCA filesystem type={fs_type} hash={hash_type} requires fallback"),
@@ -1090,6 +1174,7 @@ fn extract_pfs0<R: Read + Seek>(
     offset: u64,
     size: u64,
     output: &Path,
+    partition_name: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<usize> {
     let index = Pfs0Index::parse_reader(reader, offset, size)?;
@@ -1097,7 +1182,7 @@ fn extract_pfs0<R: Read + Seek>(
         .entries
         .iter()
         .any(|entry| matches!(entry.name.as_str(), "main" | "main.npdm" | "rtld" | "sdk"));
-    let dest = output.join(if exefs { "exefs" } else { "section0" });
+    let dest = output.join(partition_name.unwrap_or(if exefs { "exefs" } else { "section0" }));
     // Validate *all* names before creating a single output file.
     for entry in &index.entries {
         safe_name(&entry.name)?;
@@ -1688,12 +1773,280 @@ mod tests {
     use super::*;
     use crate::{
         crypto::{aes_ecb_encrypt_block, nca_ctr_xcrypt_range, nca_xts_transform},
-        formats::pfs0::build_from_paths,
+        formats::{nca::decrypt_header, pfs0::build_from_paths},
+        ops::native_repack::{ivfc_levels, verify_ivfc},
     };
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
     use std::io::Cursor;
     use std::sync::Arc;
+
+    #[test]
+    #[ignore = "independent synthetic Program with two PFS0 partitions"]
+    fn stage694_indexed_program_partitions_match_libhac() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage710/multi_pfs_program");
+        let source = root.join("multi.nca");
+        let original = fs::read(&source)?;
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let temp = tempfile::tempdir()?;
+        let out = temp.path().join("generic");
+        let cancel = AtomicBool::new(false);
+        assert_eq!(unpack_nca(&source, &out, &keys, &cancel)?.pfs0_files, 4);
+        for i in 0..2 {
+            let name = format!("section{i}");
+            for f in ["fixture.cnmt", "payload.bin"] {
+                assert_eq!(
+                    fs::read(out.join(&name).join(f))?,
+                    fs::read(root.join(&name).join(f))?
+                );
+            }
+            assert_eq!(fs::read_dir(out.join(&name))?.count(), 2);
+        }
+        assert!(!out.join("exefs").exists());
+        let strict = temp.path().join("strict");
+        assert!(unpack_nca_selected(&source, &strict, &keys, &cancel, true, true).is_err());
+        assert!(!strict.exists());
+        let error =
+            crate::ops::native_meta::read_cnmt_from_nca_bytes(&original, &keys).unwrap_err();
+        assert!(crate::integrity::is_mismatch(&error));
+        let info = decrypt_header(&original, &keys)?;
+        let mut bad = original.clone();
+        bad[info.sections[1].offset as usize] ^= 1;
+        let badpath = temp.path().join("bad.nca");
+        fs::write(&badpath, &bad)?;
+        let err = unpack_nca(&badpath, &temp.path().join("bad"), &keys, &cancel).unwrap_err();
+        assert!(crate::integrity::is_mismatch(&err));
+        assert_eq!(fs::read(&source)?, original);
+        println!(
+            "STAGE694 indexed_pfs=2 exact_files=4 ambiguous_metadata_rejected=true corrupted_second_partition_rejected=true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent LibHac compound Program reference with two PFS companions"]
+    fn stage697_compound_bktr_partition_slots_match_libhac() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage710/compound_pfs");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let patch = root.join("patch.nca");
+        let base = root.join("base.nca");
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let original = fs::read(&patch)?;
+        let base_original = fs::read(&base)?;
+        let out = temp.path().join("indexed");
+        let stats = unpack_patched_nca_generic(&patch, &base, &out, &keys, &cancel)?;
+        assert_eq!((stats.romfs_files, stats.pfs0_files), (4, 5));
+        for (actual, expected) in [
+            ("section0", "section0"),
+            ("romfs", "section1"),
+            ("section2", "section2"),
+        ] {
+            let reference = root.join("reference").join(expected);
+            let dest = out.join(actual);
+            let files = |dir: &Path| -> Result<std::collections::BTreeMap<PathBuf, [u8; 32]>> {
+                let mut result = std::collections::BTreeMap::new();
+                for entry in walkdir::WalkDir::new(dir) {
+                    let e = entry?;
+                    if e.file_type().is_file() {
+                        result.insert(
+                            e.path().strip_prefix(dir)?.to_path_buf(),
+                            Sha256::digest(fs::read(e.path())?).into(),
+                        );
+                    }
+                }
+                Ok(result)
+            };
+            assert_eq!(files(&dest)?, files(&reference)?);
+        }
+        let strict = temp.path().join("strict");
+        assert!(unpack_patched_nca(&patch, &base, &strict, &keys, &cancel, true, true).is_err());
+        assert!(!strict.exists());
+        assert_eq!(fs::read(&patch)?, original);
+        assert_eq!(fs::read(&base)?, base_original);
+        println!(
+            "STAGE697 compound_program slots=3 files=9 independent_exact=true strict_rebuild_guard=true"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent synthetic base-only Manual fixture; raw LibHac base reference"]
+    fn stage698_manual_mapped_base_streaming_and_ambiguity() -> Result<()> {
+        let qa = std::env::current_dir()?.join("_qa");
+        let root = qa.join("stage710/manual");
+        let reference = qa.join("stage311_ivfc_reference/plain_libhac");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let cancel = AtomicBool::new(false);
+        let temp = tempfile::tempdir()?;
+        let patch = root.join("patch.nca");
+        let patch_original = fs::read(&patch)?;
+        for case in ["plain", "xts", "sparse"] {
+            let source = root.join(format!("{case}.nca"));
+            let original = fs::read(&source)?;
+            let work = temp.path().join(case);
+            fs::create_dir(&work)?;
+            let package = work.join("source.nsp");
+            build_from_paths(
+                &[
+                    ("base.nca".into(), source.clone()),
+                    ("patch.nca".into(), patch.clone()),
+                ],
+                &package,
+            )?;
+            let entries = container::list_entries(&package, true)?;
+            let out = work.join("out");
+            let (stats, selected) = unpack_patched_manual_from_package(
+                &patch, &package, &entries, &work, &out, &keys, &cancel,
+            )?;
+            assert_eq!(selected, "base.nca");
+            assert_eq!((stats.romfs_files, stats.pfs0_files), (4, 0));
+            for f in ["a.txt", "empty.bin", "nested/b.bin", "nested/short.txt"] {
+                assert_eq!(
+                    fs::read(out.join("romfs").join(f))?,
+                    fs::read(reference.join(f))?
+                );
+            }
+            let hashed = root.join("hashed_patch.nca");
+            let hashed_original = fs::read(&hashed)?;
+            let out = work.join("hashed");
+            let (stats, selected) = unpack_patched_manual_from_package(
+                &hashed, &package, &entries, &work, &out, &keys, &cancel,
+            )?;
+            assert_eq!(selected, "base.nca");
+            assert_eq!(stats.romfs_files, 4);
+            for f in ["a.txt", "empty.bin", "nested/b.bin", "nested/short.txt"] {
+                assert_eq!(
+                    fs::read(out.join("romfs").join(f))?,
+                    fs::read(reference.join(f))?
+                );
+            }
+            let bad_lookup = work.join("bad_lookup.nca");
+            let mut corrupted = hashed_original.clone();
+            corrupted[0x4000 + 0xc000] ^= 1;
+            fs::write(&bad_lookup, corrupted)?;
+            let bad_out = work.join("bad_lookup");
+            let err = unpack_patched_manual_from_package(
+                &bad_lookup,
+                &package,
+                &entries,
+                &work,
+                &bad_out,
+                &keys,
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(crate::integrity::is_mismatch(&err), "{err:#}");
+            assert!(!bad_out.exists());
+            assert_eq!(fs::read(&hashed)?, hashed_original);
+            let dup = work.join("duplicate.nsp");
+            build_from_paths(
+                &[
+                    ("base.nca".into(), source.clone()),
+                    ("other.nca".into(), source.clone()),
+                ],
+                &dup,
+            )?;
+            let entries = container::list_entries(&dup, true)?;
+            let dest = work.join("ambiguous");
+            let err = unpack_patched_manual_from_package(
+                &patch, &dup, &entries, &work, &dest, &keys, &cancel,
+            )
+            .unwrap_err();
+            assert!(crate::integrity::is_mismatch(&err), "{err:#}");
+            assert!(!dest.exists());
+            let bad = work.join("bad.nca");
+            let mut corrupt = original.clone();
+            for b in &mut corrupt[0x4000..] {
+                *b ^= 0x5a;
+            }
+            fs::write(&bad, corrupt)?;
+            let pkg = work.join("bad.nsp");
+            build_from_paths(&[("bad.nca".into(), bad)], &pkg)?;
+            let entries = container::list_entries(&pkg, true)?;
+            assert!(
+                unpack_patched_manual_from_package(
+                    &patch,
+                    &pkg,
+                    &entries,
+                    &work,
+                    &work.join("bad"),
+                    &keys,
+                    &cancel
+                )
+                .is_err()
+            );
+            assert!(!work.join("bad").exists());
+            assert_eq!(fs::read(&source)?, original);
+            println!(
+                "STAGE698 {case} files=4 exact=true hashed_files=4 hashed_lookup_rejected=true ambiguous_rejected=true corrupt_rejected=true"
+            );
+        }
+        assert_eq!(fs::read(&patch)?, patch_original);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent base-only Manual fixture wrapped as NCZ"]
+    fn stage699_manual_ncz_reopen_stable_reader() -> Result<()> {
+        use crate::formats::ncz::{ENC_NONE, NCZ_HEADER_SIZE, NczSection, build_streaming};
+        let root = std::env::current_dir()?.join("_qa/stage710/manual");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let base = fs::read(root.join("plain.nca"))?;
+        let raw = &base[NCZ_HEADER_SIZE..];
+        let encoded = build_streaming(
+            &base[..NCZ_HEADER_SIZE],
+            raw,
+            &[NczSection {
+                offset: NCZ_HEADER_SIZE as u64,
+                size: raw.len() as u64,
+                crypto_type: ENC_NONE,
+                crypto_key: [0; 16],
+                crypto_counter: [0; 16],
+            }],
+            3,
+        )?;
+        let temp = tempfile::tempdir()?;
+        let compressed = temp.path().join("manual.ncz");
+        fs::write(&compressed, &encoded)?;
+        let patch = root.join("hashed_patch.nca");
+        let package = temp.path().join("source.nsp");
+        build_from_paths(
+            &[
+                ("manual.ncz".into(), compressed.clone()),
+                ("patch.nca".into(), patch.clone()),
+            ],
+            &package,
+        )?;
+        let entries = container::list_entries(&package, true)?;
+        let out = temp.path().join("extracted");
+        let (stats, name) = unpack_patched_manual_from_package(
+            &patch,
+            &package,
+            &entries,
+            temp.path(),
+            &out,
+            &keys,
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(name, "manual.ncz");
+        assert_eq!(stats.romfs_files, 4);
+        let reference = std::env::current_dir()?.join("_qa/stage311_ivfc_reference/plain_libhac");
+        for f in ["a.txt", "empty.bin", "nested/b.bin", "nested/short.txt"] {
+            assert_eq!(
+                fs::read(out.join("romfs").join(f))?,
+                fs::read(reference.join(f))?
+            );
+        }
+        assert_eq!(fs::read(compressed)?, encoded);
+        assert!(
+            !fs::read_dir(temp.path())?
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().starts_with("manual_bktr_"))
+        );
+        println!("STAGE699 manual_ncz exact_files=4 stable_reopen=true");
+        Ok(())
+    }
 
     #[test]
     fn bounded_manual_ncz_writer_rejects_output_overflow() -> Result<()> {

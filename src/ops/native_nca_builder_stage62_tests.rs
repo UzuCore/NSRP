@@ -829,6 +829,50 @@ fn stage675_batched_hash_io_matches_independent_per_block_reference() -> Result<
 }
 
 #[test]
+fn stage692_verified_missing_metadata_and_control_do_not_retry_helper() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let keys = keys();
+    let cancel = AtomicBool::new(false);
+    let prod = temp.path().join("synthetic.keys");
+    let body = keys
+        .prod
+        .iter()
+        .map(|(k, v)| format!("{k} = {}\n", hex::encode(v)))
+        .collect::<String>();
+    fs::write(&prod, body)?;
+    let helper = temp.path().join("hactoolnet.exe");
+    fs::write(&helper, b"inert helper")?;
+    let tree = temp.path().join("tree");
+    fs::create_dir(&tree)?;
+    fs::write(tree.join("keep.bin"), b"not CNMT or NACP")?;
+    let (mut h, section) = fake_exefs_section(&tree, temp.path())?;
+    h[0x2c..0x30].copy_from_slice(&2u32.to_le_bytes());
+    let meta = temp.path().join("missing.cnmt.nca");
+    synthetic_nca(&meta, &keys, 1, &[(h, section)])?;
+    let dest = temp.path().join("parsed");
+    let err = crate::ops::cnmt::parse_cnmt_nca_file(
+        &meta,
+        "missing.cnmt.nca",
+        &dest,
+        &helper,
+        &prod,
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(crate::integrity::is_mismatch(&err), "{err:#}");
+    assert!(!dest.exists());
+    let (h, section) = fake_romfs_section(&tree, temp.path())?;
+    let ctrl = temp.path().join("control.nca");
+    synthetic_nca(&ctrl, &keys, 2, &[(h, section)])?;
+    let dest = temp.path().join("control");
+    let err =
+        crate::ops::cnmt::extract_control_romfs(&ctrl, &dest, &helper, &prod, &cancel).unwrap_err();
+    assert!(crate::integrity::is_mismatch(&err), "{err:#}");
+    assert!(!dest.exists());
+    Ok(())
+}
+
+#[test]
 fn stage596_invalid_native_cnmt_does_not_retry_helper() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path().join("meta");

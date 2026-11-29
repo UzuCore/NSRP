@@ -830,32 +830,42 @@ fn extract_control_romfs_staged(
     cancel: &AtomicBool,
 ) -> Result<()> {
     fs::create_dir_all(romfs)?;
-    if let Ok(keys) = KeySet::load_with_local_title_keys(prod_keys) {
+    let native = (|| -> Result<()> {
+        let keys = KeySet::load_with_local_title_keys(prod_keys)?;
         let parent = romfs.parent().unwrap_or_else(|| Path::new("."));
         let stage = tempfile::Builder::new()
             .prefix("nsrp_native_control_")
             .tempdir_in(parent)?;
         let staged_romfs = stage.path().join("romfs");
-        match native_fs::unpack_nca_selected(control_nca, stage.path(), &keys, cancel, true, false)
-        {
-            Ok(_) if contains_control_nacp(&staged_romfs) => {
-                fs::remove_dir_all(romfs)?;
-                fs::rename(staged_romfs, romfs)?;
-                return Ok(());
-            }
-            Err(error) if crate::integrity::is_mismatch(&error) => {
-                return Err(error
-                    .context("Control integrity validation failed; compatibility retry refused"));
-            }
-            _ => {}
-        }
+        native_fs::unpack_nca_selected(control_nca, stage.path(), &keys, cancel, true, false)?;
+        // A successful native extraction with missing, malformed or
+        // ambiguous Control data is not an unsupported format. Do not
+        // allow a second backend to choose a partial/first section.
+        crate::integrity::require_match(
+            contains_control_nacp(&staged_romfs),
+            "Control has no unique valid NACP in a single RomFS",
+        )?;
+        fs::remove_dir(romfs)?;
+        fs::rename(staged_romfs, romfs)?;
+        Ok(())
+    })();
+    let native_error = match native {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    if crate::integrity::is_mismatch(&native_error) {
+        return Err(native_error
+            .context("Control integrity validation failed; compatibility retry refused"));
     }
-    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
     if !cfg!(feature = "legacy-hactoolnet") {
-        bail!("Native Control extraction failed; legacy helpers disabled");
+        return Err(
+            native_error.context("Native Control extraction failed; legacy helpers disabled")
+        );
     }
     // LibHac is the only remaining NCA compatibility backend.
-    let helper = crate::process::nca_compatibility_tool(hactool)?;
+    let helper = crate::process::nca_compatibility_tool(hactool)
+        .with_context(|| format!("Native Control extraction: {native_error:#}"))?;
     let mut args = vec![
         OsString::from("-k"),
         prod_keys.as_os_str().to_owned(),
