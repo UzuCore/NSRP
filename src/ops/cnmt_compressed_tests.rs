@@ -249,6 +249,126 @@ fn stage451_real_native_merge_compress_split_patch() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires authorized real package and isolated runtime keys"]
+fn stage485_real_selected_program_pair() -> Result<()> {
+    use crate::ops::{
+        extract::{ExtractOptions, extract},
+        native_fs::unpack_patched_nca,
+        ncz_integrity::{expected_ncas, materialize_entry_verified},
+    };
+    let input =
+        PathBuf::from(std::env::var_os("NSRP_STAGE451_INPUT").context("Missing real input")?);
+    let prod =
+        PathBuf::from(std::env::var_os("NSRP_STAGE451_KEYS").context("Missing isolated keys")?);
+    let root =
+        PathBuf::from(std::env::var_os("NSRP_STAGE485_OUTPUT").context("Missing isolated output")?);
+    ensure!(!root.exists(), "Refusing to overwrite prior QA");
+    fs::create_dir_all(&root)?;
+    let cancel = AtomicBool::new(false);
+    let keys = KeySet::load_with_local_title_keys(&prod)?;
+    let entries = crate::ops::container::list_entries(&input, true)?;
+    let infos = entries
+        .iter()
+        .filter(|e| is_cnmt_container_entry(&e.name))
+        .map(|e| read_cnmt_from_container_entry(&input, e, &keys, &cancel))
+        .collect::<Result<Vec<_>>>()?;
+    let base = infos
+        .iter()
+        .find(|m| m.meta_type == ContentMetaType::Base)
+        .context("Missing base")?;
+    let update = infos
+        .iter()
+        .find(|m| m.meta_type == ContentMetaType::Update)
+        .context("Missing update")?;
+    let program_name = |info: &CnmtInfo| -> Result<String> {
+        Ok(format!(
+            "{}.nca",
+            info.contents
+                .iter()
+                .find(|c| c.content_type == 1)
+                .context("Missing Program")?
+                .nca_id
+        ))
+    };
+    let patch_name = program_name(update)?;
+    let base_name = program_name(base)?;
+    let helper = root.join("hactoolnet.exe");
+    fs::write(&helper, b"inert helper")?;
+    let mut logs = Vec::new();
+    let out = root.join("output");
+    let outputs = extract(
+        &input,
+        &out,
+        &root.join("workspace"),
+        &helper,
+        &prod,
+        &ExtractOptions {
+            selected_names: vec![patch_name.clone()],
+            unpack_nca: true,
+        },
+        &cancel,
+        &mut |_| {},
+        &mut |line| {
+            println!("PAIR_EXTRACT {line}");
+            logs.push(line);
+        },
+    )?;
+    assert_eq!(outputs, vec![out.join(&patch_name)]);
+    assert!(outputs[0].is_dir());
+    assert_eq!(fs::read_dir(&out)?.count(), 1);
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("Native paired Program BKTR extraction complete"))
+    );
+    let expected = expected_ncas(&infos)?;
+    let base_file = root.join("base.nca");
+    let patch_file = root.join("patch.nca");
+    for (name, file) in [(&base_name, &base_file), (&patch_name, &patch_file)] {
+        let entry = resolve_content_entry(&entries, name).context("Missing exact entry")?;
+        materialize_entry_verified(
+            &input,
+            entry,
+            file,
+            expected.get(&name.to_ascii_lowercase()),
+            Some(&keys),
+            &cancel,
+        )?;
+    }
+    let reference = root.join("direct-reference");
+    let stats = unpack_patched_nca(
+        &patch_file,
+        &base_file,
+        &reference,
+        &keys,
+        &cancel,
+        true,
+        true,
+    )?;
+    let tree_hashes = |path: &Path| -> Result<std::collections::BTreeMap<PathBuf, [u8; 32]>> {
+        let mut hashes = std::collections::BTreeMap::new();
+        for item in walkdir::WalkDir::new(path).follow_links(false) {
+            let item = item?;
+            if item.file_type().is_file() {
+                let mut hash = Sha256::new();
+                std::io::copy(&mut File::open(item.path())?, &mut hash)?;
+                hashes.insert(
+                    item.path().strip_prefix(path)?.to_path_buf(),
+                    hash.finalize().into(),
+                );
+            }
+        }
+        Ok(hashes)
+    };
+    assert_eq!(tree_hashes(&outputs[0])?, tree_hashes(&reference)?);
+    assert_eq!(fs::read(helper)?, b"inert helper");
+    println!(
+        "STAGE485_SELECTED_PAIR romfs={} exefs={} exact=true unselected_base_published=false",
+        stats.romfs_files, stats.pfs0_files
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires user-authorized local package samples and their runtime keys"]
 fn stage89_native_metadata_real_package_matrix() -> Result<()> {
     let root =

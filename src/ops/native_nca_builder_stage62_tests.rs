@@ -106,6 +106,83 @@ fn stage130_standard_metadata_edit_and_integrity_without_helpers() -> Result<()>
 }
 
 #[test]
+fn stage475_production_cnmt_digest_and_integrity() -> Result<()> {
+    // Same structural layout as the independently inspected production
+    // Patch metadata; no retail assets or key material in this fixture.
+    for (kind, ext, history_len) in [(0x80, 16usize, 0usize), (0x81, 24, 180)] {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("files");
+        fs::create_dir(&dir)?;
+        let start = 0x20 + ext;
+        let digest_at = start + 2 * 0x38 + history_len;
+        let mut old = vec![0u8; digest_at + 32];
+        old[0x0c] = kind;
+        old[0x0e..0x10].copy_from_slice(&(ext as u16).to_le_bytes());
+        old[0x10..0x12].copy_from_slice(&2u16.to_le_bytes());
+        if kind == 0x81 {
+            old[0x2c..0x30].copy_from_slice(&(history_len as u32).to_le_bytes());
+        }
+        old[start + 0x36] = if kind == 0x80 { 3 } else { 1 };
+        old[start + 0x38 + 0x36] = 2;
+        old[start + 2 * 0x38..digest_at].fill(0x53);
+        old[digest_at..].fill(0x91);
+        assert_ne!(
+            Sha256::digest(&old[..digest_at]).as_slice(),
+            &old[digest_at..]
+        );
+        fs::write(dir.join("meta.cnmt"), &old)?;
+        let (mut header, section) = fake_exefs_section(&dir, temp.path())?;
+        header[0x2c..0x30].copy_from_slice(&2u32.to_le_bytes());
+        let keys = keys();
+        let source = temp.path().join("source.nca");
+        synthetic_nca(&source, &keys, 1, &[(header, section)])?;
+        let original = fs::read(&source)?;
+        let mut new = old.clone();
+        new[0x28..0x2c].copy_from_slice(&42u32.to_le_bytes());
+        new[start..start + 0x30].fill(0x7c);
+        new[start + 0x30..start + 0x35].copy_from_slice(&[12, 0, 0, 0, 0]);
+        let output = temp.path().join("new.nca");
+        let cancel = AtomicBool::new(false);
+        assert!(crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+            &source, &old, &new, &output, &keys, &cancel
+        )?);
+        assert_eq!(
+            crate::ops::native_meta::read_cnmt_from_nca_bytes(&fs::read(output)?, &keys)?,
+            new
+        );
+        assert_eq!(fs::read(&source)?, original);
+        for at in [0x20, 0x2c, start + 0x35, start + 0x38, digest_at] {
+            let mut bad = new.clone();
+            bad[at] ^= 1;
+            let rejected = temp.path().join(format!("rejected-{at}.nca"));
+            assert!(!crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                &source, &old, &bad, &rejected, &keys, &cancel
+            )?);
+            assert!(!rejected.exists());
+        }
+        let mut corrupt = original.clone();
+        let info = decrypt_header(&corrupt, &keys)?;
+        corrupt[info.sections[0].offset as usize] ^= 1;
+        let corrupt_path = temp.path().join("corrupt.nca");
+        fs::write(&corrupt_path, corrupt)?;
+        let rejected = temp.path().join("corrupt-output.nca");
+        assert!(
+            crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                &corrupt_path,
+                &old,
+                &new,
+                &rejected,
+                &keys,
+                &cancel
+            )
+            .is_err()
+        );
+        assert!(!rejected.exists());
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires independently generated Stage334 metadata references"]
 fn stage367_clear_header_edit_and_legacy_xor_corruption() -> Result<()> {
     use crate::ops::native_meta::read_cnmt_from_nca_bytes;

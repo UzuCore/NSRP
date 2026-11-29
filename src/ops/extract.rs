@@ -3,14 +3,20 @@ use crate::{
     formats::ncz_stream::decompress_ncz_region_to_nca,
     keys::{KeySet, parse_key_file, sanitize_title_keys_file},
     ops::{
-        cnmt::{discover_game_metadata, extract_and_parse_cnmts},
+        cnmt::{
+            CnmtContent, CnmtInfo, ContentMetaType, discover_game_metadata, extract_and_parse_cnmts,
+        },
         container::{ContainerEntry, copy_region_atomic, list_entries, validate_extraction_plan},
         native_fs,
-        ncz_integrity::{ExpectedNcas, NczVerification, expected_ncas, verify_decoded_ncz},
+        ncz_integrity::{
+            ExpectedNca, ExpectedNcas, NczVerification, expected_ncas, materialize_entry_verified,
+            verify_decoded_ncz,
+        },
     },
     process::run_tool,
 };
 use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -24,6 +30,201 @@ use std::{
 pub struct ExtractOptions {
     pub selected_names: Vec<String>,
     pub unpack_nca: bool,
+}
+
+/// Resolve only unambiguous single-Program Application/Patch pairs. The
+/// update extended header must identify the exact Application title.
+fn paired_program<'a>(
+    cnmts: &'a [CnmtInfo],
+    output_name: &str,
+) -> Option<(&'a CnmtContent, &'a CnmtContent)> {
+    let lower = output_name.to_ascii_lowercase();
+    let patch_id = lower.strip_suffix(".nca")?;
+    let mut updates = cnmts.iter().filter(|m| {
+        m.meta_type == ContentMetaType::Update
+            && m.contents
+                .iter()
+                .any(|c| c.content_type == 1 && c.nca_id.eq_ignore_ascii_case(patch_id))
+    });
+    let update = updates.next()?;
+    if updates.next().is_some() || update.raw.len() < 0x30 {
+        return None;
+    }
+    let mut programs = update.contents.iter().filter(|c| c.content_type == 1);
+    let patch = programs.next()?;
+    if programs.next().is_some() {
+        return None;
+    }
+    let ext = u16::from_le_bytes(update.raw[0x0e..0x10].try_into().ok()?);
+    if ext < 0x10 {
+        return None;
+    }
+    let application_id = u64::from_le_bytes(update.raw[0x20..0x28].try_into().ok()?);
+    if application_id.checked_add(0x800)? != u64::from_str_radix(&update.title_id, 16).ok()? {
+        return None;
+    }
+    let mut bases = cnmts.iter().filter(|m| {
+        m.meta_type == ContentMetaType::Base
+            && u64::from_str_radix(&m.title_id, 16).ok() == Some(application_id)
+    });
+    let base = bases.next()?;
+    if bases.next().is_some() {
+        return None;
+    }
+    let mut programs = base.contents.iter().filter(|c| c.content_type == 1);
+    let original = programs.next()?;
+    if programs.next().is_some() || original.nca_id.eq_ignore_ascii_case(&patch.nca_id) {
+        return None;
+    }
+    let offset = |m: &CnmtInfo, c: &CnmtContent| {
+        let row = crate::ops::title_support::find_cnmt_content_row(&m.raw, &c.nca_id)?;
+        m.raw.get(row + 0x37).copied()
+    };
+    if offset(base, original)? != offset(update, patch)? {
+        return None;
+    }
+    Some((original, patch))
+}
+
+fn verify_program_record(
+    path: &Path,
+    record: &ExpectedNca,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let mut file = crate::atomic_file::open_stable_input(path)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+    crate::integrity::require_match(
+        stamp.length == record.size && record.hash != [0; 32],
+        "Program length or digest differs from CNMT",
+    )?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    let exact = hash.finalize().as_slice() == record.hash;
+    let historical = !exact
+        && record.title_id.as_deref().is_some_and(|title| {
+            crate::formats::nca::validate_legacy_ticketless_nca_reader_for_hash(
+                &mut file,
+                0,
+                record.size,
+                title,
+                &record.hash,
+                keys,
+                cancel,
+            )
+            .unwrap_or(false)
+        });
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    crate::integrity::require_match(
+        exact || historical,
+        "Paired Program NCA digest differs from CNMT",
+    )?;
+    crate::atomic_file::check_stable_input(path, &file, &stamp)
+}
+
+/// Stage the unselected base privately. Publish only the fully verified
+/// overlay, not the base archive, in the generic extraction destination.
+#[allow(clippy::too_many_arguments)]
+fn unpack_paired_program(
+    patch_path: &Path,
+    output_name: &str,
+    package: &Path,
+    entries: &[ContainerEntry],
+    cnmts: &[CnmtInfo],
+    scratch: &Path,
+    output: &Path,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<Option<(native_fs::NativeFsStats, String)>> {
+    let Some((base, patch)) = paired_program(cnmts, output_name) else {
+        return Ok(None);
+    };
+    let expected = expected_ncas(cnmts)?;
+    let base_name = format!("{}.nca", base.nca_id);
+    let base_ncz = format!("{}.ncz", base.nca_id);
+    let mut matches = entries.iter().filter(|e| {
+        e.name.eq_ignore_ascii_case(&base_name) || e.name.eq_ignore_ascii_case(&base_ncz)
+    });
+    let Some(base_entry) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Ok(None);
+    }
+    let Some(base_record) = expected.get(&base_name.to_ascii_lowercase()) else {
+        return Ok(None);
+    };
+    let Some(patch_record) = expected.get(&format!("{}.nca", patch.nca_id.to_ascii_lowercase()))
+    else {
+        return Ok(None);
+    };
+    verify_program_record(patch_path, patch_record, keys, cancel)?;
+    let guard = crate::atomic_file::open_stable_input(package)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+    let work = tempfile::Builder::new()
+        .prefix("nsrp_program_pair_")
+        .tempdir_in(scratch)?;
+    let base_path = work.path().join("base.nca");
+    crate::disk_space::ensure_disk_space(work.path(), base_record.size)?;
+    let decoded = materialize_entry_verified(
+        package,
+        base_entry,
+        &base_path,
+        Some(base_record),
+        Some(keys),
+        cancel,
+    )?;
+    if decoded.is_none() {
+        verify_program_record(&base_path, base_record, keys, cancel)?;
+    }
+    let stats =
+        native_fs::unpack_patched_nca(patch_path, &base_path, output, keys, cancel, true, true)?;
+    crate::atomic_file::check_stable_input(package, &guard, &stamp)?;
+    Ok(Some((stats, base_entry.name.clone())))
+}
+
+#[cfg(test)]
+#[test]
+fn stage484_program_pair_rejects_ambiguous_metadata() -> Result<()> {
+    use crate::ops::cnmt::parse_cnmt;
+    let app = 0x0100000000020000u64;
+    let make = |kind: u8, id: u64, content: u8, offset: u8| -> Result<CnmtInfo> {
+        let ext = if kind == 0x80 { 16usize } else { 24 };
+        let start = 0x20 + ext;
+        let mut raw = vec![0u8; start + 0x38 + 32];
+        raw[..8].copy_from_slice(&id.to_le_bytes());
+        raw[0x0c] = kind;
+        raw[0x0e..0x10].copy_from_slice(&(ext as u16).to_le_bytes());
+        raw[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
+        raw[0x20..0x28].copy_from_slice(&app.to_le_bytes());
+        raw[start..start + 0x30].fill(content);
+        raw[start + 0x30] = 16;
+        raw[start + 0x36] = 1;
+        raw[start + 0x37] = offset;
+        parse_cnmt(&raw, "fixture.cnmt.nca")
+    };
+    let base = make(0x80, app, 0x11, 0)?;
+    let patch = make(0x81, app + 0x800, 0x22, 0)?;
+    let name = format!("{}.nca", patch.contents[0].nca_id);
+    let valid = [base.clone(), patch.clone()];
+    let pair = paired_program(&valid, &name).context("Valid Program pair not selected")?;
+    assert_eq!(pair.0.nca_id, base.contents[0].nca_id);
+    assert!(paired_program(&[base.clone(), base.clone(), patch.clone()], &name).is_none());
+    assert!(paired_program(&[base.clone(), patch.clone(), patch.clone()], &name).is_none());
+    assert!(paired_program(&[base.clone(), make(0x81, app + 0x800, 0x22, 1)?], &name).is_none());
+    assert!(paired_program(&[base.clone(), make(0x81, app + 0x1800, 0x22, 0)?], &name).is_none());
+    let mut multiple = patch.clone();
+    multiple.contents.push(base.contents[0].clone());
+    assert!(paired_program(&[base, multiple], &name).is_none());
+    Ok(())
 }
 
 impl Default for ExtractOptions {
@@ -322,6 +523,7 @@ pub fn extract(
             let unpack_dir = unpack_temp.path().join("unpacked");
             fs::create_dir_all(&unpack_dir)?;
             let mut manual_base = None;
+            let mut program_base = None;
             let mut integrity_error = None;
             let native_result = native_keys.as_ref().and_then(|keys| {
                 match native_fs::unpack_nca(&output_path, &unpack_dir, keys, cancel) {
@@ -335,6 +537,36 @@ pub fn extract(
                         // with another native strategy or the tool fallback.
                         let _ = fs::remove_dir_all(&unpack_dir);
                         fs::create_dir_all(&unpack_dir).ok()?;
+                        if let Some(cnmts) = discovered_cnmts.as_deref() {
+                            match unpack_paired_program(
+                                &output_path,
+                                &output_name,
+                                input,
+                                &entries,
+                                cnmts,
+                                unpack_temp.path(),
+                                &unpack_dir,
+                                keys,
+                                cancel,
+                            ) {
+                                Ok(Some((stats, matched))) => {
+                                    program_base = Some(matched);
+                                    return Some(stats);
+                                }
+                                Err(error) if crate::integrity::is_mismatch(&error) => {
+                                    integrity_error = Some(error);
+                                    return None;
+                                }
+                                Err(error) => {
+                                    log(format!(
+                                        "Native Program pair extraction not available: {error:#}"
+                                    ));
+                                    let _ = fs::remove_dir_all(&unpack_dir);
+                                    fs::create_dir_all(&unpack_dir).ok()?;
+                                }
+                                Ok(None) => {}
+                            }
+                        }
                         match native_fs::unpack_patched_manual_from_package(
                             &output_path,
                             input,
@@ -364,7 +596,12 @@ pub fn extract(
                 publish_unpacked_tree(&unpack_dir, &output_path, cancel)?;
                 outputs.pop();
                 outputs.push(output_path.clone());
-                if let Some(base) = manual_base {
+                if let Some(base) = program_base {
+                    log(format!(
+                        "Native paired Program BKTR extraction complete: {output_name} (base {base}, RomFS {}, ExeFS {})",
+                        stats.romfs_files, stats.pfs0_files
+                    ));
+                } else if let Some(base) = manual_base {
                     log(format!(
                         "BKTR 매뉴얼 네이티브 추출 완료: {output_name} (검증된 원본 {base}, RomFS {}개)",
                         stats.romfs_files,

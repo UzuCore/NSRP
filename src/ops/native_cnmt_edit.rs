@@ -56,6 +56,64 @@ fn is_standard_partition(fs: &[u8], encryption: u8) -> bool {
         && u32::from_le_bytes(fs[0x2c..0x30].try_into().expect("fixed FS header")) == 2
 }
 
+/// Production PackagedContentMeta stores the digest of its development
+/// counterpart, not necessarily a hash of the production payload. Only the
+/// independently observed Application/Patch geometries are admitted here.
+/// The caller must already have verified the complete outer PFS0 hash tree
+/// and exact original CNMT bytes. Preserve the paired digest and all patch
+/// history; permit only the existing version, Program and Application
+/// Control content edits.
+fn production_edit_is_supported(old: &[u8], new: &[u8], digest_at: usize) -> bool {
+    if old.len() != new.len() || digest_at < 0x20 || old[digest_at..] != new[digest_at..] {
+        return false;
+    }
+    if old[digest_at..].iter().all(|b| *b == 0) || old[..0x20] != new[..0x20] {
+        return false;
+    }
+    let ext = usize::from(u16::from_le_bytes([old[0x0e], old[0x0f]]));
+    let count = usize::from(u16::from_le_bytes([old[0x10], old[0x11]]));
+    let meta_count = u16::from_le_bytes([old[0x12], old[0x13]]);
+    if meta_count != 0 || count == 0 || 0x20 + ext > digest_at {
+        return false;
+    }
+    let extended_data = match (old[0x0c], ext) {
+        (0x80, 0x10) => 0,
+        (0x81, 0x18) => u32::from_le_bytes(old[0x2c..0x30].try_into().unwrap()) as usize,
+        _ => return false,
+    };
+    let start = 0x20 + ext;
+    let Some(end) = count.checked_mul(0x38).and_then(|n| start.checked_add(n)) else {
+        return false;
+    };
+    if end.checked_add(extended_data) != Some(digest_at)
+        || old[0x20..0x28] != new[0x20..0x28]
+        || old[0x2c..start] != new[0x2c..start]
+        || old[end..digest_at] != new[end..digest_at]
+    {
+        return false;
+    }
+    let mut changed_contents = 0;
+    for (before, after) in old[start..end]
+        .chunks_exact(0x38)
+        .zip(new[start..end].chunks_exact(0x38))
+    {
+        if before == after {
+            continue;
+        }
+        // Byte 0x35 is ContentAttributes on newer CNMTs. Do not modify
+        // it, the content type, or the ID offset in this qualified path.
+        if !(before[0x36] == 1 || (old[0x0c] == 0x80 && before[0x36] == 3))
+            || before[0x35..] != after[0x35..]
+            || after[..0x10] != after[0x20..0x30]
+            || after[0x30..0x35].iter().all(|b| *b == 0)
+        {
+            return false;
+        }
+        changed_contents += 1;
+    }
+    changed_contents <= 1
+}
+
 /// The source payload must match the metadata selected by the caller. The
 /// complete hash table and all data blocks are checked before editing.
 /// Returns false for an unsupported layout, not for corrupt supported data.
@@ -260,17 +318,23 @@ pub(crate) fn try_repack_standard_cnmt(
         "Metadata identity changed unexpectedly"
     );
     let mut replacement = new_cnmt.to_vec();
-    // A supported CNMT ends in its own SHA256 digest. Refuse unknown
-    // changed payloads rather than guessing their digest format.
+    // Self-hashed development/author-created payloads retain their prior
+    // behavior. Production payloads instead preserve the paired digest;
+    // this is not an integrity bypass: all outer hash layers were checked
+    // above, and only known, tightly bounded edits are allowed.
     if old_cnmt != new_cnmt {
         let Some(digest_at) = old_cnmt.len().checked_sub(32) else {
             return Ok(false);
         };
-        if digest_at < 0x20 || Sha256::digest(&old_cnmt[..digest_at])[..] != old_cnmt[digest_at..] {
+        if digest_at < 0x20 {
             return Ok(false);
         }
-        let digest = Sha256::digest(&replacement[..digest_at]);
-        replacement[digest_at..].copy_from_slice(&digest);
+        if Sha256::digest(&old_cnmt[..digest_at])[..] == old_cnmt[digest_at..] {
+            let digest = Sha256::digest(&replacement[..digest_at]);
+            replacement[digest_at..].copy_from_slice(&digest);
+        } else if !production_edit_is_supported(old_cnmt, new_cnmt, digest_at) {
+            return Ok(false);
+        }
     }
     plain[at..payload_end].copy_from_slice(&replacement);
     // All original blocks were checked. Rehash only blocks intersecting
