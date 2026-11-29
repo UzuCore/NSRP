@@ -65,6 +65,137 @@ fn stage590_reference(
 }
 
 #[test]
+#[ignore = "independent skip-layer fixtures; rebuilt standard CTR verified with LibHac"]
+fn stage786_skip_layer_rebuild_roundtrip() -> Result<()> {
+    let qa = std::env::current_dir()?.join("_qa");
+    let root = qa.join("stage800");
+    let prod = root.join("manual/synthetic.keys");
+    let keys = KeySet::load(&prod, None)?;
+    let temp = tempfile::tempdir()?;
+    let cancel = AtomicBool::new(false);
+    for (case, source, slot, paired) in [
+        ("control", root.join("control_type5.nca"), 0usize, false),
+        (
+            "program",
+            root.join("program_type6_slot1.nca"),
+            1usize,
+            true,
+        ),
+    ] {
+        let work = temp.path().join(case);
+        fs::create_dir(&work)?;
+        let native = work.join("native");
+        let original = fs::read(&source)?;
+        if paired {
+            crate::ops::native_fs::unpack_patched_nca(
+                &source,
+                &root.join("program_base_slot1.nca"),
+                &native,
+                &keys,
+                &cancel,
+                true,
+                false,
+            )?;
+            assert_eq!(
+                stage590_tree(&native.join("romfs"))?,
+                stage590_tree(&qa.join("stage424_indirect_reference/expected"))?
+            );
+        } else {
+            crate::ops::native_fs::unpack_nca(&source, &native, &keys, &cancel)?;
+            assert_eq!(
+                stage590_tree(&native.join("romfs"))?,
+                stage590_tree(&qa.join("stage311_ivfc_reference/plain_libhac"))?
+            );
+        }
+        let romfs = native.join("romfs");
+        fs::write(romfs.join("stage800.txt"), b"native skip-layer rebuild")?;
+        if !paired {
+            fs::write(romfs.join("control.nacp"), vec![0; 0x4000])?;
+        }
+        let output = work.join("rebuilt.nca");
+        repack_nca(&source, Some(&romfs), None, &output, &keys, &cancel)?;
+        let rebuilt = fs::read(&output)?;
+        let info = decrypt_header(&rebuilt, &keys)?;
+        let fs = &info.decrypted_header[0x400 + slot * 0x200..0x600 + slot * 0x200];
+        assert_eq!(fs[2..6], [0, 3, 3, 0]);
+        assert!(fs[0x100..0x140].iter().all(|b| *b == 0));
+        let extracted = work.join("extracted");
+        crate::ops::native_fs::unpack_nca(&output, &extracted, &keys, &cancel)?;
+        assert_eq!(
+            stage590_tree(&romfs)?,
+            stage590_tree(&extracted.join("romfs"))?
+        );
+        let oracle = work.join("oracle");
+        stage590_reference(
+            &output,
+            &prod,
+            &[(
+                if paired {
+                    "--section1dir"
+                } else {
+                    "--section0dir"
+                },
+                &oracle,
+            )],
+            &work,
+        )?;
+        assert_eq!(stage590_tree(&romfs)?, stage590_tree(&oracle)?);
+        if paired {
+            let original_info = decrypt_header(&original, &keys)?;
+            let old = original_info
+                .sections
+                .iter()
+                .find(|s| s.index == 0)
+                .context("Original ExeFS absent")?;
+            let new = info
+                .sections
+                .iter()
+                .find(|s| s.index == 0)
+                .context("Rebuilt ExeFS absent")?;
+            assert_eq!(old.size, new.size);
+            assert_eq!(
+                &original[old.offset as usize..(old.offset + old.size) as usize],
+                &rebuilt[new.offset as usize..(new.offset + new.size) as usize]
+            );
+            let patch_section = original_info
+                .sections
+                .iter()
+                .find(|s| s.index == 1)
+                .context("Original RomFS absent")?;
+            let header = &original_info.decrypted_header[0x600..0x800];
+            let crypto_offset = u64::from_le_bytes(header[0x120..0x128].try_into()?);
+            let mut damaged = original.clone();
+            // Entire encrypted crypto root corrupted; cannot rebuild from
+            // an invalid lookup even if caller has a modified tree.
+            let start = (patch_section.offset + crypto_offset) as usize;
+            for b in &mut damaged[start..start + 0x4000] {
+                *b ^= 0x5a;
+            }
+            let bad = work.join("bad_lookup.nca");
+            fs::write(&bad, damaged)?;
+            let rejected = work.join("reject_lookup.nca");
+            assert!(repack_nca(&bad, Some(&romfs), None, &rejected, &keys, &cancel).is_err());
+            assert!(!rejected.exists());
+        }
+        if !paired {
+            let mut damaged = original.clone();
+            let info = decrypt_header(&original, &keys)?;
+            let sec = &info.sections[0];
+            damaged[sec.offset as usize] ^= 1;
+            let bad = work.join("bad.nca");
+            fs::write(&bad, damaged)?;
+            let rejected = work.join("reject.nca");
+            let err = repack_nca(&bad, Some(&romfs), None, &rejected, &keys, &cancel).unwrap_err();
+            assert!(crate::integrity::is_mismatch(&err), "{err:#}");
+            assert!(!rejected.exists());
+        }
+        assert_eq!(fs::read(&source)?, original);
+        println!("STAGE786 {case} normalized_ctr=true reference_exact=true");
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "independent XTS and sparse base plus BKTR Program fixtures"]
 fn stage668_mapped_base_bktr_rebuild_matches_libhac() -> Result<()> {
     let root = std::env::current_dir()?.join("_qa/stage680");

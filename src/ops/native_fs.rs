@@ -871,7 +871,7 @@ impl Write for LimitedManualNcaWriter<'_> {
 /// candidates. The master hash is only a fast filter: accept the base only
 /// after checking every IVFC hash level against the actual decrypted bytes.
 #[allow(clippy::too_many_arguments)]
-fn manual_ivfc_matches(
+fn extract_verified_manual_base(
     reader: &mut File,
     nca_base: u64,
     nca_size: u64,
@@ -880,8 +880,9 @@ fn manual_ivfc_matches(
     keys: &KeySet,
     fs: &[u8],
     virtual_size: u64,
+    output: &Path,
     cancel: &AtomicBool,
-) -> Result<bool> {
+) -> Result<Option<NativeFsStats>> {
     let at = 0x400 + section.index * 0x200;
     let base_fs = &info.decrypted_header[at..at + 0x200];
     let mut section_reader = if supports_sparse(base_fs, section, info, nca_size) {
@@ -905,8 +906,18 @@ fn manual_ivfc_matches(
     // The single relocation is required to start at source offset zero.
     // Verify the exact virtual extent without a full-size allocation.
     match verify_ivfc_reader(&mut section_reader, fs, virtual_size, cancel) {
-        Ok(()) => Ok(true),
-        Err(error) if crate::integrity::is_mismatch(&error) => Ok(false),
+        Ok(()) => {
+            // Reuse the verified reader while the original package handle
+            // is held stable. No raw NCA copy or second IVFC pass.
+            let (offset, size) = ivfc_image_bounds(fs, virtual_size)?;
+            let files = extract_romfs(&mut section_reader, offset, size, output, cancel)?;
+            ensure!(files > 0, "Manual RomFS is empty");
+            Ok(Some(NativeFsStats {
+                romfs_files: files,
+                pfs0_files: 0,
+            }))
+        }
+        Err(error) if crate::integrity::is_mismatch(&error) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -917,9 +928,10 @@ fn manual_ivfc_matches(
 /// can contain multiple different Manual NCAs for the same title.
 ///
 /// Qualified plain/CTR/XTS and sparse Manual sources (up to 512 MiB)
-/// may be selected only by a single zero-offset base-only relocation and
-/// the full merged IVFC. Both observed empty-physical-patch lookup layouts
-/// are supported. Other layouts retain the compatibility fallback.
+/// may be selected by the full merged IVFC. The zero-offset base-only
+/// fast path streams the original package. Authenticated mixed type-4
+/// overlays use bounded private candidate files and publish only a unique
+/// fully verified tree. Other layouts retain the compatibility fallback.
 #[allow(clippy::too_many_arguments)]
 pub fn unpack_patched_manual_from_package(
     patch_path: &Path,
@@ -958,7 +970,6 @@ pub fn unpack_patched_manual_from_package(
             && fs[2..5] == [0, 3, 4]
             && matches!(fs[5], 0 | 1)
             && &fs[8..12] == b"IVFC"
-            && fs[0x100..0x108].iter().all(|byte| *byte == 0)
             && fs[0x148..0x1a0].iter().all(|byte| *byte == 0)
             && (fs[5] != 0 || fs[0x1a0..0x1d0].iter().all(|byte| *byte == 0))
             && fs[0x1d0..0x200].iter().all(|byte| *byte == 0)
@@ -966,7 +977,7 @@ pub fn unpack_patched_manual_from_package(
                 .offset
                 .checked_add(section.size)
                 .is_some_and(|end| end <= patch_size),
-        "Manual BKTR storage is not the verified empty-patch variant"
+        "Manual BKTR storage is not a qualified uncompressed type-4 variant"
     );
     let hash_offset = 0x280 + section.index * 0x20;
     crate::integrity::require_match(
@@ -992,14 +1003,53 @@ pub fn unpack_patched_manual_from_package(
         fs,
         &patch_key,
     )?;
+    let base_only = relocation.entries.len() == 1
+        && relocation.entries[0].virtual_offset == 0
+        && !relocation.entries[0].from_patch
+        && relocation.entries[0].source_offset == 0
+        && fs[0x100..0x108].iter().all(|b| *b == 0);
+    let mixed = fs[0x100..0x108].iter().any(|b| *b != 0)
+        && relocation.entries.iter().any(|e| e.from_patch)
+        && relocation.entries.iter().any(|e| !e.from_patch);
     ensure!(
-        relocation.entries.len() == 1
-            && relocation.entries[0].virtual_offset == 0
-            && !relocation.entries[0].from_patch
-            && relocation.entries[0].source_offset == 0
-            && (0x50..=MAX_MANUAL_BKTR_VIRTUAL).contains(&relocation.virtual_size),
-        "Manual BKTR is not a small base-only virtual section"
+        (base_only || mixed) && (0x50..=MAX_MANUAL_BKTR_VIRTUAL).contains(&relocation.virtual_size),
+        "Manual BKTR is not a bounded base-only or mixed virtual section"
     );
+    let mut required_base_extent = 0u64;
+    for (i, entry) in relocation.entries.iter().enumerate() {
+        if !entry.from_patch {
+            let end = relocation
+                .entries
+                .get(i + 1)
+                .map_or(relocation.virtual_size, |e| e.virtual_offset);
+            required_base_extent = required_base_extent.max(
+                entry
+                    .source_offset
+                    .checked_add(
+                        end.checked_sub(entry.virtual_offset)
+                            .context("Manual relocation order invalid")?,
+                    )
+                    .context("Manual base extent overflow")?,
+            );
+        }
+    }
+    {
+        // Validate the patch's crypto index before examining candidates,
+        // even when the base-only fast path never reads patched spans.
+        let crypto = crate::formats::bktr::collect_from_reader(
+            &mut patch,
+            0,
+            patch_size,
+            section.offset,
+            section.size,
+            fs,
+            &patch_key,
+        )?;
+        ensure!(
+            !crypto.entries.is_empty() && (!base_only || crypto.bktr_offset == 0),
+            "Manual crypto lookup geometry mismatch"
+        );
+    }
     ensure!(
         fs[0xc8..0xe8].iter().any(|b| *b != 0),
         "Manual overlay has no master digest"
@@ -1012,7 +1062,8 @@ pub fn unpack_patched_manual_from_package(
         .prefix("nsrp_manual_bktr_")
         .tempdir_in(scratch)?;
     let mut matched: Option<&ContainerEntry> = None;
-    let mut matched_ncz: Option<tempfile::NamedTempFile> = None;
+    let mut matched_tree: Option<(tempfile::TempDir, NativeFsStats)> = None;
+    let mut mixed_candidates = 0usize;
     for entry in entries.iter().filter(|entry| {
         let name = entry.name.to_ascii_lowercase();
         (name.ends_with(".nca") || name.ends_with(".ncz"))
@@ -1058,15 +1109,23 @@ pub fn unpack_patched_manual_from_package(
             // A zero-offset base-only overlay maps the original IVFC root
             // unchanged. This cheap check avoids decrypting every unrelated
             // Manual NCA for the same title; full IVFC verification follows.
-            || base_fs[0xc8..0xe8] != fs[0xc8..0xe8]
+            || (base_only && base_fs[0xc8..0xe8] != fs[0xc8..0xe8])
+            || (mixed && base_fs[0xc8..0xe8].iter().all(|b| *b == 0))
             || info.decrypted_header[0x280 + base_section.index * 0x20
                 ..0x2a0 + base_section.index * 0x20] != Sha256::digest(base_fs)[..]
             || (!sparse && base_section.offset.checked_add(base_section.size).is_none_or(|end|end>raw_size))
             || !(0x4000..=MAX_MANUAL_BASE_NCA).contains(&declared_size)
             || (!compressed && entry.size > MAX_MANUAL_BASE_NCA)
-            || relocation.virtual_size>base_section.size
+            || required_base_extent > base_section.size
         {
             continue;
+        }
+        if mixed {
+            mixed_candidates += 1;
+            ensure!(
+                mixed_candidates <= 16,
+                "Too many matching Manual candidates for bounded mixed-overlay verification"
+            );
         }
         // NCZ preserves the original encrypted 0x4000-byte NCA header.
         // Decompress only a *matching* Manual candidate, into a bounded
@@ -1103,8 +1162,48 @@ pub fn unpack_patched_manual_from_package(
         } else {
             None
         };
-        let matches = if let Some(temporary) = staged.as_mut() {
-            manual_ivfc_matches(
+        if mixed {
+            let trial = tempfile::Builder::new()
+                .prefix("manual_trial_")
+                .tempdir_in(work.path())?;
+            let staged_path = staged.take().map(tempfile::NamedTempFile::into_temp_path);
+            let base_path = if let Some(path) = staged_path.as_ref() {
+                path.to_path_buf()
+            } else {
+                ensure_disk_space(trial.path(), entry.size)?;
+                let path = trial.path().join("base.nca");
+                container::extract_entry(package, entry, &path, cancel)?;
+                path
+            };
+            let tree = trial.path().join("verified");
+            match unpack_patched_nca(patch_path, &base_path, &tree, keys, cancel, true, false) {
+                Ok(stats) => {
+                    ensure!(
+                        stats.romfs_files > 0 && stats.pfs0_files == 0,
+                        "Incomplete Manual result"
+                    );
+                    crate::integrity::require_match(
+                        matched.is_none(),
+                        "Multiple Manual NCAs match the BKTR IVFC hash; refusing ambiguous base",
+                    )?;
+                    // The verified tree no longer needs the private base copy.
+                    if staged_path.is_none() {
+                        fs::remove_file(&base_path)?;
+                    }
+                    matched = Some(entry);
+                    matched_tree = Some((trial, stats));
+                }
+                Err(error) if crate::integrity::is_mismatch(&error) => {}
+                Err(error) => return Err(error.context("Mixed Manual candidate verification")),
+            }
+            continue;
+        }
+        let trial = tempfile::Builder::new()
+            .prefix("manual_base_")
+            .tempdir_in(work.path())?;
+        let tree = trial.path().join("verified/romfs");
+        let verified = if let Some(temporary) = staged.as_mut() {
+            extract_verified_manual_base(
                 temporary.as_file_mut(),
                 0,
                 declared_size,
@@ -1113,10 +1212,11 @@ pub fn unpack_patched_manual_from_package(
                 keys,
                 fs,
                 relocation.virtual_size,
+                &tree,
                 cancel,
             )?
         } else {
-            manual_ivfc_matches(
+            extract_verified_manual_base(
                 &mut source,
                 entry.offset,
                 entry.size,
@@ -1125,38 +1225,56 @@ pub fn unpack_patched_manual_from_package(
                 keys,
                 fs,
                 relocation.virtual_size,
+                &tree,
                 cancel,
             )?
         };
-        if matches {
+        if let Some(stats) = verified {
             crate::integrity::require_match(
                 matched.is_none(),
                 "Multiple Manual NCAs match the BKTR IVFC hash; refusing ambiguous base",
             )?;
             matched = Some(entry);
-            matched_ncz = staged;
+            matched_tree = Some((trial, stats));
         }
     }
     let base_entry = matched.context("No Manual base NCA matches the full BKTR IVFC hashes")?;
-    // Keep the cleanup guard, but close its writable handle before the
-    // verified reader requests a deny-write sharing mode on Windows.
-    let matched_ncz = matched_ncz.map(tempfile::NamedTempFile::into_temp_path);
-    let base_path = if let Some(temporary) = matched_ncz.as_ref() {
-        temporary.to_path_buf()
-    } else {
-        let path = work.path().join("verified_manual_base.nca");
-        container::extract_entry(package, base_entry, &path, cancel)?;
-        path
+    let (trial, stats) = matched_tree.context("Verified Manual tree is missing")?;
+    crate::atomic_file::check_stable_input(package, &source, &source_stamp)?;
+    crate::atomic_file::check_stable_input(patch_path, &patch, &patch_stamp)?;
+    ensure_not_cancelled(cancel)?;
+    // The generic caller can supply an already created empty staging
+    // directory. Never overwrite files, links, or another result.
+    let existed = match fs::symlink_metadata(output) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "Invalid Manual destination"
+            );
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(
+                    meta.file_attributes() & 0x400 == 0,
+                    "Manual destination is a reparse point"
+                );
+            }
+            ensure!(
+                fs::read_dir(output)?.next().is_none(),
+                "Manual destination is not empty"
+            );
+            fs::remove_dir(output)?;
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
     };
-    crate::atomic_file::check_stable_input(package, &source, &source_stamp)?;
-    crate::atomic_file::check_stable_input(patch_path, &patch, &patch_stamp)?;
-    let stats = unpack_patched_nca(patch_path, &base_path, output, keys, cancel, true, false)?;
-    crate::atomic_file::check_stable_input(package, &source, &source_stamp)?;
-    crate::atomic_file::check_stable_input(patch_path, &patch, &patch_stamp)?;
-    ensure!(
-        stats.romfs_files > 0 && stats.pfs0_files == 0,
-        "Manual BKTR extraction did not produce RomFS files"
-    );
+    if let Err(error) = fs::rename(trial.path().join("verified"), output) {
+        if existed && !output.exists() {
+            let _ = fs::create_dir(output);
+        }
+        return Err(error.into());
+    }
     Ok((stats, base_entry.name.clone()))
 }
 
@@ -2424,6 +2542,150 @@ mod tests {
             );
         }
         assert_eq!(fs::read(&patch)?, patch_original);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent LibHac mixed Manual reference under _qa/stage800"]
+    fn stage782_mixed_manual_raw_and_ncz_unique_base() -> Result<()> {
+        use crate::formats::ncz::{ENC_NONE, NCZ_HEADER_SIZE, NczSection, build_streaming};
+        let root = std::env::current_dir()?.join("_qa/stage800/manual");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("manifest.json"))?)?;
+        assert_eq!(manifest["exit"], 0);
+        assert_eq!(manifest["exact"], true);
+        let temp = tempfile::tempdir()?;
+        let base = root.join("base.nca");
+        let patch = root.join("patch.nca");
+        let original = fs::read(&base)?;
+        let original_patch = fs::read(&patch)?;
+        let mut wrong = original.clone();
+        for b in &mut wrong[NCZ_HEADER_SIZE..] {
+            *b ^= 0x5a;
+        }
+        let wrong_path = temp.path().join("wrong.nca");
+        fs::write(&wrong_path, &wrong)?;
+        let compressed = temp.path().join("base.ncz");
+        let payload = &original[NCZ_HEADER_SIZE..];
+        let ncz = build_streaming(
+            &original[..NCZ_HEADER_SIZE],
+            payload,
+            &[NczSection {
+                offset: NCZ_HEADER_SIZE as u64,
+                size: payload.len() as u64,
+                crypto_type: ENC_NONE,
+                crypto_key: [0; 16],
+                crypto_counter: [0; 16],
+            }],
+            3,
+        )?;
+        fs::write(&compressed, &ncz)?;
+        let cancel = AtomicBool::new(false);
+        for (name, input) in [("base.nca", &base), ("base.ncz", &compressed)] {
+            let pkg = temp.path().join(format!("{name}.nsp"));
+            build_from_paths(
+                &[
+                    ("wrong.nca".into(), wrong_path.clone()),
+                    (name.into(), input.clone()),
+                    ("patch.nca".into(), patch.clone()),
+                ],
+                &pkg,
+            )?;
+            let entries = container::list_entries(&pkg, true)?;
+            let before = fs::read(&pkg)?;
+            let dest = temp.path().join(format!("{name}-result"));
+            fs::create_dir(&dest)?;
+            let (stats, chosen) = unpack_patched_manual_from_package(
+                &patch,
+                &pkg,
+                &entries,
+                temp.path(),
+                &dest,
+                &keys,
+                &cancel,
+            )?;
+            assert_eq!(chosen, name);
+            assert_eq!((stats.romfs_files, stats.pfs0_files), (4, 0));
+            for file in ["a.txt", "empty.bin", "nested/b.bin", "nested/short.txt"] {
+                assert_eq!(
+                    fs::read(dest.join("romfs").join(file))?,
+                    fs::read(root.join("reference").join(file))?
+                );
+            }
+            assert!(
+                unpack_patched_manual_from_package(
+                    &patch,
+                    &pkg,
+                    &entries,
+                    temp.path(),
+                    &dest,
+                    &keys,
+                    &cancel
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read(&pkg)?, before);
+            let stopped = temp.path().join(format!("{name}-cancelled"));
+            assert!(
+                unpack_patched_manual_from_package(
+                    &patch,
+                    &pkg,
+                    &entries,
+                    temp.path(),
+                    &stopped,
+                    &keys,
+                    &AtomicBool::new(true)
+                )
+                .is_err()
+            );
+            assert!(!stopped.exists());
+        }
+        let duplicate = temp.path().join("duplicate.nsp");
+        build_from_paths(
+            &[
+                ("base.nca".into(), base.clone()),
+                ("duplicate.ncz".into(), compressed.clone()),
+            ],
+            &duplicate,
+        )?;
+        let entries = container::list_entries(&duplicate, true)?;
+        let dest = temp.path().join("ambiguous");
+        let err = unpack_patched_manual_from_package(
+            &patch,
+            &duplicate,
+            &entries,
+            temp.path(),
+            &dest,
+            &keys,
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(crate::integrity::is_mismatch(&err), "{err:#}");
+        assert!(!dest.exists());
+        let no_base = temp.path().join("wrong.nsp");
+        build_from_paths(&[("wrong.nca".into(), wrong_path)], &no_base)?;
+        let entries = container::list_entries(&no_base, true)?;
+        let dest = temp.path().join("wrong");
+        assert!(
+            unpack_patched_manual_from_package(
+                &patch,
+                &no_base,
+                &entries,
+                temp.path(),
+                &dest,
+                &keys,
+                &cancel
+            )
+            .is_err()
+        );
+        assert!(!dest.exists());
+        assert_eq!(fs::read(&base)?, original);
+        assert_eq!(fs::read(&patch)?, original_patch);
+        assert_eq!(fs::read(&compressed)?, ncz);
+        println!(
+            "STAGE782 manual_raw_ncz_exact=2 wrong_base_rejected=true ambiguous_rejected=true existing_preserved=true"
+        );
         Ok(())
     }
 

@@ -4,8 +4,9 @@
 //! normal AES-CTR/unencrypted sections with IVFC RomFS and SHA256 PFS0.
 //! A fully extracted BKTR update RomFS can be flattened to a standard
 //! AES-CTR IVFC section, including bounded multi-leaf compression indexes.
-//! Sparse, deep-root compressed storage and skip-layer-hash NCAs still fail
-//! closed without altering existing output. Nintendo signatures cannot be re-issued.
+//! Qualified authenticated skip-layer RomFS/indirect layouts can also
+//! be normalized to standard CTR. Unknown storage fails closed without
+//! altering existing output. Nintendo signatures cannot be re-issued.
 
 #[cfg(test)]
 #[path = "native_nca_builder_stage62_tests.rs"]
@@ -15,8 +16,8 @@ use crate::{
     crypto::{nca_ctr_xcrypt_range, nca_xts_transform, nca_xts_transform_range},
     formats::{
         bktr::{
-            collect_plain_indirect, collect_relocations_from_reader, plain_indirect_extent,
-            verify_patch_metadata_integrity,
+            collect_from_reader, collect_plain_indirect, collect_relocations_from_reader,
+            plain_indirect_extent, supports_skip_hash_indirect, verify_patch_metadata_integrity,
         },
         nca::{
             NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, derive_section_key, derive_xts_section_key,
@@ -32,8 +33,8 @@ use crate::{
             validate_standalone_compressed_layout,
         },
         native_meta::{
-            SectionReader, partitionfs_integrity_required, supports_xts_partition,
-            supports_xts_romfs, verify_partitionfs_hashes,
+            SectionReader, partitionfs_integrity_required, skip_hash_romfs_prefix,
+            supports_xts_partition, supports_xts_romfs, verify_partitionfs_hashes,
         },
         native_repack::{IvfcLevel, ivfc_levels, verify_ivfc_reader},
         native_romfs::build_romfs,
@@ -730,7 +731,12 @@ fn repack_nca_impl(
             && validate_standalone_compressed_layout(fs, section.size).is_ok();
         let plain_indirect =
             section.encryption_type == 1 && plain_indirect_extent(fs, section.size).is_some();
-        let flatten_bktr = (section.encryption_type == 4 || plain_indirect)
+        let skip_indirect = section.encryption_type == 6
+            && supports_skip_hash_indirect(fs, section.size)
+            && fs[0x178..0x1a0].iter().all(|b| *b == 0);
+        let skip_standalone = skip_hash_romfs_prefix(fs, section).is_some()
+            && (modified_romfs.is_some() || indexed_root.is_some());
+        let flatten_bktr = (section.encryption_type == 4 || plain_indirect || skip_indirect)
             && info.content_type == 0
             && (modified_romfs.is_some() || indexed_root.is_some())
             && (fs[2], fs[3]) == (0, 3);
@@ -743,12 +749,17 @@ fn repack_nca_impl(
             fs[5] == 0
         };
         ensure!(
-            (normal || flatten_bktr || xts_normal || compressed_control || sparse_control)
+            (normal
+                || flatten_bktr
+                || xts_normal
+                || compressed_control
+                || sparse_control
+                || skip_standalone)
                 && section.encryption_type == fs[4]
                 && metadata_type_supported,
             "NCA contains compressed, sparse or unsupported filesystem storage"
         );
-        if flatten_bktr && !plain_indirect {
+        if flatten_bktr && !plain_indirect && !skip_indirect {
             validate_bktr_header(fs, section.size)?;
         }
         let at = 0x280 + section.index * 0x20;
@@ -759,7 +770,11 @@ fn repack_nca_impl(
         );
         // The newly qualified compressed and XTS RomFS writers require
         // the original physical integrity tree, not just its header.
-        if sparse_control {
+        if skip_standalone {
+            let mut reader =
+                SectionReader::new_skip_hash_romfs(&mut input, 0, section, &info, keys)?;
+            verify_ivfc_reader(&mut reader, fs, section.size, cancel)?;
+        } else if sparse_control {
             let mut reader = SectionReader::new_sparse(
                 &mut input,
                 0,
@@ -797,7 +812,7 @@ fn repack_nca_impl(
         prior_end == nca_size,
         "NCA contains unknown trailing storage"
     );
-    let section_key = if sections.iter().any(|s| matches!(s.encryption_type, 3 | 4)) {
+    let section_key = if sections.iter().any(|s| matches!(s.encryption_type, 3..=6)) {
         Some(derive_section_key(&info, keys)?)
     } else {
         None
@@ -833,9 +848,29 @@ fn repack_nca_impl(
             bktr_logical_sizes[section.index] = Some(relocations.virtual_size);
             continue;
         }
-        if section.encryption_type != 4 {
+        if !matches!(section.encryption_type, 4 | 6) {
             continue;
         }
+        let skip_crypto = if section.encryption_type == 6 {
+            ensure!(
+                supports_skip_hash_indirect(fs_header, section.size)
+                    && fs_header[0x178..0x1a0].iter().all(|b| *b == 0),
+                "Unqualified skip-layer indirect rebuild"
+            );
+            // Reuse the same bounded authenticated-overlay crypto lookup
+            // parser as the extraction stage; no opaque type-6 copy.
+            Some(collect_from_reader(
+                &mut input,
+                0,
+                nca_size,
+                section.offset,
+                section.size,
+                fs_header,
+                &section_key.context("BKTR section key unavailable")?,
+            )?)
+        } else {
+            None
+        };
         // The newer patch metadata hash extension must authenticate both
         // physical lookup trees before flattening them to plain AES-CTR.
         verify_patch_metadata_integrity(
@@ -860,6 +895,26 @@ fn repack_nca_impl(
             !relocations.entries.is_empty() && relocations.virtual_size <= MAX_OUTPUT,
             "BKTR has an invalid logical image size"
         );
+        if let Some(crypto) = skip_crypto {
+            ensure!(
+                !crypto.entries.is_empty(),
+                "Skip-layer crypto lookup is empty"
+            );
+            for (i, entry) in relocations.entries.iter().enumerate() {
+                if entry.from_patch {
+                    let end = relocations
+                        .entries
+                        .get(i + 1)
+                        .map_or(relocations.virtual_size, |e| e.virtual_offset);
+                    ensure!(
+                        end.checked_sub(entry.virtual_offset)
+                            .and_then(|len| entry.source_offset.checked_add(len))
+                            .is_some_and(|end| end <= crypto.bktr_offset),
+                        "Skip-layer patch relocation exceeds physical data"
+                    );
+                }
+            }
+        }
         ivfc_levels(fs_header, relocations.virtual_size)?;
         validate_bktr_compression(fs_header, relocations.virtual_size)?;
         bktr_logical_sizes[section.index] = Some(relocations.virtual_size);
@@ -903,7 +958,11 @@ fn repack_nca_impl(
             let mut normalized = if bktr_logical_sizes[section.index].is_some() {
                 flattened_bktr_header(fs_header)
             } else {
-                fs_header.to_vec()
+                let mut header = fs_header.to_vec();
+                if section.encryption_type == 5 {
+                    header[4] = 3;
+                }
+                header
             };
             // The new RomFS tree contains logical decompressed files.
             normalized[0x178..0x1a0].fill(0);
@@ -1016,14 +1075,16 @@ fn repack_nca_impl(
                 check(cancel)?;
                 let take = usize::try_from((size - copied).min(buffer.len() as u64))?;
                 image.read_exact(&mut buffer[..take])?;
-                if matches!(section.encryption_type, 3 | 4) {
+                // Encrypt according to the *rebuilt* filesystem header:
+                // both skip-layer variants are flattened to ordinary CTR.
+                if rebuilt.fs_header[4] == 3 {
                     nca_ctr_xcrypt_range(
                         &mut buffer[..take],
                         &section_key.context("NCA crypto key missing")?,
                         &section.counter,
                         start + copied,
                     )?;
-                } else if section.encryption_type == 2 {
+                } else if rebuilt.fs_header[4] == 2 {
                     nca_xts_transform_range(
                         &mut buffer[..take],
                         &xts_key.context("NCA XTS key missing")?,
@@ -1041,8 +1102,9 @@ fn repack_nca_impl(
             size
         } else {
             ensure!(
-                bktr_logical_sizes[section.index].is_none(),
-                "BKTR sections cannot be copied into a standalone NCA"
+                bktr_logical_sizes[section.index].is_none()
+                    && !matches!(section.encryption_type, 5 | 6),
+                "Indirect/skip-layer sections cannot be copied into a standalone NCA"
             );
             let unchanged_key = if section.encryption_type == 3 {
                 Some(section_key.as_ref().context("NCA crypto key missing")?)
