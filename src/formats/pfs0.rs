@@ -76,6 +76,25 @@ impl Pfs0Index {
         base: u64,
         container_size: u64,
     ) -> Result<Self> {
+        Self::parse_reader_inner(reader, base, container_size, false)
+    }
+
+    /// Only a hash-verified NCA PartitionFS may contain an empty index.
+    /// Keep the ordinary package parser's nonempty requirement unchanged.
+    pub(crate) fn parse_verified_partition<R: Read + Seek>(
+        reader: &mut R,
+        base: u64,
+        container_size: u64,
+    ) -> Result<Self> {
+        Self::parse_reader_inner(reader, base, container_size, true)
+    }
+
+    fn parse_reader_inner<R: Read + Seek>(
+        reader: &mut R,
+        base: u64,
+        container_size: u64,
+        verified_partition: bool,
+    ) -> Result<Self> {
         let limit = base
             .checked_add(container_size)
             .context("PFS0 size overflow")?;
@@ -90,7 +109,18 @@ impl Pfs0Index {
         }
         let count = reader.read_u32::<LittleEndian>()?;
         let string_size = reader.read_u32::<LittleEndian>()?;
-        let _reserved = reader.read_u32::<LittleEndian>()?;
+        let reserved = reader.read_u32::<LittleEndian>()?;
+        if verified_partition
+            && count == 0
+            && string_size == 0
+            && reserved == 0
+            && container_size == 16
+        {
+            return Ok(Self {
+                data_start: limit,
+                entries: Vec::new(),
+            });
+        }
         if count == 0 || count > MAX_FILES {
             bail!("비정상 PFS0 파일 수: {count}");
         }

@@ -218,12 +218,8 @@ fn unpack_nca_region_selected(
         .filter(|section| info.decrypted_header[0x402 + section.index * 0x200] == 1)
         .count()
         > 1;
-    // The generic extraction tab may publish each section independently.
-    // A Program/Control edit must never merge different PFS trees.
-    ensure!(
-        !want_exefs || !multiple_pfs || indexed_partitions,
-        "Multiple PartitionFS sections require indexed extraction"
-    );
+    // Generic extraction preserves all slots. Selected Program extraction
+    // may use only the verified primary ExeFS, never merge a logo companion.
     // Refuse unsupported mixed sections *before* extracting any files.
     // In update Programs, an ExeFS section often precedes a BKTR RomFS:
     // extracting ExeFS first would just waste time before fallback.
@@ -248,6 +244,13 @@ fn unpack_nca_region_selected(
             validate_standard_storage(fs, section, &info.decrypted_header[hash_at..hash_at + 32])?;
         }
     }
+    let selected_exefs = if want_exefs && multiple_pfs && !indexed_partitions {
+        Some(select_verified_program_exefs(
+            &mut file, nca_base, &info, keys, cancel,
+        )?)
+    } else {
+        None
+    };
     let mut stats = NativeFsStats::default();
     let multiple_romfs = info
         .sections
@@ -260,6 +263,9 @@ fn unpack_nca_region_selected(
         let fs_offset = 0x400 + section.index * 0x200;
         let fs_header = &info.decrypted_header[fs_offset..fs_offset + 0x200];
         if (!want_romfs && fs_header[2] == 0) || (!want_exefs && fs_header[2] == 1) {
+            continue;
+        }
+        if fs_header[2] == 1 && selected_exefs.is_some_and(|slot| slot != section.index) {
             continue;
         }
         let crypt_type = fs_header[4];
@@ -301,7 +307,7 @@ fn unpack_nca_region_selected(
                 .transpose()?;
             SectionReader::new(&mut file, nca_base, section, key)
         };
-        let partition_name = if multiple_pfs {
+        let partition_name = if multiple_pfs && indexed_partitions {
             Some(format!("section{}", section.index))
         } else {
             None
@@ -321,11 +327,85 @@ fn unpack_nca_region_selected(
             &mut stats,
             want_romfs,
             want_exefs,
+            selected_exefs == Some(section.index),
         )?;
     }
     ensure!(stats.total() > 0, "native NCA produced no files");
     crate::atomic_file::check_stable_input(container, &file, &source_stamp)?;
     Ok(stats)
+}
+
+/// Independently verified retail Program shape: primary CTR ExeFS in
+/// slot 0 and a normal plaintext companion in slot 2. The builder copies
+/// the companion rather than replacing it with the edited ExeFS. Do not
+/// interpret arbitrary multi-PFS layouts or unauthenticated companions.
+fn select_verified_program_exefs<R: Read + Seek>(
+    file: &mut R,
+    base: u64,
+    info: &NcaInfo,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<usize> {
+    let partitions = info
+        .sections
+        .iter()
+        .filter(|s| info.decrypted_header[0x402 + s.index * 0x200] == 1)
+        .collect::<Vec<_>>();
+    ensure!(
+        info.content_type == 0
+            && partitions.len() == 2
+            && partitions
+                .iter()
+                .any(|s| s.index == 0 && s.encryption_type == 3)
+            && partitions
+                .iter()
+                .any(|s| s.index == 2 && s.encryption_type == 1),
+        "Multiple PartitionFS sections require indexed extraction"
+    );
+    for section in partitions {
+        ensure_not_cancelled(cancel)?;
+        let at = 0x400 + section.index * 0x200;
+        let fs = &info.decrypted_header[at..at + 0x200];
+        let hash_at = 0x280 + section.index * 32;
+        validate_standard_storage(fs, section, &info.decrypted_header[hash_at..hash_at + 32])?;
+        ensure!(
+            fs[2..6] == [1, 2, section.encryption_type, 0]
+                && fs[0x148..0x200].iter().all(|b| *b == 0)
+                && partitionfs_integrity_required(
+                    fs,
+                    &info.decrypted_header[hash_at..hash_at + 32]
+                )?,
+            "Program companion selection requires authenticated ordinary PartitionFS"
+        );
+        let key = (section.encryption_type == 3)
+            .then(|| derive_section_key(info, keys))
+            .transpose()?;
+        let mut reader = SectionReader::new(&mut *file, base, section, key);
+        verify_partitionfs_hashes(&mut reader, fs, section.size, Some(cancel))?;
+        let offset = read_u64(fs, 0x40)?;
+        let size = read_u64(fs, 0x48)?;
+        let index = Pfs0Index::parse_verified_partition(&mut reader, offset, size)?;
+        let has = |name: &str| {
+            index
+                .entries
+                .iter()
+                .any(|e| e.name.eq_ignore_ascii_case(name))
+        };
+        if section.index == 0 {
+            ensure!(
+                has("main") && has("main.npdm"),
+                "Primary Program ExeFS is not identified"
+            );
+        } else {
+            crate::integrity::require_match(
+                !["main", "main.npdm", "rtld", "sdk"]
+                    .iter()
+                    .any(|name| has(name)),
+                "Multiple authenticated Program executable partitions",
+            )?;
+        }
+    }
+    Ok(0)
 }
 
 fn qualified_indirect_overlay(fs: &[u8], section: &NcaSection) -> bool {
@@ -460,10 +540,6 @@ fn unpack_patched_nca_impl(
         );
     }
     let multiple_pfs = patch_info.sections.len() - romfs_count > 1;
-    ensure!(
-        !want_exefs || !multiple_pfs || allow_multiple,
-        "Multiple PartitionFS companions require indexed extraction"
-    );
     let mut bases = Vec::with_capacity(overlays.len());
     for overlay in &overlays {
         let original = base_info
@@ -577,6 +653,17 @@ fn unpack_patched_nca_impl(
         .then(|| derive_section_key(&base_info, keys))
         .transpose()?;
 
+    let selected_exefs = if want_exefs && multiple_pfs && !allow_multiple {
+        Some(select_verified_program_exefs(
+            &mut patch,
+            0,
+            &patch_info,
+            keys,
+            cancel,
+        )?)
+    } else {
+        None
+    };
     let mut stats = NativeFsStats::default();
     for section in &patch_info.sections {
         ensure_not_cancelled(cancel)?;
@@ -693,6 +780,9 @@ fn unpack_patched_nca_impl(
             if (!want_romfs && fs[2] == 0) || (!want_exefs && fs[2] == 1) {
                 continue;
             }
+            if fs[2] == 1 && selected_exefs.is_some_and(|slot| slot != section.index) {
+                continue;
+            }
             let mut reader = if section.encryption_type == 2 && fs[2] == 0 {
                 SectionReader::new_xts_romfs(&mut patch, 0, section, &patch_info, keys)?
             } else if section.encryption_type == 2 {
@@ -708,7 +798,7 @@ fn unpack_patched_nca_impl(
                 let key = (section.encryption_type == 3).then_some(patch_key);
                 SectionReader::new(&mut patch, 0, section, key)
             };
-            let partition_name = if multiple_pfs {
+            let partition_name = if multiple_pfs && allow_multiple {
                 Some(format!("section{}", section.index))
             } else {
                 None
@@ -728,6 +818,7 @@ fn unpack_patched_nca_impl(
                 &mut stats,
                 want_romfs,
                 want_exefs,
+                selected_exefs == Some(section.index),
             )?;
         }
     }
@@ -1069,6 +1160,7 @@ fn extract_section<R: Read + Seek>(
     stats: &mut NativeFsStats,
     want_romfs: bool,
     want_exefs: bool,
+    preverified_partition: bool,
 ) -> Result<()> {
     let fs_type = fs_header[2];
     let hash_type = fs_header[3];
@@ -1104,7 +1196,8 @@ fn extract_section<R: Read + Seek>(
             check_region(pfs_offset, pfs_size, logical_size)?;
             // XTS was already verified before its reader was returned.
             // Plain and CTR use the same complete two-layer hash check.
-            if fs_header[4] != 2 && read_u32(fs_header, 0x2c)? == 2 {
+            let authenticated = read_u32(fs_header, 0x2c)? == 2;
+            if fs_header[4] != 2 && authenticated && !preverified_partition {
                 verify_partitionfs_hashes(reader, fs_header, logical_size, Some(cancel))?;
             }
             if fs_header[0x178..0x1a0].iter().any(|b| *b != 0) {
@@ -1113,9 +1206,25 @@ fn extract_section<R: Read + Seek>(
                 let mut compressed =
                     CompressedBktrReader::open_standalone(reader, fs_header, logical_size)?;
                 let size = compressed.logical_size();
-                extract_pfs0(&mut compressed, 0, size, output, partition_name, cancel)?
+                extract_pfs0(
+                    &mut compressed,
+                    0,
+                    size,
+                    output,
+                    partition_name,
+                    authenticated,
+                    cancel,
+                )?
             } else {
-                extract_pfs0(reader, pfs_offset, pfs_size, output, partition_name, cancel)?
+                extract_pfs0(
+                    reader,
+                    pfs_offset,
+                    pfs_size,
+                    output,
+                    partition_name,
+                    authenticated,
+                    cancel,
+                )?
             }
         }
         _ => bail!("NCA filesystem type={fs_type} hash={hash_type} requires fallback"),
@@ -1175,9 +1284,23 @@ fn extract_pfs0<R: Read + Seek>(
     size: u64,
     output: &Path,
     partition_name: Option<&str>,
+    authenticated: bool,
     cancel: &AtomicBool,
 ) -> Result<usize> {
-    let index = Pfs0Index::parse_reader(reader, offset, size)?;
+    let index = if authenticated {
+        Pfs0Index::parse_verified_partition(reader, offset, size)
+    } else {
+        Pfs0Index::parse_reader(reader, offset, size)
+    };
+    let index = index.map_err(|error| {
+        if authenticated && error.downcast_ref::<io::Error>().is_none() {
+            crate::integrity::require_match(false, "Authenticated PartitionFS index is invalid")
+                .unwrap_err()
+                .context(error)
+        } else {
+            error
+        }
+    })?;
     let exefs = index
         .entries
         .iter()
@@ -1780,6 +1903,226 @@ mod tests {
     use std::collections::HashMap;
     use std::io::Cursor;
     use std::sync::Arc;
+
+    #[test]
+    #[ignore = "local synthetic primary ExeFS and verified companion fixture"]
+    fn stage725_select_primary_exefs_keep_companion() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage740/selected");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let source = root.join("normal.nca");
+        let original = fs::read(&source)?;
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let selected = temp.path().join("selected");
+        let stats = unpack_nca_selected(&source, &selected, &keys, &cancel, true, true)?;
+        assert_eq!((stats.romfs_files, stats.pfs0_files), (4, 3));
+        assert!(!selected.join("section2").exists());
+        for name in ["main", "main.npdm", "rtld"] {
+            assert_eq!(
+                fs::read(selected.join("exefs").join(name))?,
+                fs::read(root.join("reference/exefs").join(name))?
+            );
+        }
+        let generic = temp.path().join("generic");
+        assert_eq!(unpack_nca(&source, &generic, &keys, &cancel)?.pfs0_files, 5);
+        for name in ["NintendoLogo.png", "StartupMovie.gif"] {
+            assert_eq!(
+                fs::read(generic.join("section2").join(name))?,
+                fs::read(root.join("reference/section2").join(name))?
+            );
+        }
+        let error = unpack_nca_selected(
+            &root.join("ambiguous.nca"),
+            &temp.path().join("ambiguous"),
+            &keys,
+            &cancel,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+        let info = decrypt_header(&original, &keys)?;
+        let companion = info.sections.iter().find(|sec| sec.index == 2).unwrap();
+        let mut bad = original.clone();
+        bad[companion.offset as usize + 512] ^= 1;
+        let badpath = temp.path().join("bad.nca");
+        fs::write(&badpath, bad)?;
+        let error = unpack_nca_selected(
+            &badpath,
+            &temp.path().join("bad"),
+            &keys,
+            &cancel,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+        let edited = temp.path().join("edited.nca");
+        fs::write(selected.join("exefs/main"), b"modified main")?;
+        crate::ops::native_nca_builder::repack_nca(
+            &source,
+            None,
+            Some(&selected.join("exefs")),
+            &edited,
+            &keys,
+            &cancel,
+        )?;
+        let rebuilt = temp.path().join("rebuilt");
+        unpack_nca(&edited, &rebuilt, &keys, &cancel)?;
+        assert_eq!(fs::read(rebuilt.join("section0/main"))?, b"modified main");
+        for name in ["NintendoLogo.png", "StartupMovie.gif"] {
+            assert_eq!(
+                fs::read(rebuilt.join("section2").join(name))?,
+                fs::read(generic.join("section2").join(name))?
+            );
+        }
+        assert_eq!(fs::read(&source)?, original);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "read-only existing local Stage500 QA copies; independent LibHac"]
+    fn stage726_real_selected_base_exefs_reference() -> Result<()> {
+        use std::process::{Command, Stdio};
+        let root = std::env::current_dir()?;
+        let prod = root.join("prod.keys");
+        let keys = KeySet::load_with_local_title_keys(&prod)?;
+        let cancel = AtomicBool::new(false);
+        for case in ["picross", "mob"] {
+            let source = root
+                .join("_qa/stage500")
+                .join(case)
+                .join("selected_pair/base.nca");
+            let file = crate::atomic_file::open_stable_input(&source)?;
+            let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+            let temp = tempfile::tempdir()?;
+            let out = temp.path().join("native");
+            let timer = Instant::now();
+            let stats = unpack_nca_selected(&source, &out, &keys, &cancel, false, true)?;
+            let ms = timer.elapsed().as_millis();
+            assert!(stats.pfs0_files > 0);
+            assert!(!out.join("section2").exists());
+            let reference = temp.path().join("reference");
+            let profile = temp.path().join("profile");
+            fs::create_dir_all(&profile)?;
+            let status = Command::new(root.join("bin/hactoolnet.exe"))
+                .args(["-k"])
+                .arg(&prod)
+                .args([
+                    "--disablekeywarns",
+                    "--enablehash",
+                    "-t",
+                    "nca",
+                    "--exefsdir",
+                ])
+                .arg(&reference)
+                .arg(&source)
+                .current_dir(temp.path())
+                .env("HOME", &profile)
+                .env("USERPROFILE", &profile)
+                .env("APPDATA", &profile)
+                .env("LOCALAPPDATA", &profile)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            ensure!(status.success(), "Independent real ExeFS extraction failed");
+            let digest_tree =
+                |dir: &Path| -> Result<std::collections::BTreeMap<PathBuf, [u8; 32]>> {
+                    let mut result = std::collections::BTreeMap::new();
+                    for e in walkdir::WalkDir::new(dir) {
+                        let e = e?;
+                        if e.file_type().is_file() {
+                            let mut f = File::open(e.path())?;
+                            let mut h = Sha256::new();
+                            io::copy(&mut f, &mut h)?;
+                            result.insert(
+                                e.path().strip_prefix(dir)?.to_path_buf(),
+                                h.finalize().into(),
+                            );
+                        }
+                    }
+                    Ok(result)
+                };
+            let native = digest_tree(&out.join("exefs"))?;
+            assert_eq!(native, digest_tree(&reference)?);
+            crate::atomic_file::check_stable_input(&source, &file, &stamp)?;
+            println!(
+                "STAGE726_SELECTED_BASE {case} exefs={} native_ms={ms} exact=true",
+                native.len()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent LibHac fixtures under _qa/stage740/program"]
+    fn stage721_verified_empty_partition_reference() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage740/program");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        for (case, empty_slot, full_slot) in [("empty_first", 0, 1), ("empty_last", 1, 0)] {
+            let source = root.join(format!("{case}.nca"));
+            let original = fs::read(&source)?;
+            let output = temp.path().join(case);
+            let stats = unpack_nca(&source, &output, &keys, &cancel)?;
+            assert_eq!(stats.pfs0_files, 2);
+            assert_eq!(
+                fs::read_dir(output.join(format!("section{empty_slot}")))?.count(),
+                0
+            );
+            for name in ["fixture.cnmt", "payload.bin"] {
+                let relative = PathBuf::from(format!("section{full_slot}")).join(name);
+                assert_eq!(
+                    fs::read(output.join(&relative))?,
+                    fs::read(root.join(case).join(&relative))?
+                );
+            }
+            assert_eq!(
+                crate::ops::native_meta::read_cnmt_from_nca_bytes(&original, &keys)?,
+                fs::read(
+                    root.join(case)
+                        .join(format!("section{full_slot}/fixture.cnmt"))
+                )?
+            );
+            let info = decrypt_header(&original, &keys)?;
+            let mut bad = original.clone();
+            bad[info.sections[empty_slot].offset as usize + 512] ^= 1;
+            let badpath = temp.path().join(format!("{case}-corrupt.nca"));
+            fs::write(&badpath, &bad)?;
+            let error = unpack_nca(
+                &badpath,
+                &temp.path().join(format!("{case}-bad")),
+                &keys,
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+            let error = crate::ops::native_meta::read_cnmt_from_nca_bytes(&bad, &keys).unwrap_err();
+            assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+            assert_eq!(fs::read(&source)?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage720_empty_pfs_is_scoped_to_verified_partitions() -> Result<()> {
+        let mut data = [0u8; 16];
+        data[..4].copy_from_slice(b"PFS0");
+        assert!(Pfs0Index::parse_reader(&mut Cursor::new(data), 0, 16).is_err());
+        assert!(
+            Pfs0Index::parse_verified_partition(&mut Cursor::new(data), 0, 16)?
+                .entries
+                .is_empty()
+        );
+        for at in [8, 12] {
+            let mut bad = data;
+            bad[at] = 1;
+            assert!(Pfs0Index::parse_verified_partition(&mut Cursor::new(bad), 0, 16).is_err());
+        }
+        assert!(Pfs0Index::parse_verified_partition(&mut Cursor::new(data), 0, 17).is_err());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "independent synthetic Program with two PFS0 partitions"]

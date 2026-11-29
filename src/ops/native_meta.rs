@@ -252,7 +252,12 @@ fn read_cnmt_payload_region<R: Read + Seek>(
     authenticated: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<Option<Vec<u8>>> {
-    let pfs = match Pfs0Index::parse_reader(reader, base, size) {
+    let parsed = if authenticated {
+        Pfs0Index::parse_verified_partition(reader, base, size)
+    } else {
+        Pfs0Index::parse_reader(reader, base, size)
+    };
+    let pfs = match parsed {
         Ok(index) => index,
         Err(error) if authenticated => {
             return Err(crate::integrity::require_match(
