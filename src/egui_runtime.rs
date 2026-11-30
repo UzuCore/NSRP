@@ -512,7 +512,7 @@ mod preview_tests {
 
     #[test]
     fn stage3261_row_mutation_and_history_retention_are_in_place() {
-        let rows = VecModel::from((0..3000).map(|i| Box::new(i)).collect::<Vec<_>>());
+        let rows = VecModel::from((0..3000).map(Box::new).collect::<Vec<_>>());
         let ptr = {
             let data = rows.0.borrow();
             &*data[501] as *const i32

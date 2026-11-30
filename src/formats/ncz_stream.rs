@@ -810,7 +810,7 @@ fn write_block_sizes<W: Write>(out: &mut W, sizes: &[u32], cancel: &AtomicBool) 
     let mut bytes = [0u8; 64 * 1024];
     for chunk in sizes.chunks(bytes.len() / 4) {
         ensure!(!cancel.load(Ordering::Relaxed), "NCZ table write cancelled");
-        for (dst, size) in bytes.chunks_exact_mut(4).zip(chunk) {
+        for (dst, size) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
             dst.copy_from_slice(&size.to_le_bytes());
         }
         out.write_all(&bytes[..chunk.len() * 4])?;
