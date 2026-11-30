@@ -31,7 +31,7 @@ use std::{
 };
 use xts_mode::Xts128;
 
-const MAX_CNMT_SIZE: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_CNMT_SIZE: u64 = 16 * 1024 * 1024;
 
 /// Read only the CNMT payload from an NCA embedded in an NSP, XCI, or an
 /// already extracted NCA. The entire NCA is never copied to a temporary file.
@@ -635,6 +635,31 @@ pub(crate) fn supports_partitionfs_hash_block(block: u64) -> bool {
     block.is_power_of_two() && (32..=64 * 1024 * 1024).contains(&block)
 }
 
+/// Hash and data layers are independently addressed; neither layer has to
+/// precede the other. Reject malformed extents before seeking or allocating.
+pub(crate) fn validate_partitionfs_extents(
+    hash_at: u64,
+    hash_len: u64,
+    data_at: u64,
+    data_len: u64,
+    section_size: u64,
+) -> Result<()> {
+    let valid = hash_at
+        .checked_add(hash_len)
+        .zip(data_at.checked_add(data_len))
+        .is_some_and(|(hash_end, data_end)| {
+            hash_len != 0
+                && data_len != 0
+                && hash_end <= section_size
+                && data_end <= section_size
+                && (hash_end <= data_at || data_end <= hash_at)
+        });
+    crate::integrity::require_match(
+        valid,
+        "PartitionFS hash/data extents overlap or exceed section",
+    )
+}
+
 pub(crate) fn verify_partitionfs_hashes<R: Read + Seek>(
     reader: &mut R,
     fs: &[u8],
@@ -659,16 +684,11 @@ pub(crate) fn verify_partitionfs_hashes<R: Read + Seek>(
     let hash_len = read64(0x38)?;
     let data_at = read64(0x40)?;
     let data_len = read64(0x48)?;
+    validate_partitionfs_extents(hash_at, hash_len, data_at, data_len, section_size)?;
     ensure!(
         supports_partitionfs_hash_block(block)
             && (32..=16 * 1024 * 1024).contains(&hash_len)
             && data_len >= 16
-            && hash_at
-                .checked_add(hash_len)
-                .is_some_and(|end| end <= data_at)
-            && data_at
-                .checked_add(data_len)
-                .is_some_and(|end| end <= section_size)
             && data_len
                 .div_ceil(block)
                 .checked_mul(32)
@@ -864,6 +884,75 @@ mod tests {
         formats::pfs0::build_from_paths,
     };
     use std::{collections::HashMap, fs};
+
+    #[test]
+    fn stage1610_partitionfs_disjoint_geometry_and_malformed_extents() -> Result<()> {
+        let data = vec![0x91; 4097];
+        let table = data
+            .chunks(64)
+            .flat_map(|b| Sha256::digest(b).to_vec())
+            .collect::<Vec<_>>();
+        for (ha, da) in [(512u64, 4096u64), (8192, 512), (data.len() as u64, 0)] {
+            let size = (ha + table.len() as u64).max(da + data.len() as u64);
+            let mut bytes = vec![0x59; size as usize];
+            bytes[ha as usize..ha as usize + table.len()].copy_from_slice(&table);
+            bytes[da as usize..da as usize + data.len()].copy_from_slice(&data);
+            let mut header = [0; 512];
+            header[8..40].copy_from_slice(&Sha256::digest(&table));
+            header[0x28..0x2c].copy_from_slice(&64u32.to_le_bytes());
+            header[0x2c..0x30].copy_from_slice(&2u32.to_le_bytes());
+            for (at, value) in [
+                (0x30, ha),
+                (0x38, table.len() as u64),
+                (0x40, da),
+                (0x48, data.len() as u64),
+            ] {
+                header[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            verify_partitionfs_hashes(&mut Cursor::new(&bytes), &header, size, None)?;
+            for bad_at in [ha as usize, da as usize + data.len() - 1] {
+                let mut corrupt = bytes.clone();
+                corrupt[bad_at] ^= 1;
+                let error =
+                    verify_partitionfs_hashes(&mut Cursor::new(corrupt), &header, size, None)
+                        .unwrap_err();
+                assert!(crate::integrity::is_mismatch(&error));
+            }
+            assert!(
+                verify_partitionfs_hashes(
+                    &mut Cursor::new(&bytes[..bytes.len() - 1]),
+                    &header,
+                    size,
+                    None
+                )
+                .is_err()
+            );
+            assert!(
+                verify_partitionfs_hashes(
+                    &mut Cursor::new(&bytes),
+                    &header,
+                    size,
+                    Some(&AtomicBool::new(true))
+                )
+                .is_err()
+            );
+            for (field, value) in [
+                (0x30, da),
+                (0x30, u64::MAX),
+                (0x48, u64::MAX),
+                (0x38, 0),
+                (0x40, size),
+            ] {
+                let mut malformed = header;
+                malformed[field..field + 8].copy_from_slice(&value.to_le_bytes());
+                let err =
+                    verify_partitionfs_hashes(&mut Cursor::new(&bytes), &malformed, size, None)
+                        .unwrap_err();
+                assert!(crate::integrity::is_mismatch(&err), "{err:#}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn stage704_partitionfs_bounded_windows_cover_padding_and_late_corruption() -> Result<()> {

@@ -7,7 +7,8 @@ use crate::{
     crypto::{nca_ctr_xcrypt_range, nca_xts_transform},
     formats::{
         nca::{
-            NCA_XTS_HEADER_SIZE, derive_section_key, derive_xts_section_key, read_extraction_header,
+            NCA_XTS_HEADER_SIZE, derive_section_key, derive_xts_section_key,
+            derive_xts_section_key_for_read, read_extraction_header,
         },
         pfs0::Pfs0Index,
     },
@@ -18,8 +19,8 @@ use crate::{
             CompressedBktrReader, encode_storage, validate_standalone_compressed_layout,
         },
         native_meta::{
-            SectionReader, read_cnmt_from_nca_bytes_with_cancel, supports_xts_partition,
-            verify_partitionfs_hashes,
+            MAX_CNMT_SIZE, SectionReader, read_cnmt_from_nca_bytes_with_cancel,
+            supports_xts_partition, validate_partitionfs_extents, verify_partitionfs_hashes,
         },
         native_sparse::{supports_sparse_rebuild, validate_region_for_read},
     },
@@ -27,7 +28,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{Cursor, Read, Write},
+    io::{Cursor, Read, Seek, SeekFrom, Write},
     ops::Range,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -492,9 +493,11 @@ fn try_repack_ordinary_cnmt(
         Err(error) if crate::integrity::is_mismatch(&error) => return Err(error),
         Err(_) => return Ok(false),
     };
+    let legacy_nca2 = &info.decrypted_header[0x200..0x204] == b"NCA2";
     if info.validate_region_size(size).is_err()
         || info.content_type != 1
-        || &info.decrypted_header[0x200..0x204] != b"NCA3"
+        || (!legacy_nca2 && &info.decrypted_header[0x200..0x204] != b"NCA3")
+        || (legacy_nca2 && info.rights_id.iter().any(|&b| b != 0))
         || info.sections.is_empty()
     {
         return Ok(false);
@@ -502,6 +505,11 @@ fn try_repack_ordinary_cnmt(
     // Select exactly one standard CNMT-bearing PartitionFS. Other standard
     // sections remain byte-identical, with their original offsets, and are
     // never mistaken for the selected metadata. Unknown storage is refused.
+    ensure!(
+        u64::from_le_bytes(info.decrypted_header[0x208..0x210].try_into()?) == size,
+        "Metadata declared file size mismatch"
+    );
+    let unchanged = old_cnmt == new_cnmt;
     let mut ordered = info.sections.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|section| section.offset);
     let mut previous_end = NCA_XTS_HEADER_SIZE as u64;
@@ -553,16 +561,43 @@ fn try_repack_ordinary_cnmt(
         // A canonical empty companion is valid and must survive metadata edits.
         let index =
             Pfs0Index::parse_verified_partition(&mut reader, pfs.start as u64, pfs.len() as u64)?;
-        let count = index
+        let mut candidates = index
             .entries
             .iter()
-            .filter(|entry| entry.name.to_ascii_lowercase().ends_with(".cnmt"))
-            .count();
-        if count != 0 {
+            .filter(|entry| entry.name.to_ascii_lowercase().ends_with(".cnmt"));
+        if let Some(entry) = candidates.next() {
             ensure!(
-                count == 1 && selected.is_none(),
+                candidates.next().is_none() && selected.is_none(),
                 "Ambiguous CNMT across metadata sections"
             );
+            // A byte-identical edit can publish the already authenticated
+            // snapshot without decrypting, rehashing and encrypting it
+            // a second time. Still prove exact requested payload identity.
+            if unchanged {
+                crate::integrity::require_match(
+                    (0x20..=MAX_CNMT_SIZE).contains(&entry.size),
+                    "CNMT size is outside the accepted range",
+                )?;
+                ensure!(
+                    entry.size == old_cnmt.len() as u64,
+                    "Metadata CNMT payload length mismatch"
+                );
+                reader.seek(SeekFrom::Start(
+                    index
+                        .data_start
+                        .checked_add(entry.offset)
+                        .context("Metadata payload offset overflow")?,
+                ))?;
+                let mut buffer = vec![0; old_cnmt.len().min(1024 * 1024)];
+                for chunk in old_cnmt.chunks(1024 * 1024) {
+                    check(cancel)?;
+                    reader.read_exact(&mut buffer[..chunk.len()])?;
+                    crate::integrity::require_match(
+                        &buffer[..chunk.len()] == chunk,
+                        "Metadata source payload does not match the selected CNMT",
+                    )?;
+                }
+            }
             selected = Some(section);
         }
     }
@@ -571,6 +606,13 @@ fn try_repack_ordinary_cnmt(
         "Metadata contains unknown trailing storage"
     );
     let section = selected.context("Metadata CNMT payload is absent")?;
+    if unchanged {
+        ensure!(
+            prepare_replacement(old_cnmt, new_cnmt)?.is_some(),
+            "Invalid unchanged CNMT"
+        );
+        return publish_ordinary_cnmt(source, output, &file, &source_stamp, &bytes, cancel);
+    }
     let fs_at = 0x400 + section.index * 0x200;
     let mut fs = info.decrypted_header[fs_at..fs_at + 0x200].to_vec();
     let start = usize::try_from(section.offset)?;
@@ -584,10 +626,6 @@ fn try_repack_ordinary_cnmt(
         start >= NCA_XTS_HEADER_SIZE && end <= bytes.len() && start < end,
         "Metadata section has invalid geometry"
     );
-    ensure!(
-        u64::from_le_bytes(info.decrypted_header[0x208..0x210].try_into()?) == size,
-        "Metadata declared file size mismatch"
-    );
     let hash_at = 0x280 + section.index * 32;
     ensure!(
         info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(&fs)[..],
@@ -599,9 +637,15 @@ fn try_repack_ordinary_cnmt(
     }
     let hashes = range(&fs, 0x30, end - start)?;
     let pfs = range(&fs, 0x40, end - start)?;
+    validate_partitionfs_extents(
+        hashes.start as u64,
+        hashes.len() as u64,
+        pfs.start as u64,
+        pfs.len() as u64,
+        (end - start) as u64,
+    )?;
     ensure!(
         pfs.len() >= 16
-            && hashes.end <= pfs.start
             && hashes.len()
                 >= pfs
                     .len()
@@ -614,7 +658,7 @@ fn try_repack_ordinary_cnmt(
         .then(|| derive_section_key(&info, keys))
         .transpose()?;
     let xts_key = (section.encryption_type == 2)
-        .then(|| derive_xts_section_key(&info, keys))
+        .then(|| derive_xts_section_key_for_read(&info, keys))
         .transpose()?;
     let plain = &mut bytes[start..end];
     if let Some(key) = xts_key.as_ref() {
@@ -693,24 +737,45 @@ fn try_repack_ordinary_cnmt(
     // Preserve the representation of the source header. A plaintext
     // inspection fixture does not become an encrypted archive implicitly.
     if bytes.get(0x200..0x204) != Some(b"NCA3") {
-        nca_xts_transform(
-            &mut header,
-            keys.prod_key("header_key")
-                .context("Metadata header key unavailable")?,
-            true,
-        )?;
+        let header_key = keys
+            .prod_key("header_key")
+            .context("Metadata header key unavailable")?;
+        if legacy_nca2 {
+            // NCA2 main header uses continuous sector numbers, but each
+            // filesystem descriptor is independently encrypted at sector 0.
+            nca_xts_transform(&mut header[..0x400], header_key, true)?;
+            for fs_header in header[0x400..].chunks_exact_mut(0x200) {
+                nca_xts_transform(fs_header, header_key, true)?;
+            }
+        } else {
+            nca_xts_transform(&mut header, header_key, true)?;
+        }
     }
     bytes[..NCA_XTS_HEADER_SIZE].copy_from_slice(&header);
     ensure!(
         read_cnmt_from_nca_bytes_with_cancel(&bytes, keys, Some(cancel))? == replacement,
         "Native metadata readback mismatch"
     );
+    publish_ordinary_cnmt(source, output, &file, &source_stamp, &bytes, cancel)
+}
+
+fn publish_ordinary_cnmt(
+    source: &Path,
+    output: &Path,
+    file: &std::fs::File,
+    source_stamp: &crate::atomic_file::SourceStamp,
+    bytes: &[u8],
+    cancel: &AtomicBool,
+) -> Result<bool> {
     check(cancel)?;
     let parent = output.parent().context("Metadata output parent missing")?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    staged.write_all(&bytes)?;
+    for chunk in bytes.chunks(1024 * 1024) {
+        check(cancel)?;
+        staged.write_all(chunk)?;
+    }
     staged.as_file_mut().sync_all()?;
-    crate::atomic_file::check_stable_input(source, &file, &source_stamp)?;
+    crate::atomic_file::check_stable_input(source, file, source_stamp)?;
     check(cancel)?;
     staged.persist_noclobber(output)?;
     Ok(true)

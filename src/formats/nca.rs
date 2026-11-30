@@ -321,9 +321,10 @@ pub(crate) fn derive_xts_section_key(info: &NcaInfo, keys: &KeySet) -> Result<[u
     derive_xts_section_key_impl(info, keys, false)
 }
 
-/// Read-only historical NCA2 has the same rights-free section key slots.
+/// Historical NCA2 has the same rights-free section key slots.
 /// Its filesystem header must already have passed the legacy header digest
-/// checks. Writers continue to require NCA3 via the strict entry point.
+/// checks. Only the authenticated same-size CNMT editor may also reuse this
+/// read key; general archive writers continue to require NCA3.
 pub(crate) fn derive_xts_section_key_for_read(info: &NcaInfo, keys: &KeySet) -> Result<[u8; 32]> {
     derive_xts_section_key_impl(info, keys, true)
 }

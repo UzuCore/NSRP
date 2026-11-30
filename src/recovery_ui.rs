@@ -196,7 +196,7 @@ fn begin_readonly_scan(
     }
     thread::spawn(move || {
         let result = inspect_recovery_root(&root);
-        let _ = egui_runtime::invoke_from_event_loop(move || {
+        let _ = egui_runtime::invoke_from_event_loop(weak.clone(), move || {
             if generation.load(Ordering::SeqCst) != ticket {
                 return;
             }

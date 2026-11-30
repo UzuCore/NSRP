@@ -3,6 +3,7 @@ use language::StandardListViewItem;
 use std::{
     any::Any,
     cell::{Cell, RefCell},
+    collections::HashMap,
     marker::PhantomData,
     path::Path,
     rc::{Rc, Weak as RcWeak},
@@ -125,14 +126,13 @@ impl Image {
 
 type Task = Box<dyn FnOnce() + Send>;
 struct EventBridge {
-    id: u64,
     sender: mpsc::Sender<Task>,
     context: Option<egui::Context>,
 }
-static EVENT_BRIDGE: OnceLock<Mutex<Option<EventBridge>>> = OnceLock::new();
+static EVENT_BRIDGE: OnceLock<Mutex<HashMap<u64, EventBridge>>> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-fn bridge() -> &'static Mutex<Option<EventBridge>> {
-    EVENT_BRIDGE.get_or_init(|| Mutex::new(None))
+fn bridge() -> &'static Mutex<HashMap<u64, EventBridge>> {
+    EVENT_BRIDGE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 thread_local! {
     static CURRENT: RefCell<RcWeak<WindowInner>> = const { RefCell::new(RcWeak::new()) };
@@ -147,10 +147,10 @@ struct WindowInner {
 }
 impl Drop for WindowInner {
     fn drop(&mut self) {
-        let mut slot = bridge().lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_some_and(|x| x.id == self.id) {
-            *slot = None;
-        }
+        bridge()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
 }
 pub struct AppWindow(Rc<WindowInner>);
@@ -166,11 +166,13 @@ impl AppWindow {
             hidden: Cell::new(false),
         });
         CURRENT.with(|current| *current.borrow_mut() = Rc::downgrade(&inner));
-        *bridge().lock().unwrap_or_else(|e| e.into_inner()) = Some(EventBridge {
+        bridge().lock().unwrap_or_else(|e| e.into_inner()).insert(
             id,
-            sender,
-            context: None,
-        });
+            EventBridge {
+                sender,
+                context: None,
+            },
+        );
         Ok(Self(inner))
     }
     pub fn window(&self) -> &Self {
@@ -232,16 +234,21 @@ impl Weak<AppWindow> {
         })
     }
 }
-pub fn invoke_from_event_loop(f: impl FnOnce() + Send + 'static) -> anyhow::Result<()> {
+pub fn invoke_from_event_loop(
+    target: Weak<AppWindow>,
+    f: impl FnOnce() + Send + 'static,
+) -> anyhow::Result<()> {
     let lock = bridge().lock().unwrap_or_else(|e| e.into_inner());
     let event = lock
-        .as_ref()
+        .get(&target.id)
         .ok_or_else(|| anyhow::anyhow!("UI is closed"))?;
     event
         .sender
         .send(Box::new(f))
         .map_err(|_| anyhow::anyhow!("UI is closed"))?;
-    if let Some(ctx) = &event.context {
+    let context = event.context.clone();
+    drop(lock);
+    if let Some(ctx) = context {
         ctx.request_repaint();
     }
     Ok(())
@@ -314,7 +321,7 @@ pub fn run_event_loop() -> anyhow::Result<()> {
         options,
         Box::new(move |cc| {
             let mut lock = bridge().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(event) = lock.as_mut() {
+            if let Some(event) = lock.get_mut(&app.id) {
                 event.context = Some(cc.egui_ctx.clone());
             }
             drop(lock);
@@ -347,6 +354,48 @@ fn window_icon() -> egui::IconData {
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+    #[test]
+    fn stage1680_event_bridge_routes_to_owner_and_rejects_closed_window() -> anyhow::Result<()> {
+        let first = AppWindow::new()?;
+        let first_weak = first.as_weak();
+        let (ready, second_weak) = mpsc::channel();
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || -> anyhow::Result<()> {
+            let second = AppWindow::new()?;
+            ready.send(second.as_weak()).unwrap();
+            receive.recv_timeout(Duration::from_secs(5))?;
+            let task = second
+                .0
+                .receiver
+                .borrow()
+                .recv_timeout(Duration::from_secs(5))?;
+            task();
+            assert_eq!(second.get_status_text(), "second");
+            Ok(())
+        });
+        let second_weak = second_weak.recv_timeout(Duration::from_secs(5))?;
+        let target = first_weak.clone();
+        invoke_from_event_loop(first_weak.clone(), move || {
+            target.upgrade().unwrap().set_status_text("first".into());
+        })?;
+        let target = second_weak.clone();
+        invoke_from_event_loop(second_weak.clone(), move || {
+            target.upgrade().unwrap().set_status_text("second".into());
+        })?;
+        send.send(()).unwrap();
+        let task = first
+            .0
+            .receiver
+            .borrow()
+            .recv_timeout(Duration::from_secs(5))?;
+        task();
+        assert_eq!(first.get_status_text(), "first");
+        worker.join().unwrap()?;
+        assert!(invoke_from_event_loop(second_weak, || panic!("closed target")).is_err());
+        invoke_from_event_loop(first_weak, || {})?;
+        assert!(first.0.receiver.borrow().try_recv().is_ok());
+        Ok(())
+    }
     #[test]
     fn preview_bmp_and_png_are_bounded_and_upload_releases_source_pixels() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;

@@ -2268,6 +2268,174 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "independently generated and extracted Stage1800 geometry fixtures"]
+    fn stage1640_disjoint_partitionfs_reference_matrix() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage1800/qualified_geometry");
+        let keys = KeySet::load(
+            &root.join("../../stage1600/independent/synthetic.keys"),
+            None,
+        )?;
+        let refs = root.join("../../stage334_metadata_edit_reference");
+        let requested = fs::read(refs.join("requested.cnmt"))?;
+        let expected = fs::read(refs.join("expected.cnmt"))?;
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        for block in [64, 4096] {
+            for layout in ["reverse", "gapped"] {
+                for crypto in [1, 2, 3] {
+                    for kind in ["meta", "meta2", "program"] {
+                        let meta = kind.starts_with("meta");
+                        let name = format!("{kind}-{block}-{layout}-{crypto}");
+                        let source = root.join(format!("{name}.nca"));
+                        let original = fs::read(&source)?;
+                        let out = temp.path().join(&name);
+                        assert_eq!(unpack_nca(&source, &out, &keys, &cancel)?.pfs0_files, 2);
+                        let section = if meta { "section0" } else { "exefs" };
+                        let files = if meta {
+                            ["fixture.cnmt", "payload.bin"]
+                        } else {
+                            ["main", "rtld"]
+                        };
+                        for file in files {
+                            assert_eq!(
+                                fs::read(out.join(section).join(file))?,
+                                fs::read(root.join(&name).join(file))?
+                            );
+                        }
+                        let modified = temp.path().join(format!("{name}-edited.nca"));
+                        if meta {
+                            let cnmt = crate::ops::native_meta::read_cnmt_from_nca_bytes(
+                                &original, &keys,
+                            )?;
+                            assert_eq!(cnmt, fs::read(root.join(&name).join("fixture.cnmt"))?);
+                            let unchanged = temp.path().join(format!("{name}-unchanged.nca"));
+                            assert!(crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                                &source, &cnmt, &cnmt, &unchanged, &keys, &cancel
+                            )?);
+                            assert_eq!(fs::read(&unchanged)?, original);
+                            let wrong = temp.path().join(format!("{name}-wrong.nca"));
+                            let mut wrong_cnmt = cnmt.clone();
+                            wrong_cnmt[0] ^= 1;
+                            assert!(
+                                crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                                    &source,
+                                    &wrong_cnmt,
+                                    &wrong_cnmt,
+                                    &wrong,
+                                    &keys,
+                                    &cancel
+                                )
+                                .is_err()
+                            );
+                            assert!(!wrong.exists());
+                            assert!(crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                                &source, &cnmt, &requested, &modified, &keys, &cancel
+                            )?);
+                            assert_eq!(
+                                crate::ops::native_meta::read_cnmt_from_nca_bytes(
+                                    &fs::read(&modified)?,
+                                    &keys
+                                )?,
+                                expected
+                            );
+                            assert!(
+                                crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                                    &source, &cnmt, &requested, &unchanged, &keys, &cancel
+                                )
+                                .is_err()
+                            );
+                            assert_eq!(fs::read(&unchanged)?, original);
+                            let cancelled = temp.path().join(format!("{name}-cancelled.nca"));
+                            assert!(
+                                crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                                    &source,
+                                    &cnmt,
+                                    &requested,
+                                    &cancelled,
+                                    &keys,
+                                    &AtomicBool::new(true)
+                                )
+                                .is_err()
+                            );
+                            assert!(!cancelled.exists());
+                        } else {
+                            let selected = temp.path().join(format!("{name}-selected"));
+                            assert_eq!(
+                                unpack_nca_selected(
+                                    &source, &selected, &keys, &cancel, false, true
+                                )?
+                                .pfs0_files,
+                                2
+                            );
+                            for file in files {
+                                assert_eq!(
+                                    fs::read(selected.join("exefs").join(file))?,
+                                    fs::read(root.join(&name).join(file))?
+                                );
+                            }
+                            fs::write(
+                                selected.join("exefs/main"),
+                                b"Stage1640 modified executable fixture",
+                            )?;
+                            crate::ops::native_nca_builder::repack_nca(
+                                &source,
+                                None,
+                                Some(&selected.join("exefs")),
+                                &modified,
+                                &keys,
+                                &cancel,
+                            )?;
+                        }
+                        let edited_out = temp.path().join(format!("{name}-edited"));
+                        assert_eq!(
+                            unpack_nca(&modified, &edited_out, &keys, &cancel)?.pfs0_files,
+                            2
+                        );
+                        let edited_section = if meta { "section0" } else { "exefs" };
+                        assert_eq!(
+                            fs::read(edited_out.join(edited_section).join(files[1]))?,
+                            fs::read(root.join(&name).join(files[1]))?
+                        );
+                        assert_eq!(
+                            fs::read(edited_out.join(edited_section).join(files[0]))?,
+                            if meta {
+                                expected.clone()
+                            } else {
+                                b"Stage1640 modified executable fixture".to_vec()
+                            }
+                        );
+                        if let Some(destination) = std::env::var_os("NSRP_STAGE1640_EDIT_OUTPUT") {
+                            let dst = PathBuf::from(destination).join(format!("{name}-edited.nca"));
+                            ensure!(!dst.exists(), "refusing to overwrite QA output");
+                            fs::copy(&modified, dst)?;
+                        }
+                        let info = read_extraction_header(&original, &keys)?;
+                        let section = &info.sections[0];
+                        let fs_header = &info.decrypted_header[0x400..0x600];
+                        let mut bad = original.clone();
+                        bad[(section.offset + read_u64(fs_header, 0x40)?) as usize] ^= 1;
+                        let badpath = temp.path().join(format!("{name}-bad.nca"));
+                        fs::write(&badpath, bad)?;
+                        let error = unpack_nca(
+                            &badpath,
+                            &temp.path().join(format!("{name}-bad")),
+                            &keys,
+                            &cancel,
+                        )
+                        .unwrap_err();
+                        assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+                        assert_eq!(fs::read(&source)?, original);
+                        println!(
+                            "STAGE1640 {name} exact=true rebuilt=true corruption_rejected=true"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "independent Stage1600 LibHac fixtures"]
     fn stage1540_extended_partitionfs_reference_matrix() -> Result<()> {
         let root = std::env::current_dir()?.join("_qa/stage1600/independent");

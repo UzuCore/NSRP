@@ -417,7 +417,7 @@ fn wire_operation_actions(
                 busy_thread.store(false, Ordering::SeqCst);
                 cancel_thread.store(false, Ordering::Relaxed);
                 let weak_finish = weak_thread.clone();
-                let _ = egui_runtime::invoke_from_event_loop(move || {
+                let _ = egui_runtime::invoke_from_event_loop(weak_finish.clone(), move || {
                     if let Some(ui) = weak_finish.upgrade() {
                         ui.set_busy(false);
                         ui.set_stop_requested(false);
@@ -927,7 +927,7 @@ fn wire_patch_analyzer(window: &AppWindow, paths: AppPaths) {
                     &mut sink,
                 )
             })();
-            let _ = egui_runtime::invoke_from_event_loop(move || {
+            let _ = egui_runtime::invoke_from_event_loop(weak_thread.clone(), move || {
                 let Some(ui) = weak_thread.upgrade() else {
                     return;
                 };
@@ -1137,7 +1137,7 @@ fn wire_extract_analyzer(window: &AppWindow, paths: AppPaths) {
                     &paths.key("prod.keys"),
                 )
             })();
-            let _ = egui_runtime::invoke_from_event_loop(move || {
+            let _ = egui_runtime::invoke_from_event_loop(weak_thread.clone(), move || {
                 let Some(ui) = weak_thread.upgrade() else {
                     return;
                 };
@@ -1334,7 +1334,7 @@ fn wire_analyze_package(window: &AppWindow, paths: AppPaths) {
             })();
             let cancelled = cancel_thread.load(Ordering::Relaxed);
             analyzing_thread.store(false, Ordering::SeqCst);
-            let _ = egui_runtime::invoke_from_event_loop(move || {
+            let _ = egui_runtime::invoke_from_event_loop(weak_thread.clone(), move || {
                 let Some(ui) = weak_thread.upgrade() else {
                     return;
                 };
@@ -1519,7 +1519,7 @@ fn wire_title_analyzer(window: &AppWindow, paths: AppPaths) {
             })();
             analyzing_thread.store(false, Ordering::SeqCst);
             let weak_done = weak_thread.clone();
-            let _ = egui_runtime::invoke_from_event_loop(move || {
+            let _ = egui_runtime::invoke_from_event_loop(weak_done.clone(), move || {
                 if let Some(ui) = weak_done.upgrade() {
                     ui.set_title_analyzing(false);
                     match result {
@@ -2245,7 +2245,7 @@ fn set_progress(weak: &egui_runtime::Weak<AppWindow>, value: f32) {
         return;
     }
     let weak = weak.clone();
-    let _ = egui_runtime::invoke_from_event_loop(move || {
+    let _ = egui_runtime::invoke_from_event_loop(weak.clone(), move || {
         if let Some(ui) = weak.upgrade() {
             ui.set_progress(value);
         }
@@ -2255,7 +2255,7 @@ fn set_progress(weak: &egui_runtime::Weak<AppWindow>, value: f32) {
 fn set_status(weak: &egui_runtime::Weak<AppWindow>, text: &str) {
     let weak = weak.clone();
     let text = text.to_owned();
-    let _ = egui_runtime::invoke_from_event_loop(move || {
+    let _ = egui_runtime::invoke_from_event_loop(weak.clone(), move || {
         if let Some(ui) = weak.upgrade() {
             ui.set_status_text(text.into());
         }
@@ -2264,7 +2264,7 @@ fn set_status(weak: &egui_runtime::Weak<AppWindow>, text: &str) {
 
 fn append_log(weak: &egui_runtime::Weak<AppWindow>, line: String) {
     let weak = weak.clone();
-    let _ = egui_runtime::invoke_from_event_loop(move || {
+    let _ = egui_runtime::invoke_from_event_loop(weak.clone(), move || {
         if let Some(ui) = weak.upgrade() {
             append_log_direct(&ui, &line);
         }

@@ -1402,7 +1402,7 @@ mod tests {
         let weak = app.as_weak();
         std::thread::spawn(move || {
             assert!(weak.upgrade().is_none());
-            invoke_from_event_loop(move || {
+            invoke_from_event_loop(weak.clone(), move || {
                 if let Some(ui) = weak.upgrade() {
                     ui.set_status_text("worker-complete".into());
                 }
