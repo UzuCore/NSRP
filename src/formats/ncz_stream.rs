@@ -617,8 +617,17 @@ fn crypt_sections_in_place(
     absolute_offset: u64,
     sections: &[NczSection],
 ) -> Result<()> {
-    let chunk_end = absolute_offset + chunk.len() as u64;
-    for section in sections {
+    let chunk_end = absolute_offset
+        .checked_add(chunk.len() as u64)
+        .context("NCZ chunk extent overflow")?;
+    // The parsed table is sorted, nonoverlapping, and bounded by
+    // validated_ncz_body_size. Skip unrelated sections logarithmically.
+    let first =
+        sections.partition_point(|section| section.offset + section.size <= absolute_offset);
+    for section in &sections[first..] {
+        if section.offset >= chunk_end {
+            break;
+        }
         let section_end = section.offset + section.size;
         let start = absolute_offset.max(section.offset);
         let end = chunk_end.min(section_end);
@@ -730,12 +739,20 @@ pub(crate) fn recover_legacy_counter_with_hash_headers<R: Read + Seek>(
             })
             .collect::<Vec<_>>();
         let mut at = 0u64;
-        let transform = |bytes: &mut [u8], at: u64| -> Result<()> {
-            let end = at + bytes.len() as u64;
-            for s in &affected {
+        let transform = |bytes: &mut [u8], at: u64| -> Result<bool> {
+            let end = at
+                .checked_add(bytes.len() as u64)
+                .context("NCZ recovery chunk overflow")?;
+            let first = affected.partition_point(|s| s.offset + s.size <= at);
+            let mut changed = false;
+            for s in &affected[first..] {
+                if s.offset >= end {
+                    break;
+                }
                 let from = at.max(s.offset);
                 let to = end.min(s.offset + s.size);
                 if from < to {
+                    changed = true;
                     let part = &mut bytes[(from - at) as usize..(to - at) as usize];
                     crate::crypto::nca_ctr_xcrypt_range(
                         part,
@@ -751,7 +768,7 @@ pub(crate) fn recover_legacy_counter_with_hash_headers<R: Read + Seek>(
                     )?;
                 }
             }
-            Ok(())
+            Ok(changed)
         };
         // First pass never writes. A wrong digest cannot choose a legacy
         // variant or damage the standard reconstruction.
@@ -786,12 +803,9 @@ pub(crate) fn recover_legacy_counter_with_hash_headers<R: Read + Seek>(
             let absolute = stage_base + at;
             stage.seek(SeekFrom::Start(absolute))?;
             stage.read_exact(&mut buffer[..count])?;
-            transform(&mut buffer[..count], at)?;
+            let changed = transform(&mut buffer[..count], at)?;
             written_digest.update(&buffer[..count]);
-            if affected
-                .iter()
-                .any(|s| at < s.offset + s.size && s.offset < at + count as u64)
-            {
+            if changed {
                 stage.seek(SeekFrom::Start(absolute))?;
                 stage.write_all(&buffer[..count])?;
             }
@@ -1189,6 +1203,56 @@ mod stage14_tests {
         let expected: [u8; 32] = Sha256::digest(&body).into();
         ensure!(digest == expected);
         Ok((nca, compressed.into_inner()))
+    }
+
+    #[test]
+    fn stage4388_indexed_ncz_crypto_spans_match_linear_reference() -> Result<()> {
+        let first = NCZ_HEADER_SIZE as u64;
+        let sections: Vec<_> = (0..4096u64)
+            .map(|i| NczSection {
+                offset: first + i * 67,
+                size: 51,
+                crypto_type: if i % 3 == 0 { ENC_NONE } else { ENC_AES_CTR },
+                crypto_key: [i as u8; 16],
+                crypto_counter: [(i >> 4) as u8; 16],
+            })
+            .collect();
+        let size = validated_ncz_body_size(&sections)?;
+        let starts = [
+            first - 9,
+            first,
+            first + 49,
+            first + 52,
+            first + 67,
+            first + 2047 * 67 + 17,
+            first + 4095 * 67,
+            first + size,
+            first + size + 1,
+        ];
+        for at in starts {
+            for len in [0usize, 1, 17, 257, 8192] {
+                let mut indexed = vec![0x6a; len];
+                let mut linear = indexed.clone();
+                for section in &sections {
+                    let from = at.max(section.offset);
+                    let to = (at + len as u64).min(section.offset + section.size);
+                    if from < to && section.crypto_type != ENC_NONE {
+                        crate::crypto::nca_ctr_xcrypt_range(
+                            &mut linear[(from - at) as usize..(to - at) as usize],
+                            &section.crypto_key,
+                            &section.crypto_counter,
+                            from,
+                        )?;
+                    }
+                }
+                crypt_sections_in_place(&mut indexed, at, &sections)?;
+                assert_eq!(indexed, linear);
+                crypt_sections_in_place(&mut indexed, at, &sections)?;
+                assert!(indexed.iter().all(|b| *b == 0x6a));
+            }
+        }
+        assert!(crypt_sections_in_place(&mut [0; 2], u64::MAX, &sections).is_err());
+        Ok(())
     }
 
     #[test]

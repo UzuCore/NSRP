@@ -15,6 +15,8 @@ use std::{
     fs::{File, OpenOptions},
     io::{BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 pub const NCA_XTS_HEADER_SIZE: usize = 0xC00;
@@ -427,37 +429,87 @@ pub fn restore_legacy_rights_header_region_if_key_available(
     expected_hash: &[u8; 32],
     keys: &KeySet,
 ) -> Result<bool> {
+    restore_legacy_rights_header_region_cancelable(
+        path,
+        offset,
+        size,
+        title_id,
+        expected_hash,
+        keys,
+        &AtomicBool::new(false),
+    )
+}
+
+/// Packaging paths can cancel even while hashing a multi-GiB candidate.
+pub(crate) fn restore_legacy_rights_header_region_cancelable(
+    path: &Path,
+    offset: u64,
+    size: u64,
+    title_id: &str,
+    expected_hash: &[u8; 32],
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     if size < NCA_XTS_HEADER_SIZE as u64 {
         return Ok(false);
     }
-
-    let mut reader = BufReader::with_capacity(8 * 1024 * 1024, File::open(path)?);
+    let mut reader = BufReader::with_capacity(1024 * 1024, File::open(path)?);
+    ensure!(
+        offset
+            .checked_add(size)
+            .is_some_and(|end| end <= reader.get_ref().metadata().map(|m| m.len()).unwrap_or(0)),
+        "Historical NCA region outside input"
+    );
     reader.seek(SeekFrom::Start(offset))?;
     let mut encrypted_header = vec![0u8; NCA_XTS_HEADER_SIZE];
     reader.read_exact(&mut encrypted_header)?;
     let info = decrypt_header(&encrypted_header, keys)?;
-
     if info.rights_id.iter().any(|&byte| byte != 0) {
         return Ok(false);
     }
-    if hash_region_with_header(&mut reader, offset, size, &encrypted_header)? == *expected_hash {
+
+    // With no matching title key there is nothing we may write. Avoid
+    // hashing an arbitrarily large rights-free body merely to return false.
+    let candidates = legacy_retail_header_candidates(&info, title_id, keys, true)?;
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+    let mut scratch = vec![0u8; 1024 * 1024];
+    if match_hash_headers(
+        &mut reader,
+        offset,
+        size,
+        std::slice::from_ref(&encrypted_header),
+        expected_hash,
+        cancel,
+        &mut scratch,
+    )?
+    .is_some()
+    {
         return Ok(false);
     }
 
-    // Unsafe no-title-key restoration has intentionally been removed from
-    // the shared API so future packaging paths cannot reintroduce it.
-    for candidate in legacy_retail_header_candidates(&info, title_id, keys, true)? {
-        if hash_region_with_header(&mut reader, offset, size, &candidate)? != *expected_hash {
-            continue;
-        }
-
-        let mut file = OpenOptions::new().write(true).open(path)?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(&candidate)?;
-        file.flush()?;
-        return Ok(true);
-    }
-    Ok(false)
+    // All permitted historical candidates share the same body. Read it
+    // once rather than seeking back and reading the entire NCA per header.
+    let Some(index) = match_hash_headers(
+        &mut reader,
+        offset,
+        size,
+        &candidates,
+        expected_hash,
+        cancel,
+        &mut scratch,
+    )?
+    else {
+        return Ok(false);
+    };
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(&candidates[index])?;
+    file.flush()?;
+    Ok(true)
 }
 
 /// Authenticate a previously ticketless NCZ/NCA without changing its
@@ -501,41 +553,24 @@ pub(crate) fn validate_legacy_ticketless_nca_reader_for_hash<R: Read + Seek>(
     keys: &KeySet,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<bool> {
-    use std::sync::atomic::Ordering;
-    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     let position = reader.stream_position()?;
     let result = (|| -> Result<bool> {
         let candidates = legacy_hash_headers(reader, offset, size, title_id, keys)?;
         if candidates.is_empty() {
             return Ok(false);
         }
-        let mut hashes = candidates
-            .iter()
-            .map(|candidate| {
-                let mut hasher = Sha256::new();
-                hasher.update(candidate);
-                hasher
-            })
-            .collect::<Vec<_>>();
-        reader.seek(SeekFrom::Start(
-            offset
-                .checked_add(NCA_XTS_HEADER_SIZE as u64)
-                .context("NCA offset overflow")?,
-        ))?;
-        let mut remaining = size - NCA_XTS_HEADER_SIZE as u64;
-        let mut buf = vec![0u8; 1024 * 1024];
-        while remaining > 0 {
-            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-            let count = remaining.min(buf.len() as u64) as usize;
-            reader.read_exact(&mut buf[..count])?;
-            for hasher in &mut hashes {
-                hasher.update(&buf[..count]);
-            }
-            remaining -= count as u64;
-        }
-        Ok(hashes
-            .into_iter()
-            .any(|h| h.finalize().as_slice() == expected_hash))
+        let mut scratch = vec![0u8; 1024 * 1024];
+        Ok(match_hash_headers(
+            reader,
+            offset,
+            size,
+            &candidates,
+            expected_hash,
+            cancel,
+            &mut scratch,
+        )?
+        .is_some())
     })();
     reader.seek(SeekFrom::Start(position))?;
     result
@@ -599,27 +634,74 @@ fn legacy_retail_header_candidates(
     Ok(candidates)
 }
 
-fn hash_region_with_header(
-    reader: &mut BufReader<File>,
+/// Hash one immutable body against multiple exact candidate headers.
+/// Callers own the reader cursor; public wrappers restore it if required.
+pub(crate) fn match_hash_headers<R: Read + Seek>(
+    reader: &mut R,
     offset: u64,
     size: u64,
-    header: &[u8],
-) -> Result<[u8; 32]> {
-    if header.len() < NCA_XTS_HEADER_SIZE {
-        bail!("NCA header hash input is too short");
+    headers: &[Vec<u8>],
+    expected: &[u8; 32],
+    cancel: &AtomicBool,
+    scratch: &mut [u8],
+) -> Result<Option<usize>> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    if headers.is_empty() {
+        return Ok(None);
     }
-    let mut hash = Sha256::new();
-    hash.update(&header[..NCA_XTS_HEADER_SIZE]);
+    ensure!(
+        size >= NCA_XTS_HEADER_SIZE as u64 && offset.checked_add(size).is_some(),
+        "Invalid NCA hash extent"
+    );
+    ensure!(
+        !scratch.is_empty() && headers.iter().all(|h| h.len() == NCA_XTS_HEADER_SIZE),
+        "Invalid candidate header or scratch size"
+    );
+    let mut hashes = headers
+        .iter()
+        .map(|header| {
+            let mut h = Sha256::new();
+            h.update(header);
+            h
+        })
+        .collect::<Vec<_>>();
     reader.seek(SeekFrom::Start(offset + NCA_XTS_HEADER_SIZE as u64))?;
     let mut left = size - NCA_XTS_HEADER_SIZE as u64;
-    let mut buffer = vec![0u8; 8 * 1024 * 1024];
-    while left > 0 {
-        let take = left.min(buffer.len() as u64) as usize;
-        reader.read_exact(&mut buffer[..take])?;
-        hash.update(&buffer[..take]);
-        left -= take as u64;
+    let trace = std::env::var_os("NSRP_STAGE14_PROFILE").is_some();
+    let mut read_time = Duration::ZERO;
+    let mut hash_time = Duration::ZERO;
+    while left != 0 {
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        let n = left.min(scratch.len() as u64) as usize;
+        let started = trace.then(Instant::now);
+        reader.read_exact(&mut scratch[..n])?;
+        if let Some(started) = started {
+            read_time += started.elapsed();
+        }
+        let started = trace.then(Instant::now);
+        for hash in &mut hashes {
+            hash.update(&scratch[..n]);
+        }
+        if let Some(started) = started {
+            hash_time += started.elapsed();
+        }
+        left -= n as u64;
     }
-    Ok(hash.finalize().into())
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let matched = hashes
+        .into_iter()
+        .position(|h| h.finalize().as_slice() == expected);
+    if trace {
+        eprintln!(
+            "STAGE4358_HEADER_HASH_PROFILE bytes={} candidates={} read_ms={} hash_ms={} matched={}",
+            size - NCA_XTS_HEADER_SIZE as u64,
+            headers.len(),
+            read_time.as_millis(),
+            hash_time.as_millis(),
+            matched.is_some()
+        );
+    }
+    Ok(matched)
 }
 
 pub fn make_ncz_plan(nca_head_4000: &[u8], nca_size: u64, keys: &KeySet) -> Result<NczPlan> {
@@ -974,6 +1056,19 @@ mod tests {
         with_title_key
             .title
             .insert(title_id.to_ascii_uppercase(), vec![0x77; 16]);
+        assert!(
+            restore_legacy_rights_header_region_cancelable(
+                &target,
+                0,
+                NCA_XTS_HEADER_SIZE as u64,
+                title_id,
+                &expected_hash,
+                &with_title_key,
+                &AtomicBool::new(true),
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&target)?, ticketless_header);
         assert!(restore_legacy_rights_header_region_if_key_available(
             &target,
             0,
@@ -983,6 +1078,137 @@ mod tests {
             &with_title_key,
         )?);
         assert_eq!(std::fs::read(target)?, retail_header);
+        Ok(())
+    }
+
+    #[test]
+    fn stage4358_candidate_hashes_share_one_body_read_and_observe_cancellation() -> Result<()> {
+        use std::io::Cursor;
+        struct Counted<'a> {
+            inner: Cursor<Vec<u8>>,
+            read: usize,
+            stop: Option<&'a AtomicBool>,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(bytes)?;
+                self.read += n;
+                if let Some(stop) = self.stop {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        impl Seek for Counted<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        let offset = 37;
+        let size = NCA_XTS_HEADER_SIZE + 64 * 1024 + 17;
+        let body: Vec<u8> = (0..size - NCA_XTS_HEADER_SIZE)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut source = vec![0xa5; offset + NCA_XTS_HEADER_SIZE];
+        source.extend_from_slice(&body);
+        source.extend_from_slice(b"outside member");
+        let headers = vec![
+            vec![0x31; NCA_XTS_HEADER_SIZE],
+            vec![0x53; NCA_XTS_HEADER_SIZE],
+        ];
+        let mut wanted = Sha256::new();
+        wanted.update(&headers[1]);
+        wanted.update(&body);
+        let wanted: [u8; 32] = wanted.finalize().into();
+        let cancel = AtomicBool::new(false);
+        let mut reader = Counted {
+            inner: Cursor::new(source.clone()),
+            read: 0,
+            stop: None,
+        };
+        let mut scratch = vec![0; 4097];
+        assert_eq!(
+            match_hash_headers(
+                &mut reader,
+                offset as u64,
+                size as u64,
+                &headers,
+                &wanted,
+                &cancel,
+                &mut scratch
+            )?,
+            Some(1)
+        );
+        assert_eq!(reader.read, body.len());
+        reader.read = 0;
+        assert_eq!(
+            match_hash_headers(
+                &mut reader,
+                offset as u64,
+                size as u64,
+                &headers,
+                &[0x19; 32],
+                &cancel,
+                &mut scratch
+            )?,
+            None
+        );
+        assert_eq!(reader.read, body.len());
+        reader.read = 0;
+        assert_eq!(
+            match_hash_headers(
+                &mut reader,
+                offset as u64,
+                size as u64,
+                &[],
+                &wanted,
+                &cancel,
+                &mut scratch
+            )?,
+            None
+        );
+        assert_eq!(reader.read, 0);
+        reader.stop = Some(&cancel);
+        assert!(
+            match_hash_headers(
+                &mut reader,
+                offset as u64,
+                size as u64,
+                &headers,
+                &wanted,
+                &cancel,
+                &mut scratch
+            )
+            .is_err()
+        );
+        assert!(reader.read < body.len());
+        assert_eq!(reader.inner.get_ref(), &source);
+        cancel.store(false, Ordering::Relaxed);
+        reader.stop = None;
+        assert!(
+            match_hash_headers(
+                &mut reader,
+                offset as u64,
+                size as u64 + 1000,
+                &headers,
+                &wanted,
+                &cancel,
+                &mut scratch
+            )
+            .is_err()
+        );
+        assert!(
+            match_hash_headers(
+                &mut reader,
+                u64::MAX,
+                size as u64,
+                &headers,
+                &wanted,
+                &cancel,
+                &mut scratch
+            )
+            .is_err()
+        );
         Ok(())
     }
 

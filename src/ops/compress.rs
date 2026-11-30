@@ -538,15 +538,15 @@ fn repair_legacy_container_headers_policy(
                 // Never introduce a retail Rights ID without an available
                 // title key, including the ordinary NSZ/XCZ decompressor
                 // path. This must be consistent with split and merge.
-                let restored =
-                    crate::formats::nca::restore_legacy_rights_header_region_if_key_available(
-                        output,
-                        entry.offset,
-                        entry.size,
-                        &cnmt.title_id,
-                        &content.hash,
-                        &package_keys,
-                    )?;
+                let restored = crate::formats::nca::restore_legacy_rights_header_region_cancelable(
+                    output,
+                    entry.offset,
+                    entry.size,
+                    &cnmt.title_id,
+                    &content.hash,
+                    &package_keys,
+                    cancel,
+                )?;
                 if restored {
                     repaired += 1;
                     log(format!("레거시 NCZ rights 헤더 복원: {name}"));

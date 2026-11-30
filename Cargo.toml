@@ -27,13 +27,18 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-# Only the hot AES/CTR data path is optimized for throughput. The rest of
+# Keep the hot cryptographic paths optimized for throughput. The rest of
 # the compact GUI/extraction binary keeps the existing size-first profile.
 [profile.release.package.aes]
 opt-level = 3
 [profile.release.package.ctr]
 opt-level = 3
 [profile.release.package.cipher]
+opt-level = 3
+# CNMT, IVFC, publication and historical-header verification hash entire
+# multi-GiB NCAs. Size optimization inhibits the SHA-NI hot loop even on
+# CPUs that support it. Keep the same implementation and runtime dispatch.
+[profile.release.package."sha2:0.10.9"]
 opt-level = 3
 
 # The virtual BKTR mapper, RomFS walker and streaming NCZ/NCA codecs live in

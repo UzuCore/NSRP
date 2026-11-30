@@ -184,13 +184,14 @@ pub fn split_package(
             if let SplitSource::Staged(path) = &member.source {
                 if package_keys.title.is_empty() {
                     preserved_ticketless_ncz += 1;
-                } else if crate::formats::nca::restore_legacy_rights_header_region_if_key_available(
+                } else if crate::formats::nca::restore_legacy_rights_header_region_cancelable(
                     path,
                     0,
                     member.size,
                     &info.title_id,
                     &content.hash,
                     &package_keys,
+                    cancel,
                 )? {
                     log(format!(
                         "Historical NCZ header restored using package ticket: {wanted}"

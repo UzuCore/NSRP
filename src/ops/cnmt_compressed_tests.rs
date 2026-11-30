@@ -23,13 +23,20 @@ use std::{
 fn large_nca_snapshot(
     paths: &[PathBuf],
 ) -> Result<std::collections::BTreeMap<String, (u64, [u8; 32])>> {
+    large_member_snapshot(paths, true)
+}
+
+fn large_member_snapshot(
+    paths: &[PathBuf],
+    nca_only: bool,
+) -> Result<std::collections::BTreeMap<String, (u64, [u8; 32])>> {
     let mut records = std::collections::BTreeMap::new();
     let mut buffer = vec![0; 4 * 1024 * 1024];
     for path in paths {
         let mut reader = File::open(path)?;
         for entry in crate::ops::container::list_entries(path, true)? {
             let name = entry.name.to_ascii_lowercase();
-            if !name.ends_with(".nca") {
+            if nca_only && !name.ends_with(".nca") {
                 continue;
             }
             reader.seek(std::io::SeekFrom::Start(entry.offset))?;
@@ -47,8 +54,135 @@ fn large_nca_snapshot(
             }
         }
     }
-    ensure!(!records.is_empty(), "No raw NCA to compare");
+    ensure!(!records.is_empty(), "No package member to compare");
     Ok(records)
+}
+
+#[test]
+#[ignore = "maximum-size user-authorized NSP; requires isolated QA volume and keys"]
+fn stage4470_real_max_nsp_nsz_roundtrip() -> Result<()> {
+    use crate::ops::compress::{CompressOptions, compress_nsp, decompress_nsz_repaired};
+    let path = |key: &str| -> Result<PathBuf> {
+        Ok(PathBuf::from(
+            std::env::var_os(key).context("Missing isolated QA argument")?,
+        ))
+    };
+    let input = path("NSRP_STAGE4280_INPUT")?;
+    let prod = path("NSRP_STAGE4280_KEYS")?;
+    let root = path("NSRP_STAGE4280_OUTPUT")?;
+    ensure!(
+        !root.exists(),
+        "Refusing to overwrite previous QA workspace"
+    );
+    let guard = crate::atomic_file::open_stable_input(&input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+    ensure!(
+        stamp.length > 10 * (1u64 << 30),
+        "Maximum real input must exceed 10 GiB"
+    );
+    fs::create_dir_all(&root)?;
+    let cancel = AtomicBool::new(false);
+    let expected = large_member_snapshot(std::slice::from_ref(&input), false)?;
+    let largest = expected
+        .iter()
+        .filter(|(name, _)| name.ends_with(".nca"))
+        .max_by_key(|(_, (size, _))| *size)
+        .context("Missing raw NCA")?;
+    ensure!(
+        largest.1.0 > 4 * (1u64 << 30),
+        "Largest NCA must exceed 4 GiB"
+    );
+    println!(
+        "MAX_ROUNDTRIP input_bytes={} members={} largest_nca_bytes={}",
+        stamp.length,
+        expected.len(),
+        largest.1.0
+    );
+    let mut keys = KeySet::load_with_local_title_keys(&prod)?;
+    let modes: &[bool] = if std::env::var_os("NSRP_STAGE4470_BOTH_MODES").is_some() {
+        &[true, false]
+    } else {
+        &[true]
+    };
+    for &block_mode in modes {
+        let label = if block_mode { "block" } else { "stream" };
+        let nsz = root.join(format!("max_{label}.nsz"));
+        let nsp = root.join(format!("max_{label}.nsp"));
+        let options = CompressOptions {
+            level: 1,
+            threads: 4,
+            block_mode,
+            long_mode: false,
+        };
+        let mut last = 0;
+        let mut log = |line: String| println!("MAX_WORKFLOW {line}");
+        let start = std::time::Instant::now();
+        let stats = compress_nsp(
+            &input,
+            &nsz,
+            &mut keys,
+            &options,
+            &cancel,
+            &mut |p| {
+                let progress = (p.clamp(0.0, 1.0) * 100.0) as u32;
+                if progress >= last + 10 {
+                    last = progress;
+                    println!("MAX_PROGRESS encode {label} {progress}%");
+                }
+            },
+            &mut log,
+        )?;
+        let encoded_ms = start.elapsed().as_millis();
+        let encoded_name = format!("{}.ncz", largest.0.trim_end_matches(".nca"));
+        let entries = crate::ops::container::list_entries(&nsz, true)?;
+        let encoded = entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(&encoded_name))
+            .context("Largest real NCA was NOT compressed")?;
+        ensure!(
+            stats.ncz_count > 0 && encoded.size > 0,
+            "No actual largest-member encoding"
+        );
+        println!(
+            "MAX_ENCODE mode={label} bytes={} largest_encoded_bytes={} ncz={} ms={encoded_ms}",
+            stats.output_size, encoded.size, stats.ncz_count
+        );
+        let start = std::time::Instant::now();
+        last = 0;
+        decompress_nsz_repaired(
+            &nsz,
+            &nsp,
+            &root.join("nonexistent-helper"),
+            &prod,
+            &cancel,
+            &mut |p| {
+                let progress = (p.clamp(0.0, 1.0) * 100.0) as u32;
+                if progress >= last + 10 {
+                    last = progress;
+                    println!("MAX_PROGRESS decode {label} {progress}%");
+                }
+            },
+            &mut log,
+        )?;
+        let decoded_ms = start.elapsed().as_millis();
+        assert_eq!(
+            expected,
+            large_member_snapshot(std::slice::from_ref(&nsp), false)?,
+            "Complete PFS0 member map differs from original"
+        );
+        println!(
+            "STAGE4470_MAX_ROUNDTRIP mode={label} input_bytes={} compressed_bytes={} restored_bytes={} members={} largest_nca_bytes={} encode_ms={encoded_ms} decode_ms={decoded_ms} exact=true",
+            stamp.length,
+            stats.output_size,
+            fs::metadata(&nsp)?.len(),
+            expected.len(),
+            largest.1.0
+        );
+        fs::remove_file(nsz)?;
+        fs::remove_file(nsp)?;
+    }
+    crate::atomic_file::check_stable_input(&input, &guard, &stamp)?;
+    Ok(())
 }
 
 #[test]

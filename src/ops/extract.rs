@@ -633,13 +633,14 @@ pub fn extract(
                     && let (Some(title_id), Some(keys)) =
                         (record.title_id.as_deref(), repair_keys.as_ref())
                     && !keys.title.is_empty()
-                    && crate::formats::nca::restore_legacy_rights_header_region_if_key_available(
+                    && crate::formats::nca::restore_legacy_rights_header_region_cancelable(
                         staged.path(),
                         0,
                         decoded,
                         title_id,
                         &record.hash,
                         keys,
+                        cancel,
                     )?
                 {
                     log(format!(
@@ -790,13 +791,14 @@ pub fn extract(
                 )
                 && let Some(title_id) = record.title_id.as_deref()
                 && !keys.title.is_empty()
-                && crate::formats::nca::restore_legacy_rights_header_region_if_key_available(
+                && crate::formats::nca::restore_legacy_rights_header_region_cancelable(
                     &output_path,
                     0,
                     fs::metadata(&output_path)?.len(),
                     title_id,
                     &record.hash,
                     keys,
+                    cancel,
                 )?
             {
                 log(format!("레거시 NCZ rights 헤더 복원: {output_name}"));

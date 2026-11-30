@@ -4,7 +4,9 @@
 //! performed: no counter guessing or header changes.
 use crate::{
     formats::{
-        nca::{legacy_hash_headers, validate_legacy_ticketless_nca_reader_for_hash},
+        nca::{
+            legacy_hash_headers, match_hash_headers, validate_legacy_ticketless_nca_reader_for_hash,
+        },
         ncz_stream::{
             recover_legacy_counter_with_hash_headers, recover_legacy_counter_with_verified_hash,
         },
@@ -346,41 +348,63 @@ pub(crate) fn verify_decoded_ncz<R: Read + Seek>(
     );
     let position = stage.stream_position()?;
     let result = (|| -> Result<NczVerification> {
+        use std::time::{Duration, Instant};
+        let trace = std::env::var_os("NSRP_STAGE14_PROFILE").is_some();
         stage.seek(SeekFrom::Start(start))?;
         let mut hash = Sha256::new();
         let mut buf = vec![0u8; 1024 * 1024];
+        let (mut read_time, mut hash_time) = (Duration::ZERO, Duration::ZERO);
         let mut left = size;
         while left > 0 {
             ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
             let count = left.min(buf.len() as u64) as usize;
+            let started = trace.then(Instant::now);
             stage.read_exact(&mut buf[..count])?;
+            if let Some(started) = started {
+                read_time += started.elapsed();
+            }
+            let started = trace.then(Instant::now);
             hash.update(&buf[..count]);
+            if let Some(started) = started {
+                hash_time += started.elapsed();
+            }
             left -= count as u64;
         }
-        if hash.finalize().as_slice() == expected.hash {
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        let exact = hash.finalize().as_slice() == expected.hash;
+        if trace {
+            eprintln!(
+                "STAGE4358_NCZ_EXACT_HASH_PROFILE bytes={size} read_ms={} hash_ms={} exact={exact}",
+                read_time.as_millis(),
+                hash_time.as_millis()
+            );
+        }
+        if exact {
             return Ok(NczVerification::Exact);
         }
-        // Historical header comparison is read-only. Missing keys or an
-        // unfamiliar header are not grounds to accept a mismatching hash.
+        // Derive historical headers once; reuse the exact-pass scratch and
+        // retain those same candidates for the hash-gated counter fallback.
         let mut headers = Vec::new();
         if let (Some(keys), Some(title_id)) = (keys, expected.title_id.as_deref())
             && keys.prod_key("header_key").is_some()
         {
-            if validate_legacy_ticketless_nca_reader_for_hash(
+            headers = legacy_hash_headers(stage, start, size, title_id, keys).unwrap_or_default();
+            if match_hash_headers(
                 stage,
                 start,
                 size,
-                title_id,
+                &headers,
                 &expected.hash,
-                keys,
                 cancel,
+                &mut buf,
             )
-            .unwrap_or(false)
+            .unwrap_or(None)
+            .is_some()
             {
+                ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
                 return Ok(NczVerification::HistoricalHeader);
             }
             ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-            headers = legacy_hash_headers(stage, start, size, title_id, keys).unwrap_or_default();
         }
         let recovered = if headers.is_empty() {
             recover_legacy_counter_with_verified_hash(
