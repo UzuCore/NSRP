@@ -368,36 +368,11 @@ fn inspect_supported_sources(
     Ok(Some(files))
 }
 
-/// HFS0 stores opaque file contents independently of their extensions.
-/// Stage620 independently qualified arbitrary safe ASCII names, including
-/// extensionless names and mixed punctuation, against hacbuild. Preserve
-/// previously qualified non-ASCII extension cases and all path checks.
-fn verified_auxiliary_name(lower: &str) -> bool {
-    lower.is_ascii()
-        || matches!(lower, "readme" | "license")
-        || matches!(
-            lower.rsplit_once('.').map(|(_, ext)| ext),
-            Some(
-                "nca"
-                    | "tik"
-                    | "cert"
-                    | "bin"
-                    | "dat"
-                    | "xml"
-                    | "txt"
-                    | "jpg"
-                    | "jpeg"
-                    | "png"
-                    | "cnmt"
-                    | "nacp"
-                    | "npdm"
-                    | "romfs"
-                    | "pfs0"
-                    | "hfs0"
-            )
-        )
-}
-
+// HFS0 string offsets are UTF-8 byte offsets, not extension-dependent.
+// Safe arbitrary names are supported, including non-ASCII extensionless
+// auxiliary files. The independent Stage1450 Shell/LibHac readback covers
+// a UTF-8 name with an unlisted extension; existing NCA and path checks
+// remain unchanged. Zero-length payloads remain outside this writer.
 fn inspect_partition_sources(
     sources: &[XciSource],
     require_nca: bool,
@@ -423,11 +398,8 @@ fn inspect_partition_sources(
         let name = source.name.as_str();
         validate_container_filename(name)?;
         let lower = name.to_ascii_lowercase();
-        if !verified_auxiliary_name(&lower) {
-            return Ok(None);
-        }
         let is_nca = lower.ends_with(".nca");
-        if !names.insert(lower) {
+        if !names.insert(name.to_lowercase()) {
             bail!("Duplicate XCI secure-partition file: {name}");
         }
         if is_nca {
@@ -579,12 +551,8 @@ fn inspect_virtual_sources(
         if *length == 0 {
             return Ok(None);
         }
-        let lower = name.to_ascii_lowercase();
         validate_container_filename(name)?;
-        if !verified_auxiliary_name(&lower) {
-            return Ok(None);
-        }
-        if !names.insert(lower) {
+        if !names.insert(name.to_lowercase()) {
             bail!("Duplicate virtual XCI secure-partition entry: {name}");
         }
         if name.to_ascii_lowercase().ends_with(".nca") {
@@ -649,7 +617,15 @@ fn copy_file_verified(
     cancel: &AtomicBool,
     buf: &mut [u8],
 ) -> Result<()> {
-    let mut input = File::open(&source.path)?;
+    let mut input = crate::atomic_file::open_stable_input(&source.path)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&input)?;
+    ensure!(
+        source
+            .offset
+            .checked_add(source.length)
+            .is_some_and(|end| end <= stamp.length),
+        "XCI source changed before copy"
+    );
     input.seek(SeekFrom::Start(source.offset))?;
     let mut copied = 0u64;
     while copied < source.length {
@@ -662,6 +638,7 @@ fn copy_file_verified(
             .context("XCI copy overflow")?;
     }
     ensure!(copied == source.length, "XCI content was truncated");
+    crate::atomic_file::check_stable_input(&source.path, &input, &stamp)?;
     Ok(())
 }
 
@@ -1365,6 +1342,90 @@ mod tests {
                 );
             }
             println!("STAGE612 {case} full payload/layout exact with verified index hashes");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage1450_native_xci_arbitrary_utf8_auxiliary_names() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let work = temp.path().join("work");
+        for name in ["update", "normal", "secure"] {
+            fs::create_dir_all(work.join(name))?;
+        }
+        let files = [
+            (
+                "main.nca",
+                (0..1025).map(|i| (i % 251) as u8).collect::<Vec<_>>(),
+            ),
+            ("\u{d55c}\u{ae00}.abcd", vec![0x31; 1301]),
+            ("\u{65e5}\u{672c}\u{8a9e}", vec![0x72; 513]),
+            ("\u{00c9}trange.custom", vec![0x55; 37]),
+        ];
+        let sources = files
+            .iter()
+            .map(|(name, bytes)| (name.to_string(), bytes.len() as u64))
+            .collect::<Vec<_>>();
+        for (name, data) in &files {
+            fs::write(work.join("secure").join(name), data)?;
+        }
+        let physical = temp.path().join("physical.xci");
+        let virtual_out = temp.path().join("virtual.xci");
+        let expected =
+            planned_partitioned_layout_size(&work, GAME_INFO_PRESET)?.context("UTF-8 layout")?;
+        build_default_xci(&physical, &work, &cancel)?;
+        assert_eq!(fs::metadata(&physical)?.len(), expected);
+        build_default_xci_from_virtual_sources(
+            &virtual_out,
+            &sources,
+            GAME_INFO_PRESET,
+            &cancel,
+            |i, out| {
+                out.write_all(&files[i].1)?;
+                Ok(())
+            },
+        )?;
+        let physical_bytes = fs::read(&physical)?;
+        let virtual_bytes = fs::read(&virtual_out)?;
+        assert_eq!(&physical_bytes[0x100..], &virtual_bytes[0x100..]);
+        let _ = checked_reference_bytes(physical_bytes.clone(), true)?;
+        // The ROM-oriented leaf listing deliberately excludes auxiliary files.
+        // Read the secure partition index itself to verify all stored names.
+        let root = hfs0::find_xci_root(&physical)?;
+        let secure = root.entry("secure").context("Missing secure partition")?;
+        let mut reader = File::open(&physical)?;
+        let index = Hfs0Index::parse_at(
+            &mut reader,
+            root.data_start + secure.offset,
+            physical_bytes.len() as u64,
+        )?;
+        assert_eq!(index.entries.len(), files.len());
+        for (name, data) in &files {
+            let entry = index
+                .entries
+                .iter()
+                .find(|e| e.name == *name)
+                .context("missing UTF-8 entry")?;
+            let start = usize::try_from(index.data_start + entry.offset)?;
+            assert_eq!(&physical_bytes[start..start + entry.size as usize], data);
+        }
+        // Unicode case aliases must not get different HFS0 entries.
+        let ambiguous = [
+            ("main.nca".into(), 1025),
+            ("\u{00c9}trange.custom".into(), 37),
+            ("\u{00e9}trange.custom".into(), 37),
+        ];
+        assert!(supports_virtual_sources(&ambiguous, GAME_INFO_PRESET).is_err());
+        if let Some(destination) = std::env::var_os("NSRP_STAGE1450_XCI_OUTPUT") {
+            let destination = PathBuf::from(destination);
+            ensure!(destination.is_dir(), "expected private QA destination");
+            let file = destination.join("native-utf8.xci");
+            ensure!(!file.exists(), "refusing to overwrite QA output");
+            fs::copy(&physical, &file)?;
+            for (name, data) in &files {
+                fs::write(destination.join(format!("expected-{name}")), data)?;
+            }
         }
         Ok(())
     }

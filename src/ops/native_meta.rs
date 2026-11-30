@@ -120,6 +120,7 @@ pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
     let mut found = None;
     let mut authenticated_partitions = 0usize;
     let mut unqualified_partition = false;
+    let mut unreadable_partition = false;
     for section in &info.sections {
         check()?;
         // Use the actual hierarchical SHA-256 PartitionFS data-layer
@@ -143,10 +144,12 @@ pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
                 || (!compressed && fs[0x148..0x200].iter().any(|b| *b != 0)))
         {
             unqualified_partition |= fs[2] == 1;
+            unreadable_partition |= fs[2] == 1;
             continue;
         }
         if !matches!((fs[2], fs[3]), (1, 2) | (0, 0)) {
             unqualified_partition |= fs[2] == 1;
+            unreadable_partition |= fs[2] == 1;
             continue;
         }
         let authenticated = partitionfs_integrity_required(fs, header_hash)?;
@@ -170,6 +173,7 @@ pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
                 }
                 _ => {
                     unqualified_partition = true;
+                    unreadable_partition = true;
                     continue;
                 }
             }
@@ -240,6 +244,12 @@ pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
         crate::integrity::require_match(
             false,
             "Authenticated PartitionFS contains no CNMT payload",
+        )?;
+    }
+    if found.is_some() && unreadable_partition {
+        crate::integrity::require_match(
+            false,
+            "CNMT uniqueness cannot be established across unsupported PartitionFS sections",
         )?;
     }
     found.context("No supported CNMT PartitionFS section was found")

@@ -314,6 +314,18 @@ fn main() -> Result<()> {
         tab_states.clone(),
     );
 
+    append_log_direct_with_tone(
+        &window,
+        if cfg!(any(
+            feature = "legacy-hactoolnet",
+            feature = "legacy-xci-builder"
+        )) {
+            "[Compatibility] Optional historical helper profile"
+        } else {
+            "[Native] ROM processing uses the Rust engine only"
+        },
+        4,
+    );
     window.show()?;
     egui_runtime::run_event_loop()?;
     window.hide()?;

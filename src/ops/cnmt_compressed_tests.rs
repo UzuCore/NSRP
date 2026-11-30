@@ -1425,3 +1425,90 @@ fn stage42_real_cnmt_inventory_and_short_ncz_rejection() -> Result<()> {
     eprintln!("STAGE42_TINY_RETAIL_NCA_AS_NCZ_REJECT_PASS");
     Ok(())
 }
+
+// A readable metadata payload cannot establish uniqueness if a second
+// declared PFS section is structurally unsupported.
+#[test]
+fn stage1370_metadata_requires_complete_partition_selection() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let f = fixture(temp.path(), false)?;
+    let mut raw = f.nca.clone();
+    let key = f
+        .keys
+        .prod_key("header_key")
+        .context("fixture header key")?;
+    nca_xts_transform(&mut raw[..NCA_XTS_HEADER_SIZE], key, false)?;
+    let end = raw.len();
+    raw.resize(end + 0x200, 0);
+    raw[0x208..0x210].copy_from_slice(&((end + 0x200) as u64).to_le_bytes());
+    raw[0x250..0x254].copy_from_slice(&((end / 0x200) as u32).to_le_bytes());
+    raw[0x254..0x258].copy_from_slice(&(((end + 0x200) / 0x200) as u32).to_le_bytes());
+    raw[0x602] = 1; // PartitionFS
+    raw[0x603] = 2; // SHA-256
+    raw[0x604] = 0x7f; // deliberately unsupported encryption
+    let digest = Sha256::digest(&raw[0x600..0x800]);
+    raw[0x2a0..0x2c0].copy_from_slice(&digest);
+    nca_xts_transform(&mut raw[..NCA_XTS_HEADER_SIZE], key, true)?;
+    let path = temp.path().join("unqualified-sibling.cnmt.nca");
+    fs::write(&path, &raw)?;
+    let error = read_cnmt_from_nca_region_with_cancel(&path, 0, raw.len() as u64, &f.keys, None)
+        .unwrap_err();
+    assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+    assert!(format!("{error:#}").contains("uniqueness"));
+    assert_eq!(fs::read(&path)?, raw);
+    Ok(())
+}
+
+#[cfg(not(feature = "legacy-hactoolnet"))]
+#[test]
+fn stage1371_raw_metadata_failure_never_materializes_native_retry() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let f = fixture(temp.path(), true)?;
+    let prod = temp.path().join("synthetic.keys");
+    let key_text = f
+        .keys
+        .prod
+        .iter()
+        .map(|(name, key)| format!("{name} = {}\n", hex::encode(key)))
+        .collect::<String>();
+    fs::write(&prod, key_text)?;
+    let malformed = temp.path().join("bad.cnmt.nca");
+    let bytes = vec![0x32; 0x5000];
+    fs::write(&malformed, &bytes)?;
+    let entry = ContainerEntry {
+        name: "bad.cnmt.nca".into(),
+        offset: 0,
+        size: bytes.len() as u64,
+    };
+    let retry = temp.path().join("retry");
+    let cancel = AtomicBool::new(false);
+    let helper = temp.path().join("hactoolnet.exe");
+    fs::write(&helper, b"never launch")?;
+    let error = extract_and_parse_cnmts(
+        &malformed,
+        std::slice::from_ref(&entry),
+        &retry,
+        &helper,
+        &prod,
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("Native metadata read failed"));
+    assert_eq!(fs::read_dir(&retry)?.count(), 0);
+    let mut failures = Vec::new();
+    let result = extract_and_parse_cnmts_best_effort(
+        &malformed,
+        std::slice::from_ref(&entry),
+        &retry,
+        &helper,
+        &prod,
+        &cancel,
+        &mut |_, message| failures.push(message.to_owned()),
+    )?;
+    assert!(result.is_empty());
+    assert_eq!(failures.len(), 1);
+    assert_eq!(fs::read_dir(&retry)?.count(), 0);
+    assert_eq!(fs::read(&malformed)?, bytes);
+    assert_eq!(fs::read(&helper)?, b"never launch");
+    Ok(())
+}

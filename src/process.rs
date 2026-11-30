@@ -1,18 +1,30 @@
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(any(feature = "legacy-hactoolnet", feature = "legacy-xci-builder"))]
+use anyhow::Context;
+#[cfg(feature = "legacy-hactoolnet")]
+use anyhow::ensure;
+use anyhow::{Result, bail};
 use std::{
     ffi::OsString,
-    io::Read,
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+};
+
+#[cfg(any(test, feature = "legacy-hactoolnet", feature = "legacy-xci-builder"))]
+use std::io::Read;
+#[cfg(any(feature = "legacy-hactoolnet", feature = "legacy-xci-builder"))]
+use std::{
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::Ordering,
     thread,
     time::Duration,
 };
 
 // Tool output can be arbitrarily large or malformed. Preserve the useful
 // trailing diagnostics while always draining pipes to prevent deadlocks.
+#[cfg(any(test, feature = "legacy-hactoolnet", feature = "legacy-xci-builder"))]
 const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 
+#[cfg(any(test, feature = "legacy-hactoolnet", feature = "legacy-xci-builder"))]
 fn read_tool_output_tail(mut stream: impl Read) -> Vec<u8> {
     let mut output = Vec::with_capacity(MAX_TOOL_OUTPUT_BYTES);
     let mut cursor = 0;
@@ -72,11 +84,8 @@ impl ToolOutput {
 
 /// Resolve the only supported NCA fallback. Older library callers may still
 /// supply a sibling hactool.exe locator; that executable is never launched.
+#[cfg(feature = "legacy-hactoolnet")]
 pub(crate) fn nca_compatibility_tool(locator: &Path) -> Result<PathBuf> {
-    ensure!(
-        cfg!(feature = "legacy-hactoolnet"),
-        "LibHac fallback disabled"
-    );
     let tool = locator
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -85,6 +94,12 @@ pub(crate) fn nca_compatibility_tool(locator: &Path) -> Result<PathBuf> {
     Ok(tool)
 }
 
+#[cfg(not(feature = "legacy-hactoolnet"))]
+pub(crate) fn nca_compatibility_tool(_locator: &Path) -> Result<PathBuf> {
+    bail!("LibHac fallback disabled")
+}
+
+#[cfg(any(feature = "legacy-hactoolnet", feature = "legacy-xci-builder"))]
 pub fn run_tool<I, S>(
     program: &Path,
     args: I,
@@ -157,6 +172,25 @@ where
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
+}
+
+// Preserve the public library signature without a process launcher in a
+// native build. Old cached or caller-supplied helpers are never inspected.
+#[cfg(not(any(feature = "legacy-hactoolnet", feature = "legacy-xci-builder")))]
+pub fn run_tool<I, S>(
+    program: &Path,
+    _args: I,
+    _cwd: Option<&Path>,
+    _cancel: &AtomicBool,
+) -> Result<ToolOutput>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    bail!(
+        "Legacy helper disabled in this build profile: {}",
+        program.file_name().unwrap_or_default().to_string_lossy()
+    )
 }
 
 pub fn require_tools(base: &Path, names: &[&str]) -> Result<Vec<PathBuf>> {

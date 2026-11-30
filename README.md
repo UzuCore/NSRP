@@ -92,7 +92,7 @@ GUI와 Windows OLE 통합 테스트는 동일 프로세스의 전역 GUI 상태�
 
 기본 XCI 프리셋은 실제 마지막 섹터 기반 카드 용량 판정으로 32GiB+512바이트까지 네이티브 생성합니다. 특수 프리셋·미검증 레이아웃이 필요한 경우 `cargo build --release --locked --all-features`로 명시적 호환 빌드를 사용할 수 있습니다.
 
-`cargo test --locked --no-default-features --lib`는 외부 실행 파일을 전혀 포함하지 않는 검증 프로필입니다. 기본 빌드에는 hactoolnet만 포함하며, 아직 모든 특수 NCA 구조를 대체했다는 의미는 아닙니다.
+`cargo test --locked --no-default-features --lib`는 외부 실행 파일을 전혀 포함하지 않는 검증 프로필입니다. 기본 빌드에도 외부 실행 파일을 포함하지 않습니다. 모든 특수 NCA 구조가 검증되었다는 의미는 아니므로, 필요한 경우 별도의 명시적 호환 빌드를 사용할 수 있습니다.
 
 표준 SHA-256 PartitionFS 메타데이터의 동일 길이 수정은 원본 계층 해시 및 CNMT 일치를 검증한 뒤 Rust로 처리합니다. 평문·CTR·XTS 및 검증된 권리 관리 CTR을 지원하며, 미검증 구조는 호환 경로를 유지합니다. 수정 데이터의 내부 해시가 일치해도 Nintendo의 원래 서명 유효성을 보장하지 않습니다.
 
@@ -102,14 +102,14 @@ Program NCA 패치와 Control NCA의 제목·아이콘 변경은 지원하는 IV
 
 ### egui GUI
 
-The default GUI is egui/eframe 0.37 with the existing legacy NCA compatibility profile. For a helper-free GUI build:
+The default GUI is egui/eframe 0.37 with the helper-free native Rust profile. The historical backend is opt-in only. Equivalent explicit native build:
 
 ```powershell
 cargo build --release --locked --no-default-features --features egui-ui
 cargo test --release --locked --no-default-features --features egui-ui --bin nsrp -- --test-threads=1
 ```
 
-The earlier GUI is preserved in Git history. Rust 1.95 or newer is required. Use the pinned toolchain. The migration branch must pass the release gates before publication.
+For an explicit NCA compatibility build, use `cargo build --release --locked --features legacy-hactoolnet`. For historical XCI compatibility, add `legacy-xci-builder`. These are not the normal release. The earlier GUI is preserved in Git history. Rust 1.95 or newer is required. Use the pinned toolchain. The migration branch must pass the release gates before publication.
 
 
 ## 라이선스

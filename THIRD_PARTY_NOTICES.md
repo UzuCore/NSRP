@@ -3,7 +3,7 @@
 NSRP is built from its own Rust sources. Some legacy compatibility paths
 invoke separate external executables, embedded as byte-identical data in the
 Windows binary and extracted to a private per-user runtime directory. The
-default build embeds only hactoolnet; the explicit all-features build
+default build embeds no external ROM processing executables; the explicit all-features build
 also includes hacbuild for historical compatibility. The native-only
 profile embeds none. hactool was retired from current source build inputs
 and runtime execution; its historical license notices remain for prior
@@ -53,7 +53,7 @@ Users must supply their own legitimately obtained key material when needed.
 
 ## GUI framework licenses
 
-The published upstream repository root licenses are reproduced below. The locally resolved 0.37.0 Cargo manifests declare MIT OR Apache-2.0. Exact upstream source revision retrieval was not available during this audit. Embedded font licenses and the runtime dependency inventory are maintained with the candidate review.
+The published upstream repository root licenses are reproduced below. The locally resolved 0.37.0 Cargo manifests declare MIT OR Apache-2.0. The official 0.37.0 release tag and the eframe crate source revision 3c6eb8261c3293ad9c7ea1ed58487e038860ebef supply byte-identical root license texts. The egui crate source revision 7c0b40402271e8d40cda69f87cf3c2617c2e4382 could not be retrieved individually. Embedded font licenses and the runtime dependency inventory are maintained with the candidate review.
 
 ### egui upstream MIT
 
@@ -294,7 +294,7 @@ limitations under the License.
 
 ## Runtime dependency notices (Windows x64)
 
-Resolved normal dependency graph of the default egui GUI build, pinned by Cargo.lock. All copied notice texts below are from the installed crate sources or the official upstream repository; exact text references are indexed by SHA-256. For egui repository root licenses only, the pinned crate declares the license but the exact upstream Git revision could not be fetched; official main-branch license texts are included. This is a source-license inventory, not a legal opinion.
+Resolved normal dependency graph of the default egui GUI build, pinned by Cargo.lock. All copied notice texts below are from the installed crate sources or the official upstream repository; exact text references are indexed by SHA-256. For the egui repository root licenses, official release tag 0.37.0 (418687fa18fdac8a9b1b6c8f4a2eb1afd2df4c47) and the exact eframe source revision yield the same license text. Every resolved egui-family crate archive matches its Cargo.lock checksum. The individual egui source revision remains unavailable. This is a source-license inventory, not a legal opinion.
 
 | Crate | Version | Declared license | Notice SHA-256 prefixes |
 |---|---|---|---|
@@ -4211,7 +4211,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### Notice 8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90
 
-Sources: https://raw.githubusercontent.com/emilk/egui/main/LICENSE-APACHE; poll-promise 0.3.0: LICENSE-APACHE
+Sources: https://raw.githubusercontent.com/emilk/egui/0.37.0/LICENSE-APACHE; https://raw.githubusercontent.com/emilk/egui/3c6eb8261c3293ad9c7ea1ed58487e038860ebef/LICENSE-APACHE; poll-promise 0.3.0: LICENSE-APACHE
 
 ~~~~text
                               Apache License
@@ -5131,7 +5131,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### Notice 95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c
 
-Sources: https://raw.githubusercontent.com/emilk/egui/main/LICENSE-MIT
+Sources: https://raw.githubusercontent.com/emilk/egui/0.37.0/LICENSE-MIT; https://raw.githubusercontent.com/emilk/egui/3c6eb8261c3293ad9c7ea1ed58487e038860ebef/LICENSE-MIT
 
 ~~~~text
 Copyright (c) 2018-2021 Emil Ernerfeldt <emil.ernerfeldt@gmail.com>

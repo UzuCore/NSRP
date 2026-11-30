@@ -434,7 +434,8 @@
         "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
       ],
       "upstream_refs": [
-        "main"
+        "0.37.0",
+        "3c6eb8261c3293ad9c7ea1ed58487e038860ebef"
       ]
     },
     {
@@ -446,7 +447,8 @@
         "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
       ],
       "upstream_refs": [
-        "main"
+        "0.37.0",
+        "3c6eb8261c3293ad9c7ea1ed58487e038860ebef"
       ]
     },
     {
@@ -458,7 +460,8 @@
         "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
       ],
       "upstream_refs": [
-        "main"
+        "0.37.0",
+        "3c6eb8261c3293ad9c7ea1ed58487e038860ebef"
       ]
     },
     {
@@ -470,7 +473,8 @@
         "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
       ],
       "upstream_refs": [
-        "main"
+        "0.37.0",
+        "3c6eb8261c3293ad9c7ea1ed58487e038860ebef"
       ]
     },
     {
@@ -482,7 +486,8 @@
         "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
       ],
       "upstream_refs": [
-        "main"
+        "0.37.0",
+        "3c6eb8261c3293ad9c7ea1ed58487e038860ebef"
       ]
     },
     {
@@ -494,7 +499,8 @@
         "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
       ],
       "upstream_refs": [
-        "main"
+        "0.37.0",
+        "3c6eb8261c3293ad9c7ea1ed58487e038860ebef"
       ]
     },
     {
@@ -516,7 +522,8 @@
         "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
       ],
       "upstream_refs": [
-        "main"
+        "0.37.0",
+        "3c6eb8261c3293ad9c7ea1ed58487e038860ebef"
       ]
     },
     {
@@ -528,7 +535,8 @@
         "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
       ],
       "upstream_refs": [
-        "main"
+        "0.37.0",
+        "3c6eb8261c3293ad9c7ea1ed58487e038860ebef"
       ]
     },
     {
@@ -545,7 +553,8 @@
         "b9d2c1d909aa149996fd4c91dcb92b2362a04431640c1d200959da94caf8cde1"
       ],
       "upstream_refs": [
-        "main"
+        "0.37.0",
+        "3c6eb8261c3293ad9c7ea1ed58487e038860ebef"
       ]
     },
     {
@@ -1887,7 +1896,10 @@
     }
   ],
   "notice_count": 147,
-  "notice_sha256": "50a37d97c6611b98b27497f1606cc0028453528a8c00a454d0359977a24d5c10",
+  "notice_sha256": "dbe942b5ecc1e4e25ecb33ba33792d9de391a93b448e7b32bf1dd968bef63761",
   "missing": [],
-  "egui_exact_revision_verified": false
+  "egui_exact_revision_verified": false,
+  "egui_release_tag_verified": true,
+  "egui_release_tag_commit": "418687fa18fdac8a9b1b6c8f4a2eb1afd2df4c47",
+  "eframe_exact_revision_verified": true
 }

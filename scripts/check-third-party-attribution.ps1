@@ -70,5 +70,11 @@ foreach($package in $inventory.packages){
     foreach($hash in $package.notice_sha256){if(!$noticeText.Contains("Notice $hash")){throw "Missing notice text for $($package.name)"}}
 }
 Write-Output "[OK] egui/eframe runtime licenses: $($expected.Count) packages, $($inventory.notice_count) notice texts; no retired GUI dependencies"
-if(!$inventory.egui_exact_revision_verified){Write-Warning 'egui upstream main root license text used; exact pinned upstream revision unavailable. Publication requires maintainer review.'}
+if(!$inventory.egui_exact_revision_verified){
+    if($inventory.egui_release_tag_verified -and $inventory.eframe_exact_revision_verified){
+        Write-Output '[OK] egui 0.37.0 release tag and pinned eframe source revision license texts match'
+    }else{
+        throw 'No release-version provenance for the reviewed GUI licenses'
+    }
+}
 Write-Output '[OK] Existing external tool and sevenz-rust2 notices retained'

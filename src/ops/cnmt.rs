@@ -70,7 +70,16 @@ pub(crate) fn read_cnmt_from_container_entry(
         entry.name
     );
     let raw = if entry.name.to_ascii_lowercase().ends_with(".ncz") {
-        let mut file = BufReader::with_capacity(1024 * 1024, File::open(container)?);
+        let mut source = crate::atomic_file::open_stable_input(container)?;
+        let stamp = crate::atomic_file::SourceStamp::capture(&source)?;
+        ensure!(
+            entry
+                .offset
+                .checked_add(entry.size)
+                .is_some_and(|end| end <= stamp.length),
+            "CNMT NCZ outside stable container extent"
+        );
+        let mut file = BufReader::with_capacity(1024 * 1024, &mut source);
         let decoded_size = reconstructed_nca_size(&mut file, entry.offset, entry.size)?;
         ensure!(
             decoded_size <= MAX_IN_MEMORY_CNMT_NCA,
@@ -91,6 +100,8 @@ pub(crate) fn read_cnmt_from_container_entry(
             "Compressed CNMT reconstruction length mismatch: {}",
             entry.name
         );
+        drop(file);
+        crate::atomic_file::check_stable_input(container, &source, &stamp)?;
         read_cnmt_from_nca_bytes_with_cancel(&decoded, keys, Some(cancel))?
     } else {
         read_cnmt_from_nca_region_with_cancel(
@@ -459,13 +470,13 @@ pub fn extract_and_parse_cnmts(
     let mut result = Vec::new();
     // Read metadata directly from the encrypted container whenever possible.
     // Unsupported layouts still use the proven hactool/LibHac fallback.
-    let native_keys = KeySet::load_with_local_title_keys(prod_keys).ok();
+    let native_keys = KeySet::load_with_local_title_keys(prod_keys);
     for entry in entries.iter().filter(|e| is_cnmt_container_entry(&e.name)) {
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
-        if let Some(keys) = native_keys.as_ref() {
-            match read_cnmt_from_container_entry(container, entry, keys, cancel) {
+        let native_error = match native_keys.as_ref() {
+            Ok(keys) => match read_cnmt_from_container_entry(container, entry, keys, cancel) {
                 Ok(info) => {
                     result.push(info);
                     continue;
@@ -473,8 +484,20 @@ pub fn extract_and_parse_cnmts(
                 Err(error) if crate::integrity::is_mismatch(&error) => {
                     return Err(error.context("Metadata integrity validation failed"));
                 }
-                Err(_) => {}
-            }
+                Err(error) => error,
+            },
+            Err(error) => anyhow::anyhow!("Native metadata keys unavailable: {error:#}"),
+        };
+        // An uncompressed region uses exactly the same authenticated reader
+        // as a separate raw NCA. Copying it cannot fix an unsupported layout,
+        // missing key, invalid header or I/O failure. NCZ may still benefit
+        // from its bounded disk-backed reconstruction.
+        if !cfg!(feature = "legacy-hactoolnet")
+            && (!entry.name.to_ascii_lowercase().ends_with(".ncz") || native_keys.is_err())
+        {
+            return Err(
+                native_error.context(format!("Native metadata read failed: {}", entry.name))
+            );
         }
         ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
         let nca_name = canonical_cnmt_nca_name(&entry.name)?;
@@ -511,7 +534,7 @@ pub(crate) fn extract_and_parse_cnmts_best_effort(
 ) -> Result<Vec<CnmtInfo>> {
     fs::create_dir_all(temp_dir)?;
     let mut result = Vec::new();
-    let native_keys = KeySet::load_with_local_title_keys(prod_keys).ok();
+    let native_keys = KeySet::load_with_local_title_keys(prod_keys);
     for entry in entries
         .iter()
         .filter(|entry| is_cnmt_container_entry(&entry.name))
@@ -519,8 +542,8 @@ pub(crate) fn extract_and_parse_cnmts_best_effort(
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
-        if let Some(keys) = native_keys.as_ref() {
-            match read_cnmt_from_container_entry(container, entry, keys, cancel) {
+        let native_error = match native_keys.as_ref() {
+            Ok(keys) => match read_cnmt_from_container_entry(container, entry, keys, cancel) {
                 Ok(info) => {
                     result.push(info);
                     continue;
@@ -529,8 +552,19 @@ pub(crate) fn extract_and_parse_cnmts_best_effort(
                     report_failure(entry, "metadata integrity validation failed");
                     continue;
                 }
-                Err(_) => {}
-            }
+                Err(error) => error,
+            },
+            Err(error) => anyhow::anyhow!("Native metadata keys unavailable: {error:#}"),
+        };
+        if !cfg!(feature = "legacy-hactoolnet")
+            && (!entry.name.to_ascii_lowercase().ends_with(".ncz") || native_keys.is_err())
+        {
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            report_failure(
+                entry,
+                &format!("native metadata read failed: {native_error:#}"),
+            );
+            continue;
         }
         ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
         let stage = tempfile::Builder::new()
@@ -564,7 +598,16 @@ fn extract_metadata_nca(
     cancel: &AtomicBool,
 ) -> Result<()> {
     if entry.name.to_ascii_lowercase().ends_with(".ncz") {
-        let mut reader = BufReader::with_capacity(1024 * 1024, File::open(container)?);
+        let mut source = crate::atomic_file::open_stable_input(container)?;
+        let stamp = crate::atomic_file::SourceStamp::capture(&source)?;
+        ensure!(
+            entry
+                .offset
+                .checked_add(entry.size)
+                .is_some_and(|end| end <= stamp.length),
+            "NCZ retry outside stable source"
+        );
+        let mut reader = BufReader::with_capacity(1024 * 1024, &mut source);
         let expected = reconstructed_nca_size(&mut reader, entry.offset, entry.size)?;
         ensure!(
             expected <= MAX_DISK_CNMT_NCA,
@@ -585,6 +628,8 @@ fn extract_metadata_nca(
         )?;
         writer.flush()?;
         ensure!(written == expected, "Disk-backed metadata length mismatch");
+        drop(reader);
+        crate::atomic_file::check_stable_input(container, &source, &stamp)?;
         Ok(())
     } else {
         ensure!(
@@ -616,7 +661,14 @@ pub fn parse_cnmt_nca_file(
         )
     })();
     let native_error = match native {
-        Ok(raw) => return parse_cnmt(&raw, nca_name.to_owned()),
+        Ok(raw) => {
+            return parse_cnmt(&raw, nca_name.to_owned()).map_err(|error| {
+                crate::integrity::require_match(false, "Native CNMT payload is invalid")
+                    .unwrap_err()
+                    .context(error)
+            });
+        }
+
         Err(error) => error,
     };
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");

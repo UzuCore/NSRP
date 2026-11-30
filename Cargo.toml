@@ -6,10 +6,9 @@ rust-version = "1.95"
 build = "build.rs"
 
 [features]
-# Stage 350: hactool is retired. Standard XCI capacity selection and
-# layout are native; opt in to hacbuild only for unqualified custom presets
-# or historical layouts. LibHac remains the sole default NCA fallback.
-default = ["legacy-hactoolnet", "egui-ui"]
+# Native Rust is the standard distribution. Historical helper backends
+# remain explicitly opt-in until the unqualified format matrix is resolved.
+default = ["egui-ui"]
 egui-ui = ["dep:eframe", "dep:egui_system_font_provider", "dep:skrifa", "dep:raw-window-handle", "dep:memmap2", "image/bmp", "image/ico"]
 legacy-nca-tools = ["legacy-hactoolnet"]
 legacy-hactoolnet = []

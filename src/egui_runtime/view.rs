@@ -44,7 +44,7 @@ impl View {
         style.visuals.panel_fill = BG;
         style.visuals.window_fill = Color32::WHITE;
         style.visuals.override_text_color = Some(Color32::from_rgb(32, 33, 36));
-        style.visuals.widgets.inactive.bg_fill = Color32::from_gray(245);
+        style.visuals.widgets.inactive.bg_fill = Color32::from_gray(253);
         style.visuals.widgets.inactive.bg_stroke = Stroke::new(1., Color32::from_gray(192));
         style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(240, 246, 252);
         style.visuals.widgets.hovered.bg_stroke = Stroke::new(1., BLUE);
@@ -202,7 +202,10 @@ impl View {
     }
     fn patch(&self, ui: &mut Ui, b: egui::Pos2, app: &AppWindow) {
         self.input(ui, b, app, 0, 136.);
-        text(ui, b, 20., 184., 789., "패치 파일 (ZIP·7z·폴더)", true);
+        ui.put(
+            rect(b, 20., 184., 789., 20.),
+            Label::new("패치 파일 (ZIP·7z·폴더)").halign(Align::Center),
+        );
         let mut selected = app.get_patch_current();
         path_list(
             ui,
@@ -710,9 +713,31 @@ impl View {
         }
         if c.put(
             r,
-            Button::new(RichText::new(label).color(Color32::WHITE).strong())
-                .fill(if busy || analyzing { RED } else { BLUE })
-                .min_size(r.size()),
+            Button::new(
+                RichText::new(label)
+                    .color(if enabled {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_gray(120)
+                    })
+                    .strong(),
+            )
+            .fill(if !enabled {
+                Color32::from_gray(215)
+            } else if busy || analyzing {
+                RED
+            } else {
+                BLUE
+            })
+            .stroke(Stroke::new(
+                1.,
+                if enabled {
+                    Color32::TRANSPARENT
+                } else {
+                    Color32::from_gray(205)
+                },
+            ))
+            .min_size(r.size()),
         )
         .clicked()
         {
@@ -728,7 +753,7 @@ impl View {
     fn logs(&self, ui: &mut Ui, o: egui::Pos2, app: &AppWindow) {
         let p = rect(o, 850., 32., 540., 697.);
         panel(ui, p, PANEL);
-        text(ui, o, 860., 35., 400., "작업 로그", true);
+        text(ui, o, 858., 33., 400., "작업 로그", true);
         if btn(ui, o, 1300., 33., 80., 23., "로그 지우기") {
             app.invoke_clear_log();
         }
@@ -761,13 +786,31 @@ impl View {
     }
     fn footer(&self, ui: &mut Ui, o: egui::Pos2, app: &AppWindow) {
         text(ui, o, 12., 737., 900., &app.get_status_text(), false);
-        ui.put(
-            rect(o, 960., 739., 180., 18.),
-            egui::ProgressBar::new(app.get_progress().clamp(0., 1.))
-                .show_percentage()
-                .fill(BLUE),
+        let bar = rect(o, 984., 741., 180., 14.);
+        let progress = app.get_progress().clamp(0., 1.);
+        panel(ui, bar, Color32::from_gray(226));
+        if progress > 0. {
+            let fill = Rect::from_min_size(
+                bar.min + vec2(1., 1.),
+                vec2((bar.width() - 2.) * progress, bar.height() - 2.),
+            );
+            ui.painter()
+                .rect_filled(fill, 0., Color32::from_rgb(10, 130, 204));
+        }
+        ui.painter().text(
+            bar.center(),
+            Align2::CENTER_CENTER,
+            format!("{:.0}%", progress * 100.),
+            egui::FontId::proportional(11.),
+            Color32::from_gray(48),
         );
-        text(ui, o, 1148., 737., 240., &app.get_resource_text(), false);
+        ui.interact(
+            bar,
+            ui.scope_id().with("progress-indicator"),
+            Sense::hover(),
+        )
+        .on_hover_text(format!("{:.1}%", progress * 100.));
+        text(ui, o, 1174., 737., 214., &app.get_resource_text(), false);
     }
     fn dialogs(&self, ctx: &egui::Context, app: &AppWindow) {
         if !(app.get_popup_open() || app.get_about_open() || app.get_recovery_open()) {
@@ -968,7 +1011,16 @@ fn text(ui: &mut Ui, o: egui::Pos2, x: f32, y: f32, w: f32, s: &str, strong: boo
     } else {
         RichText::new(s)
     };
-    ui.put(r, Label::new(t).truncate()).on_hover_text(s);
+    let mut label_ui = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("label", x.to_bits(), y.to_bits()))
+            .max_rect(r)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    label_ui.set_clip_rect(ui.clip_rect().intersect(r));
+    label_ui
+        .add(Label::new(t).truncate().halign(Align::Min))
+        .on_hover_text(s);
 }
 fn btn(ui: &mut Ui, o: egui::Pos2, x: f32, y: f32, w: f32, h: f32, s: &str) -> bool {
     let r = rect(o, x, y, w, h);
@@ -1057,7 +1109,10 @@ fn slider(ui: &mut Ui, b: egui::Pos2, x: f32, y: f32, value: &mut f32, max: f32)
 fn column(ui: &mut Ui, base: egui::Pos2, x: f32, w: f32, h: f32, value: &str) {
     ui.put(
         rect(base, x, 0., w, h),
-        Label::new(value).truncate().selectable(false),
+        Label::new(value)
+            .truncate()
+            .halign(Align::Min)
+            .selectable(false),
     )
     .on_hover_text(value);
 }
@@ -1713,10 +1768,10 @@ mod tests {
             let mut split_ncas = std::collections::BTreeMap::new();
             for package in &split {
                 for (name, digest) in contents(package)? {
-                    if name.ends_with(".nca") {
-                        if let Some(prior) = split_ncas.insert(name, digest) {
-                            anyhow::ensure!(prior == digest, "conflicting split content");
-                        }
+                    if name.ends_with(".nca")
+                        && let Some(prior) = split_ncas.insert(name, digest)
+                    {
+                        anyhow::ensure!(prior == digest, "conflicting split content");
                     }
                 }
             }
