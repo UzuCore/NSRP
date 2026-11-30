@@ -40,7 +40,8 @@ use crate::{
         native_repack::{IvfcLevel, ivfc_levels, verify_ivfc_reader},
         native_romfs::build_romfs,
         native_sparse::{
-            sparse_physical_extent, supports_sparse_rebuild, validate_region_for_read,
+            header_after_sparse, sparse_physical_extent, supports_sparse_rebuild,
+            validate_region_for_read,
         },
     },
 };
@@ -727,7 +728,9 @@ fn repack_nca_impl(
                 && matches!(s.encryption_type, 1 | 3)
                 && fs[5] == 0
                 && fs[0x100..0x140].iter().all(|&b| b == 0)
-                && fs[0x178..0x200].iter().all(|&b| b == 0)
+                && fs[0x1a0..0x200].iter().all(|&b| b == 0)
+                && (fs[0x178..0x1a0].iter().all(|&b| b == 0)
+                    || (fs[2] == 1 && sparse_physical_extent(fs, s, &info, nca_size).is_some()))
         })
         && sections.iter().any(|s| {
             let at = 0x400 + s.index * 0x200;
@@ -850,6 +853,15 @@ fn repack_nca_impl(
                 Some(cancel),
             )?;
             verify_ivfc_reader(&mut reader, fs, section.size, cancel)?;
+            if sparse_control && fs[0x178..0x1a0].iter().any(|&b| b != 0) {
+                let normalized = header_after_sparse(fs);
+                let compressed =
+                    CompressedBktrReader::open_standalone(reader, &normalized, section.size)?;
+                ensure!(
+                    compressed.logical_size() <= MAX_OUTPUT,
+                    "Compound sparse Control exceeds logical size limit"
+                );
+            }
         } else if compressed_control || (xts_normal && fs[2] == 0) || (sparse_program && fs[2] == 0)
         {
             let mut reader = if section.encryption_type == 2 {

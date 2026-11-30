@@ -19,7 +19,7 @@ use crate::formats::{
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -424,21 +424,29 @@ fn inspect_partition_sources(
     let mut files = Vec::with_capacity(sources.len());
     let mut names = HashSet::new();
     let mut nca_count = 0usize;
+    let mut source_lengths = HashMap::<&Path, u64>::new();
     for source in sources {
-        let metadata = fs::symlink_metadata(&source.path)?;
-        if !metadata.is_file()
-            || metadata.file_type().is_symlink()
-            || (source.length == 0 && !permits_empty_auxiliary(&source.name))
-        {
+        if source.length == 0 && !permits_empty_auxiliary(&source.name) {
             return Ok(None);
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if metadata.file_attributes() & 0x400 != 0 {
+        let length = if let Some(&len) = source_lengths.get(source.path.as_path()) {
+            len
+        } else {
+            let metadata = fs::symlink_metadata(&source.path)?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
                 return Ok(None);
             }
-        }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if metadata.file_attributes() & 0x400 != 0 {
+                    return Ok(None);
+                }
+            }
+            let len = metadata.len();
+            source_lengths.insert(source.path.as_path(), len);
+            len
+        };
         let name = source.name.as_str();
         validate_container_filename(name)?;
         let lower = name.to_ascii_lowercase();
@@ -454,7 +462,7 @@ fn inspect_partition_sources(
             .checked_add(source.length)
             .context("XCI 원본 영역 오프셋 오버플로")?;
         ensure!(
-            end <= metadata.len(),
+            end <= length,
             "XCI 원본 영역이 파일 크기를 벗어났습니다: {name}"
         );
         files.push(source.clone());
@@ -651,35 +659,106 @@ fn pad_to_sector(file: &mut File) -> Result<()> {
     Ok(())
 }
 
-fn copy_file_verified(
-    file: &mut File,
-    source: &XciSource,
-    cancel: &AtomicBool,
-    buf: &mut [u8],
-) -> Result<()> {
-    let mut input = crate::atomic_file::open_stable_input(&source.path)?;
-    let stamp = crate::atomic_file::SourceStamp::capture(&input)?;
-    ensure!(
-        source
-            .offset
-            .checked_add(source.length)
-            .is_some_and(|end| end <= stamp.length),
-        "XCI source changed before copy"
-    );
-    input.seek(SeekFrom::Start(source.offset))?;
-    let mut copied = 0u64;
-    while copied < source.length {
-        ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-        let chunk = (source.length - copied).min(buf.len() as u64) as usize;
-        input.read_exact(&mut buf[..chunk])?;
-        file.write_all(&buf[..chunk])?;
-        copied = copied
-            .checked_add(chunk as u64)
-            .context("XCI copy overflow")?;
+// A package may contribute many NCA regions. Keep at most eight stable
+// read handles and remember their first stamps across eviction. This
+// prevents mixing two versions of the same input between member copies.
+const XCI_OPEN_SOURCE_LIMIT: usize = 8;
+struct StableXciSource {
+    path: PathBuf,
+    file: File,
+    stamp: crate::atomic_file::SourceStamp,
+}
+#[derive(Default)]
+struct XciSourceCache {
+    active: VecDeque<StableXciSource>,
+    stamps: HashMap<PathBuf, crate::atomic_file::SourceStamp>,
+    #[cfg(test)]
+    opens: usize,
+}
+impl XciSourceCache {
+    fn copy(
+        &mut self,
+        file: &mut File,
+        source: &XciSource,
+        cancel: &AtomicBool,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        ensure!(!cancel.load(Ordering::Relaxed), "XCI copy cancelled");
+        let mut entry = if let Some(at) = self.active.iter().position(|s| s.path == source.path) {
+            self.active
+                .remove(at)
+                .context("XCI cache entry disappeared")?
+        } else {
+            if self.active.len() == XCI_OPEN_SOURCE_LIMIT {
+                let old = self
+                    .active
+                    .pop_front()
+                    .context("XCI cache eviction failed")?;
+                crate::atomic_file::check_stable_input(&old.path, &old.file, &old.stamp)?;
+            }
+            let meta = fs::symlink_metadata(&source.path)?;
+            ensure!(
+                meta.is_file() && !meta.file_type().is_symlink(),
+                "XCI source is not a regular file"
+            );
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(
+                    meta.file_attributes() & 0x400 == 0,
+                    "XCI source is a reparse point"
+                );
+            }
+            let input = crate::atomic_file::open_stable_input(&source.path)?;
+            let stamp = crate::atomic_file::SourceStamp::capture(&input)?;
+            if let Some(previous) = self.stamps.get(&source.path) {
+                ensure!(
+                    *previous == stamp,
+                    "XCI source changed between member copies"
+                );
+            } else {
+                self.stamps.insert(source.path.clone(), stamp.clone());
+            }
+            #[cfg(test)]
+            {
+                self.opens += 1;
+            }
+            StableXciSource {
+                path: source.path.clone(),
+                file: input,
+                stamp,
+            }
+        };
+        ensure!(
+            source
+                .offset
+                .checked_add(source.length)
+                .is_some_and(|end| end <= entry.stamp.length),
+            "XCI source changed before copy"
+        );
+        entry.file.seek(SeekFrom::Start(source.offset))?;
+        let mut copied = 0u64;
+        while copied < source.length {
+            ensure!(!cancel.load(Ordering::Relaxed), "XCI copy cancelled");
+            let chunk = (source.length - copied).min(buf.len() as u64) as usize;
+            entry.file.read_exact(&mut buf[..chunk])?;
+            file.write_all(&buf[..chunk])?;
+            copied += chunk as u64;
+        }
+        ensure!(!cancel.load(Ordering::Relaxed), "XCI copy cancelled");
+        ensure!(
+            crate::atomic_file::SourceStamp::capture(&entry.file)? == entry.stamp,
+            "XCI source changed during member copy"
+        );
+        self.active.push_back(entry);
+        Ok(())
     }
-    ensure!(copied == source.length, "XCI content was truncated");
-    crate::atomic_file::check_stable_input(&source.path, &input, &stamp)?;
-    Ok(())
+    fn finish(self) -> Result<()> {
+        for source in self.active {
+            crate::atomic_file::check_stable_input(&source.path, &source.file, &source.stamp)?;
+        }
+        Ok(())
+    }
 }
 
 fn hash_region<R: Read + Seek>(
@@ -837,9 +916,11 @@ pub(crate) fn build_verified_xci_with_key(
         })
         .collect::<Vec<_>>();
     let mut buffer = vec![0u8; 1024 * 1024];
+    let mut cache = XciSourceCache::default();
     build_partitioned_xci_contents(staged, &names, preset, cancel, |i, j, output| {
-        copy_file_verified(output, &parts[i].1[j], cancel, &mut buffer)
-    })
+        cache.copy(output, &parts[i].1[j], cancel, &mut buffer)
+    })?;
+    cache.finish()
 }
 
 /// Write native XCI from bounded source regions rather than per-NCA copies.
@@ -869,9 +950,11 @@ fn build_default_xci_verified_files(
     // Reuse one heap buffer for all NCA ranges instead of allocating a
     // BufReader and a second 1 MiB buffer for every individual entry.
     let mut buffer = vec![0u8; 1024 * 1024];
+    let mut cache = XciSourceCache::default();
     build_default_xci_streamed_contents(staged, &names, preset, cancel, |index, output| {
-        copy_file_verified(output, &files[index], cancel, &mut buffer)
-    })
+        cache.copy(output, &files[index], cancel, &mut buffer)
+    })?;
+    cache.finish()
 }
 
 /// Write secure NCA entries directly to the card image, without materializing
@@ -1086,6 +1169,77 @@ where
 mod tests {
     use super::*;
     use std::io::BufReader;
+
+    #[test]
+    fn stage2320_xci_reuses_bounded_stable_source_handles() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let path = tmp.path().join("source.nsp");
+        let data = (0..65536).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+        fs::write(&path, &data)?;
+        let mut cache = XciSourceCache::default();
+        let mut output = tempfile::tempfile()?;
+        let mut buf = [0u8; 256];
+        let mut expected = Vec::new();
+        for i in 0..64 {
+            let offset = (i * 997) as u64;
+            let source = XciSource {
+                path: path.clone(),
+                name: format!("{i:02}.nca"),
+                offset,
+                length: 333,
+            };
+            cache.copy(&mut output, &source, &cancel, &mut buf)?;
+            expected.extend_from_slice(&data[offset as usize..offset as usize + 333]);
+        }
+        assert_eq!(cache.opens, 1);
+        output.seek(SeekFrom::Start(0))?;
+        let mut got = Vec::new();
+        output.read_to_end(&mut got)?;
+        assert_eq!(got, expected);
+        println!(
+            "STAGE2320_XCI members=64 source_opens={} old_opens=64",
+            cache.opens
+        );
+        for i in 0..XCI_OPEN_SOURCE_LIMIT {
+            let other = tmp.path().join(format!("other-{i}.nca"));
+            fs::write(&other, [i as u8; 16])?;
+            cache.copy(
+                &mut output,
+                &XciSource {
+                    path: other,
+                    name: "other.nca".into(),
+                    offset: 0,
+                    length: 16,
+                },
+                &cancel,
+                &mut buf,
+            )?;
+            assert!(cache.active.len() <= XCI_OPEN_SOURCE_LIMIT);
+        }
+        assert!(cache.active.iter().all(|s| s.path != path));
+        let replacement = tmp.path().join("replacement");
+        fs::write(&replacement, vec![0x77; data.len()])?;
+        fs::remove_file(&path)?;
+        fs::rename(&replacement, &path)?;
+        assert!(
+            cache
+                .copy(
+                    &mut output,
+                    &XciSource {
+                        path,
+                        name: "changed.nca".into(),
+                        offset: 0,
+                        length: 333
+                    },
+                    &cancel,
+                    &mut buf
+                )
+                .is_err()
+        );
+        cache.finish()?;
+        Ok(())
+    }
 
     #[test]
     #[ignore = "independent synthetic AES-CBC GameCard_Info reference vectors"]

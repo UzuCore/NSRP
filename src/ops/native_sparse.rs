@@ -59,16 +59,38 @@ struct SparseLayout {
     physical_base: u64,
 }
 
+// Qualified Program geometry: primary ExeFS, RomFS, companion PFS.
+// For the new compound/rights-managed layouts all three sections are
+// mapped and have ordinary plain/CTR encryption. Other storage remains
+// outside this narrowly verified admission rule.
+fn compound_program_geometry(info: &NcaInfo) -> bool {
+    info.content_type == 0
+        && info.sections.len() == 3
+        && info.sections.iter().all(|s| {
+            let at = 0x400 + s.index * 0x200;
+            let fs = &info.decrypted_header[at..at + 0x200];
+            matches!(s.index, 0..=2)
+                && (fs[2], fs[3]) == if s.index == 1 { (0, 3) } else { (1, 2) }
+                && matches!(s.encryption_type, 1 | 3)
+                && fs[5] == 0
+                && fs[0x100..0x140].iter().all(|&b| b == 0)
+                && &fs[0x158..0x15c] == b"BKTR"
+                && (s.index != 1 || fs[0x178..0x1a0].iter().all(|&b| b == 0))
+                && fs[0x1a0..0x200].iter().all(|&b| b == 0)
+        })
+}
+
 fn layout(fs: &[u8], section: &NcaSection, info: &NcaInfo, nca_size: u64) -> Option<SparseLayout> {
     if fs.len() != 0x200
         || &info.decrypted_header[0x200..0x204] != b"NCA3"
-        // Independently verified title-rights sparse Meta/Control: one
-        // authenticated slot-0 section. Its map and CTR data use the
-        // resolved title key, including plaintext data with an encrypted map.
+        // Independently verified title-rights sparse Meta/Control and
+        // three-section Program. Map and CTR data use the resolved title
+        // key, including plaintext data with an encrypted map.
         || (info.rights_id.iter().any(|&x| x != 0)
-            && !(matches!(info.content_type, 1 | 2)
-                && info.sections.len() == 1
-                && section.index == 0))
+            && !(compound_program_geometry(info)
+                || (matches!(info.content_type, 1 | 2)
+                    && info.sections.len() == 1
+                    && section.index == 0)))
         || fs[5] != 0
         || !matches!(fs[4], 1 | 3)
         || fs[4] != section.encryption_type
@@ -81,16 +103,18 @@ fn layout(fs: &[u8], section: &NcaSection, info: &NcaInfo, nca_size: u64) -> Opt
     {
         return None;
     }
-    // Compression may follow SparseStorage only for the independently
-    // verified, rights-free, single-section Meta PartitionFS layouts.
+    // Compression may follow SparseStorage for independently exercised
+    // Meta PFS, Control RomFS, and primary/companion Program PFS shapes.
     // Its physical storage is the remapped section, not the original file.
     if fs[0x178..0x1a0].iter().any(|&x| x != 0) {
-        if info.content_type != 1
-            || info.sections.len() != 1
-            || section.index != 0
-            || info.rights_id.iter().any(|&x| x != 0)
-            || (fs[2], fs[3]) != (1, 2)
-        {
+        let single = info.sections.len() == 1 && section.index == 0;
+        let qualified = (single
+            && ((info.content_type == 1
+                && info.rights_id.iter().all(|&x| x == 0)
+                && (fs[2], fs[3]) == (1, 2))
+                || (info.content_type == 2 && (fs[2], fs[3]) == (0, 3))))
+            || (compound_program_geometry(info) && matches!(section.index, 0 | 2));
+        if !qualified {
             return None;
         }
         let mapped = header_after_sparse(fs);
@@ -842,6 +866,207 @@ mod tests {
                 "STAGE2080_COMPOUND {name} exact=true edited=true unchanged=true corrupt_map_and_data_rejected=true"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Stage2400 independently generated compound Program/Control fixtures"]
+    fn stage2240_compound_program_control_rights_matrix() -> Result<()> {
+        use crate::ops::{native_fs::unpack_nca, native_nca_builder::repack_nca};
+        let root = std::env::current_dir()?.join("_qa/stage2400/compound");
+        let prod = root.join("synthetic.keys");
+        let keys = KeySet::load(&prod, Some(&root.join("title.keys")))?;
+        let missing = KeySet::load(&prod, None)?;
+        let mut wrong = keys.clone();
+        for key in wrong.title.values_mut() {
+            key.fill(0x99);
+        }
+        let cancel = AtomicBool::new(false);
+        let tmp = tempfile::tempdir()?;
+        let inert = tmp.path().join("hactoolnet.exe");
+        fs::write(&inert, b"inert test helper - never execute")?;
+        let export = |path: &Path, name: &str| -> Result<()> {
+            if let Some(dir) = std::env::var_os("NSRP_STAGE2240_OUTPUT") {
+                let dst = std::path::PathBuf::from(dir).join(format!("{name}.nca"));
+                ensure!(!dst.exists(), "Test export already exists");
+                fs::copy(path, dst)?;
+            }
+            Ok(())
+        };
+        for name in [
+            "control-free-plain",
+            "control-free-ctr",
+            "control-rights-plain",
+            "control-rights-ctr",
+        ] {
+            let source = root.join(format!("{name}.nca"));
+            let raw = fs::read(&source)?;
+            let reference = root.join(name).join("romfs");
+            let out = tmp.path().join(name);
+            crate::ops::cnmt::extract_control_romfs(&source, &out, &inert, &prod, &cancel)?;
+            assert_eq!(compare_tree(&out, &reference)?, 3);
+            fs::write(out.join("stage2400.bin"), vec![0x6b; 160_003])?;
+            let edited = tmp.path().join(format!("{name}.nca"));
+            repack_nca(&source, Some(&out), None, &edited, &keys, &cancel)?;
+            let verify = tmp.path().join(format!("{name}-verify"));
+            assert_eq!(unpack_nca(&edited, &verify, &keys, &cancel)?.total(), 4);
+            compare_tree(&verify.join("romfs"), &out)?;
+            let original = read_extraction_header(&raw, &keys)?;
+            let rebuilt = read_extraction_header(&fs::read(&edited)?, &keys)?;
+            assert_eq!(original.rights_id, rebuilt.rights_id);
+            assert!(
+                rebuilt.decrypted_header[0x548..0x578]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+            let fs_header = &original.decrypted_header[0x400..0x600];
+            for offset in [
+                u64_at(fs_header, 0x168),
+                u64_at(fs_header, 0x168) + u64_at(fs_header, 0x148),
+            ] {
+                let mut bad = raw.clone();
+                bad[offset as usize] ^= 0x80;
+                let badpath = tmp.path().join(format!("{name}-bad.nca"));
+                fs::write(&badpath, bad)?;
+                let dest = tmp.path().join(format!("{name}-reject.nca"));
+                let err =
+                    repack_nca(&badpath, Some(&out), None, &dest, &keys, &cancel).unwrap_err();
+                assert!(crate::integrity::is_mismatch(&err), "{err:#}");
+                assert!(!dest.exists());
+            }
+            if name.contains("-rights-") {
+                for keyset in [&wrong, &missing] {
+                    let dest = tmp.path().join(format!("{name}-key-reject.nca"));
+                    assert!(repack_nca(&source, Some(&out), None, &dest, keyset, &cancel).is_err());
+                    assert!(!dest.exists());
+                }
+            }
+            assert_eq!(fs::read(&source)?, raw);
+            export(&edited, name)?;
+            println!("STAGE2240_CONTROL {name} exact=true edited=true corruption_rejected=2");
+        }
+        for name in [
+            "program-rights-plain-normal",
+            "program-rights-ctr-normal",
+            "program-rights-plain-compressed",
+            "program-rights-ctr-compressed",
+            "program-free-plain-compressed",
+            "program-free-ctr-compressed",
+        ] {
+            let source = root.join(format!("{name}.nca"));
+            let raw = fs::read(&source)?;
+            let reference = root.join(name);
+            let generic = tmp.path().join(format!("{name}-generic"));
+            assert_eq!(unpack_nca(&source, &generic, &keys, &cancel)?.total(), 11);
+            for part in ["section0", "section2", "romfs"] {
+                compare_tree(&generic.join(part), &reference.join(part))?;
+            }
+            let original = read_extraction_header(&raw, &keys)?;
+            for (mode, rom, exe) in [
+                ("rom", true, false),
+                ("exe", false, true),
+                ("both", true, true),
+            ] {
+                let work = tmp.path().join(format!("{name}-{mode}-selected"));
+                assert_eq!(
+                    unpack_nca_selected(&source, &work, &keys, &cancel, true, true)?.total(),
+                    8
+                );
+                compare_tree(&work.join("exefs"), &reference.join("section0"))?;
+                compare_tree(&work.join("romfs"), &reference.join("romfs"))?;
+                if rom {
+                    fs::write(work.join("romfs/a.txt"), b"Stage2400 RomFS edit")?;
+                }
+                if exe {
+                    fs::write(work.join("exefs/main"), b"Stage2400 ExeFS edit")?;
+                }
+                let edited = tmp.path().join(format!("{name}-{mode}.nca"));
+                repack_nca(
+                    &source,
+                    rom.then(|| work.join("romfs")).as_deref(),
+                    exe.then(|| work.join("exefs")).as_deref(),
+                    &edited,
+                    &keys,
+                    &cancel,
+                )?;
+                let verify = tmp.path().join(format!("{name}-{mode}-verify"));
+                assert_eq!(unpack_nca(&edited, &verify, &keys, &cancel)?.total(), 11);
+                compare_tree(&verify.join("section0"), &work.join("exefs"))?;
+                compare_tree(&verify.join("romfs"), &work.join("romfs"))?;
+                compare_tree(&verify.join("section2"), &reference.join("section2"))?;
+                let rebuilt = read_extraction_header(&fs::read(&edited)?, &keys)?;
+                assert_eq!(original.rights_id, rebuilt.rights_id);
+                for section in &rebuilt.sections {
+                    let at = 0x400 + section.index * 0x200;
+                    assert!(
+                        rebuilt.decrypted_header[at + 0x148..at + 0x178]
+                            .iter()
+                            .all(|&b| b == 0)
+                    );
+                }
+                if name.ends_with("-compressed") {
+                    assert_eq!(
+                        &original.decrypted_header[0x978..0x9a0],
+                        &rebuilt.decrypted_header[0x978..0x9a0],
+                        "Untouched companion compression descriptor changed"
+                    );
+                }
+                assert!(
+                    repack_nca(
+                        &source,
+                        None,
+                        Some(&work.join("exefs")),
+                        &edited,
+                        &keys,
+                        &cancel
+                    )
+                    .is_err()
+                );
+                export(&edited, &format!("{name}-{mode}"))?;
+            }
+            for section in &original.sections {
+                let at = 0x400 + section.index * 0x200;
+                let f = &original.decrypted_header[at..at + 0x200];
+                for offset in [u64_at(f, 0x168), u64_at(f, 0x168) + u64_at(f, 0x148)] {
+                    let mut bad = raw.clone();
+                    bad[offset as usize] ^= 0x80;
+                    let badpath = tmp.path().join(format!("{name}-bad.nca"));
+                    fs::write(&badpath, bad)?;
+                    let dest = tmp.path().join(format!("{name}-rejected.nca"));
+                    let err = repack_nca(
+                        &badpath,
+                        None,
+                        Some(&reference.join("section0")),
+                        &dest,
+                        &keys,
+                        &cancel,
+                    )
+                    .unwrap_err();
+                    assert!(crate::integrity::is_mismatch(&err), "{err:#}");
+                    assert!(!dest.exists());
+                }
+            }
+            if name.contains("-rights-") {
+                for keyset in [&wrong, &missing] {
+                    let dest = tmp.path().join(format!("{name}-key-rejected.nca"));
+                    assert!(
+                        repack_nca(
+                            &source,
+                            None,
+                            Some(&reference.join("section0")),
+                            &dest,
+                            keyset,
+                            &cancel
+                        )
+                        .is_err()
+                    );
+                    assert!(!dest.exists());
+                }
+            }
+            assert_eq!(fs::read(&source)?, raw);
+            println!("STAGE2240_PROGRAM {name} exact=true edits=3 corrupt_sections_rejected=6");
+        }
+        assert_eq!(fs::read(&inert)?, b"inert test helper - never execute");
         Ok(())
     }
 

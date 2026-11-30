@@ -416,7 +416,10 @@ pub(crate) fn select_verified_program_exefs<R: Read + Seek>(
         let offset = read_u64(fs, 0x40)?;
         let size = read_u64(fs, 0x48)?;
         let parsed = if fs[0x178..0x1a0].iter().any(|b| *b != 0) {
-            let mut logical = CompressedBktrReader::open_standalone(reader, fs, section.size)?;
+            let mapped = sparse.then(|| header_after_sparse(fs));
+            let compression_fs = mapped.as_ref().map_or(fs, |h| h.as_slice());
+            let mut logical =
+                CompressedBktrReader::open_standalone(reader, compression_fs, section.size)?;
             let size = logical.logical_size();
             Pfs0Index::parse_verified_partition(&mut logical, 0, size)
         } else {
