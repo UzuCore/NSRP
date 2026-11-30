@@ -193,26 +193,17 @@ pub(crate) fn build_xci_native_sources_verified(
         "XCI package has no expected NCAs"
     );
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    if !native_xci::supports_sources(sources, game_info)? {
+    let Some(plan) = native_xci::prepare_direct_xci(sources, game_info)? else {
         return Ok(false);
-    }
-    // The source NCAs are not copied to the temporary work directory; only
-    // one destination XCI is needed. Reserve conservative index/alignment
-    // headroom in addition to the actual content, keeping the old finished
-    // output allocated until atomic commit.
-    let entries = sources
-        .iter()
-        .map(|source| (source.name.clone(), source.length))
-        .collect::<Vec<_>>();
-    let expected_bytes = native_xci::planned_default_layout_size(&entries, game_info)?
-        .context("Native XCI layout changed during planning")?;
+    };
+    let expected_bytes = plan.size();
     let parent = output.parent().context("XCI output has no parent")?;
     fs::create_dir_all(parent)?;
     ensure_disk_space(parent, expected_bytes)?;
     // Do NOT silently invoke the external builder on native I/O failures:
     // validation and transaction errors must be reported to the user.
     build_xci_verified(output, expected_ncas, cancel, |staged| {
-        native_xci::build_default_xci_from_sources(staged, sources, game_info, cancel)?;
+        plan.write(staged, cancel)?;
         ensure!(
             fs::metadata(staged)?.len() == expected_bytes,
             "Native XCI output differs from its planned size"
@@ -237,20 +228,17 @@ where
     F: FnMut(usize, &mut File, &Path) -> Result<()>,
 {
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    let Some(estimated) = native_xci::planned_default_layout_size(sources, game_info)? else {
+    let Some(plan) = native_xci::prepare_virtual_xci(sources, game_info)? else {
         return Ok(false);
     };
+    let estimated = plan.size();
     let parent = output.parent().context("XCI output has no parent")?;
     fs::create_dir_all(parent)?;
     ensure_disk_space(parent, estimated)?;
     build_xci_verified(output, expected_ncas, cancel, |staged| {
-        native_xci::build_default_xci_from_virtual_sources(
-            staged,
-            sources,
-            game_info,
-            cancel,
-            |index, file| write_entry(index, file, staged),
-        )?;
+        plan.write(staged, cancel, |index, file| {
+            write_entry(index, file, staged)
+        })?;
         ensure!(
             fs::metadata(staged)?.len() == estimated,
             "Native XCI output differs from its planned size"
@@ -278,6 +266,9 @@ pub(crate) fn build_xci_auto_verified(
         "XCI package has no expected NCAs"
     );
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    // Impossible capacity is not a compatibility format. Reject before
+    // copying the external builder or creating its work directories.
+    native_xci::validate_card_capacity_floor(expected_ncas)?;
     // Both the default and qualified custom presets use the verified public
     // placeholder of the historical binary. Never load private key files for
     // this unsigned card header, even if a key file happens to be configured.
@@ -869,6 +860,29 @@ mod tests {
         assert_eq!(fs::read(&output)?, old);
         assert_eq!(fs::read(&unrelated)?, keep);
         assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn stage2921_impossible_card_capacity_never_invokes_compatibility_builder() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let output = tmp.path().join("previous.xci");
+        fs::write(&output, b"previous output")?;
+        let work = tmp.path().join("work");
+        let scratch = tmp.path().join("scratch");
+        let result = build_xci_auto_verified(
+            &output,
+            &[("oversize.nca".to_owned(), 33 * 1024 * 1024 * 1024)],
+            &work,
+            &scratch,
+            &tmp.path().join("no-tool"),
+            &tmp.path().join("no-keys"),
+            include_bytes!("../../bin/game_info_preset.ini"),
+            &AtomicBool::new(false),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&output)?, b"previous output");
+        assert!(!work.exists() && !scratch.exists());
         Ok(())
     }
 

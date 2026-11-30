@@ -139,6 +139,47 @@ where
     restore_prepared_ncz_region(reader, prepared, out, cancel, progress)
 }
 
+// Raw blocks do not need a decompression context or a second buffer.
+// Allocate these only for slots that encounter a compressed block, and
+// retain their capacity for the rest of this operation.
+#[derive(Default)]
+struct DecodeSlot {
+    encoded: Vec<u8>,
+    plain: Vec<u8>,
+    decoder: Option<zstd::bulk::Decompressor<'static>>,
+    expected: usize,
+    absolute: u64,
+    raw: bool,
+}
+impl DecodeSlot {
+    fn decode(&mut self) -> Result<&mut [u8]> {
+        if self.raw {
+            ensure!(
+                self.encoded.len() == self.expected,
+                "Raw NCZ block size mismatch"
+            );
+            return Ok(&mut self.encoded);
+        }
+        if self.plain.len() < self.expected {
+            self.plain.resize(self.expected, 0);
+        }
+        if self.decoder.is_none() {
+            self.decoder = Some(zstd::bulk::Decompressor::new()?);
+        }
+        let written = self
+            .decoder
+            .as_mut()
+            .context("NCZ decoder unavailable")?
+            .decompress_to_buffer(&self.encoded, &mut self.plain[..self.expected])
+            .context("NCZBLOCK zstd decode failed")?;
+        ensure!(
+            written == self.expected,
+            "NCZBLOCK decompressed size mismatch"
+        );
+        Ok(&mut self.plain[..self.expected])
+    }
+}
+
 pub(crate) fn restore_prepared_ncz_region<R, W, F>(
     reader: &mut R,
     prepared: PreparedNczRegion,
@@ -175,14 +216,6 @@ where
         // Independent blocks can be decoded and encrypted concurrently,
         // while the shared input and output remain strictly ordered.
         // Reuse the bounded set of buffers and zstd contexts for all blocks.
-        struct DecodeSlot {
-            encoded: Vec<u8>,
-            plain: Vec<u8>,
-            decoder: zstd::bulk::Decompressor<'static>,
-            expected: usize,
-            absolute: u64,
-            raw: bool,
-        }
         let workers = std::env::var("NSRP_NCZ_DECODE_WORKERS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
@@ -193,20 +226,9 @@ where
             .num_threads(workers)
             .build()
             .context("NCZBLOCK 복원 작업자 생성 실패")?;
-        let mut slots: Vec<DecodeSlot> = (0..workers)
-            .map(|_| {
-                Ok(DecodeSlot {
-                    encoded: Vec::new(),
-                    plain: vec![0; block_size],
-                    decoder: zstd::bulk::Decompressor::new()?,
-                    expected: 0,
-                    absolute: 0,
-                    raw: false,
-                })
-            })
-            .collect::<Result<_>>()?;
+        let mut slots: Vec<DecodeSlot> = (0..workers).map(|_| DecodeSlot::default()).collect();
         let trace = std::env::var_os("NSRP_STAGE14_PROFILE").is_some();
-        let total_start = Instant::now();
+        let total_start = trace.then(Instant::now);
         let (mut read_time, mut decode_time, mut write_time) =
             (Duration::ZERO, Duration::ZERO, Duration::ZERO);
         let mut index = 0usize;
@@ -215,8 +237,12 @@ where
                 bail!("작업이 중단되었습니다");
             }
             let batch = workers.min(count - index);
-            let started = Instant::now();
+            let started = trace.then(Instant::now);
             for (local, slot) in slots.iter_mut().take(batch).enumerate() {
+                ensure!(
+                    !cancel.load(Ordering::Relaxed),
+                    "NCZ reconstruction cancelled"
+                );
                 let block_index = index + local;
                 let expected = if block_index + 1 == count {
                     (block.decompressed_size - full_blocks) as usize
@@ -230,32 +256,33 @@ where
                 slot.absolute = NCZ_HEADER_SIZE as u64 + (block_index as u64) * block_size as u64;
                 slot.raw = slot.encoded.len() == expected;
             }
-            read_time += started.elapsed();
-            let started = Instant::now();
+            if let Some(started) = started {
+                read_time += started.elapsed();
+            }
+            let started = trace.then(Instant::now);
             pool.install(|| {
                 slots[..batch]
                     .par_iter_mut()
                     .try_for_each(|slot| -> Result<()> {
-                        let decoded = if slot.raw {
-                            &mut slot.encoded[..]
-                        } else {
-                            let written = slot
-                                .decoder
-                                .decompress_to_buffer(
-                                    &slot.encoded,
-                                    &mut slot.plain[..slot.expected],
-                                )
-                                .context("NCZBLOCK zstd 해제 실패")?;
-                            ensure!(written == slot.expected, "NCZBLOCK 해제 크기 불일치");
-                            &mut slot.plain[..slot.expected]
-                        };
-                        crypt_sections_in_place(decoded, slot.absolute, &header.sections)?;
+                        ensure!(
+                            !cancel.load(Ordering::Relaxed),
+                            "NCZ reconstruction cancelled"
+                        );
+                        let absolute = slot.absolute;
+                        let decoded = slot.decode()?;
+                        crypt_sections_in_place(decoded, absolute, &header.sections)?;
                         Ok(())
                     })
             })?;
-            decode_time += started.elapsed();
-            let started = Instant::now();
+            if let Some(started) = started {
+                decode_time += started.elapsed();
+            }
+            let started = trace.then(Instant::now);
             for slot in slots.iter().take(batch) {
+                ensure!(
+                    !cancel.load(Ordering::Relaxed),
+                    "NCZ reconstruction cancelled"
+                );
                 if slot.raw {
                     out.write_all(&slot.encoded)?;
                 } else {
@@ -264,16 +291,23 @@ where
                 processed += slot.expected as u64;
                 progress(processed, block.decompressed_size);
             }
-            write_time += started.elapsed();
+            if let Some(started) = started {
+                write_time += started.elapsed();
+            }
             index += batch;
         }
-        if trace {
+        if let Some(total_start) = total_start {
             eprintln!(
-                "STAGE14_NCZ_RESTORE_PROFILE blocks={count} workers={workers} total_ms={} read_ms={} zstd_crypt_ms={} write_ms={}",
+                "STAGE14_NCZ_RESTORE_PROFILE blocks={count} workers={workers} total_ms={} read_ms={} zstd_crypt_ms={} write_ms={} plain_buffer_bytes={} decoder_slots={}",
                 total_start.elapsed().as_millis(),
                 read_time.as_millis(),
                 decode_time.as_millis(),
-                write_time.as_millis()
+                write_time.as_millis(),
+                slots
+                    .iter()
+                    .map(|slot| slot.plain.capacity())
+                    .sum::<usize>(),
+                slots.iter().filter(|slot| slot.decoder.is_some()).count()
             );
         }
         if processed != block.decompressed_size {
@@ -998,6 +1032,40 @@ mod stage14_tests {
         let expected: [u8; 32] = Sha256::digest(&body).into();
         ensure!(digest == expected);
         Ok((nca, compressed.into_inner()))
+    }
+
+    #[test]
+    fn stage2910_raw_slots_do_not_allocate_unused_decode_buffers() -> Result<()> {
+        let mut slot = DecodeSlot {
+            encoded: vec![17; 16384],
+            expected: 16384,
+            raw: true,
+            ..Default::default()
+        };
+        assert_eq!(slot.decode()?, &[17; 16384]);
+        assert_eq!(slot.plain.capacity(), 0);
+        assert!(slot.decoder.is_none());
+        for size in [16384, 8192, 32768, 137] {
+            let bytes = vec![9; size];
+            slot.encoded = zstd::bulk::compress(&bytes, 3)?;
+            slot.raw = false;
+            slot.expected = size;
+            assert_eq!(slot.decode()?, bytes);
+            assert!(slot.plain.capacity() >= size);
+            assert!(slot.decoder.is_some());
+        }
+        let capacity = slot.plain.capacity();
+        slot.encoded = vec![31; 257];
+        slot.expected = 257;
+        slot.raw = true;
+        assert_eq!(slot.decode()?, &[31; 257]);
+        assert_eq!(slot.plain.capacity(), capacity);
+        slot.expected = 258;
+        assert!(slot.decode().is_err());
+        println!(
+            "STAGE2910 raw initial plain_bytes=0 decoder_slots=0; mixed and short blocks exact"
+        );
+        Ok(())
     }
 
     #[test]

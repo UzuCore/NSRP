@@ -211,6 +211,20 @@ fn verified_card_tier(logical_bytes: u64) -> Option<(u64, u8)> {
     .find(|(capacity, _)| last_sector_byte <= *capacity)
 }
 
+pub(crate) fn validate_card_capacity_floor(entries: &[(String, u64)]) -> Result<()> {
+    let floor = entries
+        .iter()
+        .try_fold(ROOT_OFFSET + ROOT_HASH_SIZE, |sum, (_, len)| {
+            sum.checked_add(*len)
+        })
+        .context("XCI capacity estimate overflow")?;
+    ensure!(
+        floor <= CARD_32GIB + 0x200,
+        "XCI content exceeds the maximum validated card capacity"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 struct VerifiedHeaderPreset {
     package_id: u64,
@@ -429,25 +443,41 @@ pub(crate) struct XciSource {
     pub length: u64,
 }
 
-fn inspect_supported_sources(
+/// One validated direct-source layout. The source cache still checks
+/// regular-file type, reparse status, bounds, and stable handles when
+/// copying; this avoids repeating the entire metadata scan and sort.
+pub(crate) struct PreparedDirectXci {
+    files: Vec<XciSource>,
+    preset: VerifiedHeaderPreset,
+    bytes: u64,
+}
+impl PreparedDirectXci {
+    pub(crate) fn size(&self) -> u64 {
+        self.bytes
+    }
+    pub(crate) fn write(&self, staged: &Path, cancel: &AtomicBool) -> Result<()> {
+        build_default_xci_verified_files(staged, &self.files, self.preset, cancel)
+    }
+}
+pub(crate) fn prepare_direct_xci(
     sources: &[XciSource],
     game_info: &[u8],
-) -> Result<Option<Vec<XciSource>>> {
-    if verified_header_preset(game_info).is_none() {
+) -> Result<Option<PreparedDirectXci>> {
+    let Some(preset) = verified_header_preset(game_info) else {
         return Ok(None);
-    }
+    };
     let Some(files) = inspect_partition_sources(sources, true)? else {
         return Ok(None);
     };
-    let bytes = default_layout_size(
-        files
-            .iter()
-            .map(|source| (source.name.as_str(), source.length)),
-    )?;
+    let bytes = default_layout_size(files.iter().map(|s| (s.name.as_str(), s.length)))?;
     if verified_card_tier(bytes).is_none() {
         return Ok(None);
     }
-    Ok(Some(files))
+    Ok(Some(PreparedDirectXci {
+        files,
+        preset,
+        bytes,
+    }))
 }
 
 // An independently read-back zero-length HFS0 auxiliary record carries
@@ -616,18 +646,39 @@ pub(crate) fn planned_partitioned_layout_size(
     )?))
 }
 
+#[cfg(test)]
 pub(crate) fn supports_sources(sources: &[XciSource], game_info: &[u8]) -> Result<bool> {
-    Ok(inspect_supported_sources(sources, game_info)?.is_some())
+    Ok(prepare_direct_xci(sources, game_info)?.is_some())
 }
 
 /// Virtual secure-partition sources are decoded directly into an XCI stream.
 /// Each tuple is the on-card filename and *reconstructed* byte length. This
 /// format gate is deliberately the same as the Stage32 native card tier.
-fn inspect_virtual_sources(
-    sources: &[(String, u64)],
+pub(crate) struct PreparedVirtualXci<'a> {
+    sources: &'a [(String, u64)],
+    order: Vec<usize>,
+    preset: VerifiedHeaderPreset,
+    bytes: u64,
+}
+impl PreparedVirtualXci<'_> {
+    pub(crate) fn size(&self) -> u64 {
+        self.bytes
+    }
+    pub(crate) fn write<F>(&self, staged: &Path, cancel: &AtomicBool, write_entry: F) -> Result<()>
+    where
+        F: FnMut(usize, &mut File) -> Result<()>,
+    {
+        write_prepared_virtual_xci(staged, self, cancel, write_entry)
+    }
+}
+pub(crate) fn prepare_virtual_xci<'a>(
+    sources: &'a [(String, u64)],
     game_info: &[u8],
-) -> Result<Option<Vec<usize>>> {
-    if verified_header_preset(game_info).is_none() || sources.is_empty() || sources.len() > 16_384 {
+) -> Result<Option<PreparedVirtualXci<'a>>> {
+    let Some(preset) = verified_header_preset(game_info) else {
+        return Ok(None);
+    };
+    if sources.is_empty() || sources.len() > 16_384 {
         return Ok(None);
     }
     let mut names = HashSet::new();
@@ -653,27 +704,28 @@ fn inspect_virtual_sources(
     if verified_card_tier(total).is_none() {
         return Ok(None);
     }
-    Ok(Some(order))
+    Ok(Some(PreparedVirtualXci {
+        sources,
+        order,
+        preset,
+        bytes: total,
+    }))
 }
 
 pub(crate) fn supports_virtual_sources(
     sources: &[(String, u64)],
     game_info: &[u8],
 ) -> Result<bool> {
-    Ok(inspect_virtual_sources(sources, game_info)?.is_some())
+    Ok(prepare_virtual_xci(sources, game_info)?.is_some())
 }
 
 /// Exact size estimate for the native writer's disk-space preflight.
+#[cfg(test)]
 pub(crate) fn planned_default_layout_size(
     sources: &[(String, u64)],
     game_info: &[u8],
 ) -> Result<Option<u64>> {
-    let Some(order) = inspect_virtual_sources(sources, game_info)? else {
-        return Ok(None);
-    };
-    Ok(Some(default_layout_size(
-        order.iter().map(|&i| (sources[i].0.as_str(), sources[i].1)),
-    )?))
+    Ok(prepare_virtual_xci(sources, game_info)?.map(|plan| plan.size()))
 }
 
 fn write_empty_partition(file: &mut File) -> Result<()> {
@@ -704,6 +756,7 @@ struct StableXciSource {
     path: PathBuf,
     file: File,
     stamp: crate::atomic_file::SourceStamp,
+    position: u64,
 }
 #[derive(Default)]
 struct XciSourceCache {
@@ -711,6 +764,8 @@ struct XciSourceCache {
     stamps: HashMap<PathBuf, crate::atomic_file::SourceStamp>,
     #[cfg(test)]
     opens: usize,
+    #[cfg(test)]
+    seeks: usize,
 }
 impl XciSourceCache {
     fn copy(
@@ -764,6 +819,7 @@ impl XciSourceCache {
                 path: source.path.clone(),
                 file: input,
                 stamp,
+                position: 0,
             }
         };
         ensure!(
@@ -773,7 +829,13 @@ impl XciSourceCache {
                 .is_some_and(|end| end <= entry.stamp.length),
             "XCI source changed before copy"
         );
-        entry.file.seek(SeekFrom::Start(source.offset))?;
+        if entry.position != source.offset {
+            entry.file.seek(SeekFrom::Start(source.offset))?;
+            #[cfg(test)]
+            {
+                self.seeks += 1;
+            }
+        }
         let mut copied = 0u64;
         while copied < source.length {
             ensure!(!cancel.load(Ordering::Relaxed), "XCI copy cancelled");
@@ -787,6 +849,7 @@ impl XciSourceCache {
             crate::atomic_file::SourceStamp::capture(&entry.file)? == entry.stamp,
             "XCI source changed during member copy"
         );
+        entry.position = source.offset + source.length;
         self.active.push_back(entry);
         Ok(())
     }
@@ -948,7 +1011,8 @@ pub(crate) fn build_verified_xci(
     cache.finish()
 }
 
-/// Write native XCI from bounded source regions rather than per-NCA copies.
+/// Test/reference wrapper for a prepared direct-source layout.
+#[cfg(test)]
 pub(crate) fn build_default_xci_from_sources(
     staged: &Path,
     sources: &[XciSource],
@@ -956,10 +1020,9 @@ pub(crate) fn build_default_xci_from_sources(
     cancel: &AtomicBool,
 ) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    let files = inspect_supported_sources(sources, game_info)?
-        .context("Native XCI source layout not supported")?;
-    let preset = verified_header_preset(game_info).context("Native XCI preset not supported")?;
-    build_default_xci_verified_files(staged, &files, preset, cancel)
+    prepare_direct_xci(sources, game_info)?
+        .context("Native XCI source layout not supported")?
+        .write(staged, cancel)
 }
 
 fn build_default_xci_verified_files(
@@ -986,24 +1049,37 @@ fn build_default_xci_verified_files(
 /// decoded NCZ files. The entry writer must finish at the exact declared
 /// output position; HFS0 hashes are computed *after* it returns, so a
 /// verified legacy NCA header can be patched while still in this callback.
+#[cfg(test)]
 pub(crate) fn build_default_xci_from_virtual_sources<F>(
     staged: &Path,
     sources: &[(String, u64)],
     game_info: &[u8],
+    cancel: &AtomicBool,
+    write_entry: F,
+) -> Result<()>
+where
+    F: FnMut(usize, &mut File) -> Result<()>,
+{
+    prepare_virtual_xci(sources, game_info)?
+        .context("Native XCI virtual layout not supported")?
+        .write(staged, cancel, write_entry)
+}
+fn write_prepared_virtual_xci<F>(
+    staged: &Path,
+    plan: &PreparedVirtualXci<'_>,
     cancel: &AtomicBool,
     mut write_entry: F,
 ) -> Result<()>
 where
     F: FnMut(usize, &mut File) -> Result<()>,
 {
-    let ordered = inspect_virtual_sources(sources, game_info)?
-        .context("Native XCI virtual layout not supported")?;
+    let ordered = &plan.order;
+    let sources = plan.sources;
     let names = ordered
         .iter()
         .map(|index| sources[*index].0.clone())
         .collect::<Vec<_>>();
-    let preset = verified_header_preset(game_info).context("Native XCI preset not supported")?;
-    build_default_xci_streamed_contents(staged, &names, preset, cancel, |sorted_index, out| {
+    build_default_xci_streamed_contents(staged, &names, plan.preset, cancel, |sorted_index, out| {
         let original_index = ordered[sorted_index];
         let expected_size = sources[original_index].1;
         let start = out.stream_position()?;
@@ -1194,6 +1270,66 @@ where
 mod tests {
     use super::*;
     use std::io::BufReader;
+
+    #[test]
+    fn stage2920_prepared_layout_and_contiguous_source_positions() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("source.nsp");
+        let data = (0..65536).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        fs::write(&source, &data)?;
+        let cancel = AtomicBool::new(false);
+        let entries = (0..64)
+            .map(|i| XciSource {
+                name: format!("{i:02}.nca"),
+                path: source.clone(),
+                offset: i * 1024,
+                length: 1024,
+            })
+            .collect::<Vec<_>>();
+        let plan = prepare_direct_xci(&entries, GAME_INFO_PRESET)?.context("prepared direct")?;
+        let virtual_entries = entries
+            .iter()
+            .map(|e| (e.name.clone(), e.length))
+            .collect::<Vec<_>>();
+        let virtual_plan =
+            prepare_virtual_xci(&virtual_entries, GAME_INFO_PRESET)?.context("prepared virtual")?;
+        assert_eq!(plan.size(), virtual_plan.size());
+        let mut cache = XciSourceCache::default();
+        let mut output = tempfile::tempfile()?;
+        let mut scratch = [0; 257];
+        for e in &entries {
+            cache.copy(&mut output, e, &cancel, &mut scratch)?;
+        }
+        assert_eq!(cache.opens, 1);
+        assert_eq!(cache.seeks, 0);
+        for e in entries.iter().rev().take(3) {
+            cache.copy(&mut output, e, &cancel, &mut scratch)?;
+        }
+        assert_eq!(cache.seeks, 3);
+        cache.finish()?;
+        output.seek(SeekFrom::Start(0))?;
+        let mut got = Vec::new();
+        output.read_to_end(&mut got)?;
+        let mut expected = data.clone();
+        for e in entries.iter().rev().take(3) {
+            expected.extend_from_slice(&data[e.offset as usize..(e.offset + e.length) as usize]);
+        }
+        assert_eq!(got, expected);
+        let direct = tmp.path().join("direct.xci");
+        let virtual_path = tmp.path().join("virtual.xci");
+        plan.write(&direct, &cancel)?;
+        virtual_plan.write(&virtual_path, &cancel, |i, out| {
+            let e = &entries[i];
+            out.write_all(&data[e.offset as usize..(e.offset + e.length) as usize])?;
+            Ok(())
+        })?;
+        assert_eq!(fs::metadata(&direct)?.len(), plan.size());
+        assert_eq!(&fs::read(&direct)?[256..], &fs::read(&virtual_path)?[256..]);
+        assert!(validate_card_capacity_floor(&[("huge.nca".into(), CARD_32GIB + 512)]).is_err());
+        assert!(validate_card_capacity_floor(&[("overflow.nca".into(), u64::MAX)]).is_err());
+        println!("STAGE2920_XCI exact=true contiguous_members=64 seek_calls=0 random_seek_calls=3");
+        Ok(())
+    }
 
     #[test]
     fn stage2320_xci_reuses_bounded_stable_source_handles() -> Result<()> {

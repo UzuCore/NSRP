@@ -35,6 +35,7 @@ struct State {
     ctx: egui::Context,
     queue: VecDeque<crate::NativeDropPayload>,
     rejected: bool,
+    form_visible: bool,
 }
 thread_local! {
     static SHELL: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -67,6 +68,7 @@ impl ShellBridge {
                 ctx: ctx.clone(),
                 queue: VecDeque::new(),
                 rejected: false,
+                form_visible: true,
             })
         });
         unsafe {
@@ -103,6 +105,16 @@ impl ShellBridge {
     }
     pub(super) fn ole_available(&self) -> bool {
         self.ole.is_some()
+    }
+    pub(super) fn set_form_visible(&self, visible: bool) {
+        SHELL.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut().filter(|s| s.hwnd == self.hwnd) {
+                state.form_visible = visible;
+                if !visible {
+                    state.queue.clear();
+                }
+            }
+        });
     }
     pub(super) fn drain(&self, scale: f32) -> (Vec<crate::NativeDropPayload>, bool) {
         SHELL.with(|slot| {
@@ -245,7 +257,7 @@ fn active_drop(hwnd: HWND, pt: POINTL) -> Option<(i32, i32, u64)> {
     }
     SHELL.with(|slot| {
         let slot = slot.try_borrow().ok()?;
-        let state = slot.as_ref().filter(|s| s.hwnd == hwnd)?;
+        let state = slot.as_ref().filter(|s| s.hwnd == hwnd && s.form_visible)?;
         let (x, y) = screen_position(hwnd, pt, state.scale)?;
         Some((x, y, crate::DROP_CONTEXT_GENERATION.load(Ordering::SeqCst)))
     })
@@ -344,7 +356,7 @@ impl IDropTarget_Impl for OleTarget_Impl {
             };
             let Some(state) = slot
                 .as_mut()
-                .filter(|s| s.hwnd == self.hwnd && s.queue.len() < MAX_QUEUE)
+                .filter(|s| s.hwnd == self.hwnd && s.form_visible && s.queue.len() < MAX_QUEUE)
             else {
                 return false;
             };
@@ -395,7 +407,7 @@ unsafe extern "system" fn subclass(
             if let Ok(mut slot) = slot.try_borrow_mut()
                 && let Some(state) = slot.as_mut().filter(|s| s.hwnd == hwnd)
             {
-                if state.queue.len() < MAX_QUEUE {
+                if state.form_visible && state.queue.len() < MAX_QUEUE {
                     if let Some(payload) = receive(hwnd, drop.0, state.scale) {
                         state.queue.push_back(payload);
                     } else {
@@ -554,6 +566,32 @@ mod tests {
             .map(std::fs::canonicalize)
             .collect::<std::io::Result<Vec<_>>>()?;
         assert_eq!(resolved, expected);
+        // The native OLE object uses physical pixels, including an
+        // application zoom factor. The route remains the same at each DPI.
+        for scale in [0.75, 1.25, 1.5, 2.] {
+            bridge.drain(scale);
+            let mut scaled_effect = DROPEFFECT_COPY;
+            let pt = point((400. * scale) as i32, (140. * scale) as i32);
+            unsafe {
+                target.DragEnter(&data, keys, pt, &raw mut scaled_effect)?;
+                assert_eq!(scaled_effect, DROPEFFECT_COPY);
+                target.Drop(&data, keys, pt, &raw mut scaled_effect)?;
+            }
+            assert_eq!(scaled_effect, DROPEFFECT_COPY);
+            let (payloads, rejected) = bridge.drain(scale);
+            assert!(!rejected);
+            assert_eq!(payloads.len(), 1);
+            assert_eq!((payloads[0].x, payloads[0].y), (400, 140));
+        }
+        bridge.drain(1.);
+        bridge.set_form_visible(false);
+        effect = DROPEFFECT_COPY;
+        unsafe {
+            target.DragEnter(&data, keys, point(100, 100), &raw mut effect)?;
+        }
+        assert_eq!(effect, DROPEFFECT_NONE);
+        assert!(bridge.drain(1.).0.is_empty());
+        bridge.set_form_visible(true);
         effect = DROPEFFECT_COPY;
         unsafe {
             target.DragEnter(&data, keys, point(100, 100), &raw mut effect)?;

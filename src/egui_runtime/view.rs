@@ -26,10 +26,31 @@ const TAB_NAMES: [&str; 9] = [
 ];
 const TAB_WIDTHS: [f32; 9] = [48., 60., 48., 48., 48., 48., 76., 48., 48.];
 
+// Keep the main form's existing coordinates at every DPI. A narrower
+// log column is preferable to shrinking both panes to tiny text.
+const FORM_WIDTH: f32 = 850.;
+const SPLIT_MIN_WIDTH: f32 = 1130.;
+const DESIGN_HEIGHT: f32 = 760.;
+
+fn fit_zoom(native_size: egui::Vec2) -> f32 {
+    let height_fit = (native_size.y / DESIGN_HEIGHT).clamp(0.5, 1.);
+    let width = if native_size.x / height_fit >= SPLIT_MIN_WIDTH {
+        SPLIT_MIN_WIDTH
+    } else {
+        FORM_WIDTH
+    };
+    (native_size.x / width).min(height_fit).clamp(0.5, 1.)
+}
+
+fn compact_layout(logical_width: f32) -> bool {
+    logical_width + 0.5 < SPLIT_MIN_WIDTH
+}
+
 pub(super) struct View {
     app: AppWindow,
     language: i32,
     last_input: String,
+    compact_logs: bool,
     #[cfg(windows)]
     shell: Option<win::ShellBridge>,
 }
@@ -99,6 +120,7 @@ impl View {
             app,
             language: 0,
             last_input: String::new(),
+            compact_logs: false,
             #[cfg(windows)]
             shell: None,
         }
@@ -109,11 +131,38 @@ impl View {
         ui.painter().rect_filled(root, 0., BG);
         let app = AppWindow(self.app.0.clone());
         let modal_open = app.get_popup_open() || app.get_about_open() || app.get_recovery_open();
+        let width = root.width().max(FORM_WIDTH);
+        let compact = compact_layout(width);
+        if !compact {
+            self.compact_logs = false;
+        }
         let mut background = child(ui, root, "main");
         if modal_open {
             background.disable();
         }
-        self.menu(&mut background, o);
+        self.menu(&mut background, o, width);
+        if compact {
+            let label = if self.compact_logs {
+                "작업 화면"
+            } else {
+                "작업 로그"
+            };
+            if btn(&mut background, o, width - 110., 1., 100., 24., label) {
+                self.compact_logs = !self.compact_logs;
+                #[cfg(windows)]
+                crate::DROP_CONTEXT_GENERATION.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(shell) = &self.shell {
+            shell.set_form_visible(!self.compact_logs);
+        }
+        if self.compact_logs {
+            self.logs(&mut background, o, &app, 10., width - 20.);
+            self.footer(&mut background, o, &app, width);
+            self.dialogs(ui.ctx(), &app);
+            return;
+        }
         let tab = app.get_selected_tab().clamp(0, 8);
         let locked = app.get_busy() || crate::ui_has_background_analysis(&app);
         let main = rect(o, 10., 32., 835., 697.);
@@ -161,13 +210,15 @@ impl View {
         }
         self.options(&mut form, base, &app, tab);
         self.actions(&mut background, base, &app, tab, locked);
-        self.logs(&mut background, o, &app);
-        self.footer(&mut background, o, &app);
+        if !compact {
+            self.logs(&mut background, o, &app, 850., width - 860.);
+        }
+        self.footer(&mut background, o, &app, width);
         self.dialogs(ui.ctx(), &app);
     }
-    fn menu(&self, ui: &mut Ui, o: egui::Pos2) {
+    fn menu(&self, ui: &mut Ui, o: egui::Pos2, width: f32) {
         let app = &self.app;
-        let r = rect(o, 0., 0., 1390., 22.);
+        let r = rect(o, 0., 0., width - 120., 26.);
         let mut menu = child(ui, r, "menu");
         egui::MenuBar::new().ui(&mut menu, |ui| {
             ui.menu_button("파일", |ui| {
@@ -777,16 +828,16 @@ impl View {
             }
         }
     }
-    fn logs(&self, ui: &mut Ui, o: egui::Pos2, app: &AppWindow) {
-        let p = rect(o, 850., 32., 540., 697.);
+    fn logs(&self, ui: &mut Ui, o: egui::Pos2, app: &AppWindow, x: f32, width: f32) {
+        let p = rect(o, x, 32., width, 697.);
         panel(ui, p, PANEL);
         ui.painter()
-            .rect_filled(rect(o, 851., 33., 538., 24.), 0., HEADER);
-        text(ui, o, 860., 34., 400., "작업 로그", true);
-        if btn(ui, o, 1300., 33., 80., 23., "로그 지우기") {
+            .rect_filled(rect(o, x + 1., 33., width - 2., 24.), 0., HEADER);
+        text(ui, o, x + 10., 34., width - 104., "작업 로그", true);
+        if btn(ui, o, x + width - 90., 33., 80., 23., "로그 지우기") {
             app.invoke_clear_log();
         }
-        let r = rect(o, 852., 57., 534., 668.);
+        let r = rect(o, x + 2., 57., width - 6., 668.);
         panel(ui, r, Color32::WHITE);
         let mut c = child(ui, r.shrink(5.), "logs");
         c.spacing_mut().item_spacing.y = 0.;
@@ -814,9 +865,10 @@ impl View {
                 }
             });
     }
-    fn footer(&self, ui: &mut Ui, o: egui::Pos2, app: &AppWindow) {
-        text(ui, o, 12., 737., 900., &app.get_status_text(), false);
-        let bar = rect(o, 984., 741., 180., 14.);
+    fn footer(&self, ui: &mut Ui, o: egui::Pos2, app: &AppWindow, width: f32) {
+        let bar_x = width - 416.;
+        text(ui, o, 12., 737., bar_x - 24., &app.get_status_text(), false);
+        let bar = rect(o, bar_x, 741., 180., 14.);
         let progress = app.get_progress().clamp(0., 1.);
         panel(ui, bar, Color32::from_gray(226));
         if progress > 0. {
@@ -844,7 +896,15 @@ impl View {
             Sense::hover(),
         )
         .on_hover_text(format!("{:.1}%", progress * 100.));
-        text(ui, o, 1174., 737., 214., &app.get_resource_text(), false);
+        text(
+            ui,
+            o,
+            width - 226.,
+            737.,
+            214.,
+            &app.get_resource_text(),
+            false,
+        );
     }
     fn dialogs(&self, ctx: &egui::Context, app: &AppWindow) {
         if !(app.get_popup_open() || app.get_about_open() || app.get_recovery_open()) {
@@ -857,15 +917,10 @@ impl View {
             let confirm = app.get_popup_confirm();
             let mut answer = None;
             egui::Modal::new(Id::unique("message")).show(ctx, |ui| {
-                ui.set_width(580.);
-                ui.horizontal(|ui| {
-                    ui.heading(app.get_popup_title());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("×").clicked() {
-                            answer = Some(false);
-                        }
-                    });
-                });
+                ui.set_width(dialog_width(ctx, 580.));
+                if dialog_title(ui, &app.get_popup_title()) {
+                    answer = Some(false);
+                }
                 ui.separator();
                 ScrollArea::vertical()
                     .max_height(242.)
@@ -895,8 +950,8 @@ impl View {
         } else if app.get_about_open() {
             let mut close = escape;
             egui::Modal::new(Id::unique("about")).show(ctx, |ui| {
-                ui.set_width(580.);
-                ui.heading("NSRP 정보");
+                ui.set_width(dialog_width(ctx, 580.));
+                close |= dialog_title(ui, "NSRP 정보");
                 ui.separator();
                 ScrollArea::vertical().max_height(210.).show(ui, |ui| {
                     ui.add(Label::new(app.get_about_details()).wrap().selectable(true));
@@ -914,8 +969,8 @@ impl View {
         } else if app.get_recovery_open() {
             let mut close = escape;
             egui::Modal::new(Id::unique("recovery")).show(ctx,|ui|{
-                ui.set_width(1000.);
-                ui.horizontal(|ui|{ui.heading("Program 복구 이력 (읽기 전용)");ui.with_layout(Layout::right_to_left(Align::Center),|ui|{if ui.button("×").clicked(){close=true;}});});
+                ui.set_width(dialog_width(ctx,1000.));
+                close |= dialog_title(ui,"Program 복구 이력 (읽기 전용)");
                 ui.colored_label(RED,"원본/백업/임시 폴더를 직접 대조하기 전에는 이동·삭제·자동 복원을 수행하지 마세요.");
                 ui.horizontal(|ui|{
                     ui.label("검사 위치:");
@@ -954,7 +1009,11 @@ impl View {
     }
     #[cfg(windows)]
     fn drop_payload(&self, payload: crate::NativeDropPayload) {
-        if self.app.get_popup_open() || self.app.get_about_open() || self.app.get_recovery_open() {
+        if self.compact_logs
+            || self.app.get_popup_open()
+            || self.app.get_about_open()
+            || self.app.get_recovery_open()
+        {
             return;
         }
         crate::apply_native_drop(&self.app, payload);
@@ -1004,10 +1063,8 @@ impl eframe::App for View {
         }
         let size = ctx.content_rect().size();
         let current = ctx.zoom_factor();
-        let target = (size.x * current / 1400.)
-            .min(size.y * current / 760.)
-            .clamp(0.50, 1.0);
-        if (current - target).abs() > 0.015 {
+        let target = fit_zoom(size * current);
+        if (current - target).abs() > 0.001 {
             ctx.set_zoom_factor(target);
         }
     }
@@ -1017,6 +1074,29 @@ impl eframe::App for View {
             ui.ctx().request_repaint();
         }
     }
+}
+
+fn dialog_width(ctx: &egui::Context, preferred: f32) -> f32 {
+    preferred.min((ctx.content_rect().width() - 48.).max(240.))
+}
+
+fn dialog_title(ui: &mut Ui, title: &str) -> bool {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
+    let close_rect = Rect::from_min_size(pos2(r.right() - 30., r.top()), vec2(30., 30.));
+    let label_rect = Rect::from_min_max(r.min, pos2(close_rect.left() - 8., r.bottom()));
+    let mut label = child(ui, label_rect, "dialog-heading");
+    label.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.add(Label::new(RichText::new(title).heading()).truncate())
+            .on_hover_text(title);
+    });
+    let mut close = child(ui, close_rect, "dialog-close");
+    close
+        .put(
+            close_rect,
+            Button::new(RichText::new("×").size(20.)).min_size(close_rect.size()),
+        )
+        .on_hover_text("닫기")
+        .clicked()
 }
 
 fn rect(o: egui::Pos2, x: f32, y: f32, w: f32, h: f32) -> Rect {
@@ -1120,33 +1200,57 @@ fn path_list(
     panel(ui, r, Color32::WHITE);
     let mut c = child(ui, r.shrink(3.), id);
     c.spacing_mut().item_spacing.y = 0.;
-    c.spacing_mut().button_padding = vec2(6., 1.);
+    // Full-row interaction with left-aligned paths. A center-aligned
+    // button hides the informative beginning of every long path.
+    if *selected >= 0 && (*selected as usize) >= rows.row_count() {
+        *selected = -1;
+    }
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .id_salt(id)
         .show_rows(&mut c, 22., rows.row_count(), |ui, range| {
             for i in range {
                 if let Some(row) = rows.row_data(i) {
-                    let res = ui.add_sized(
-                        [ui.available_width(), 22.],
-                        Button::new(&row.text)
-                            .selected(*selected == i as i32)
-                            .fill(if *selected == i as i32 {
-                                ROW_SELECT
-                            } else {
-                                Color32::WHITE
-                            })
-                            .stroke(Stroke::NONE)
-                            .truncate(),
-                    );
-                    if res.clicked() {
-                        *selected = i as i32;
-                    }
-                    res.on_hover_text(row.text);
+                    ui.push_id(i, |ui| {
+                        let (r, res) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::click());
+                        let chosen = *selected == i as i32;
+                        let fill = if chosen {
+                            ROW_SELECT
+                        } else if res.hovered() {
+                            Color32::from_rgb(239, 246, 255)
+                        } else if i % 2 == 1 {
+                            Color32::from_gray(249)
+                        } else {
+                            Color32::WHITE
+                        };
+                        ui.painter().rect_filled(r, 2., fill);
+                        let mut label = child(
+                            ui,
+                            Rect::from_min_max(r.min + vec2(6., 0.), r.max - vec2(5., 0.)),
+                            "path",
+                        );
+                        label.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(Label::new(&row.text).truncate().selectable(false));
+                        });
+                        res.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::Button,
+                                ui.is_enabled(),
+                                chosen,
+                                &row.text,
+                            )
+                        });
+                        if res.clicked() {
+                            *selected = i as i32;
+                        }
+                        res.on_hover_text(row.text);
+                    });
                 }
             }
         });
 }
+
 fn scroll_text(ui: &mut Ui, r: Rect, id: &str, s: &str) {
     panel(ui, r, Color32::WHITE);
     let mut c = child(ui, r.shrink(5.), id);
@@ -1236,6 +1340,16 @@ fn slider(ui: &mut Ui, b: egui::Pos2, x: f32, y: f32, value: &mut f32, max: f32)
             .show_value(false),
     );
 }
+const TABLE_ROW_HEIGHT: f32 = 22.;
+fn table_scroll(ui: &mut Ui) -> f32 {
+    let mut style = egui::style::ScrollStyle::solid();
+    style.bar_width = 9.;
+    style.bar_inner_margin = 4.;
+    style.bar_outer_margin = 0.;
+    let gutter = style.bar_width + style.bar_inner_margin + style.bar_outer_margin;
+    ui.spacing_mut().scroll = style;
+    gutter
+}
 fn column(ui: &mut Ui, base: egui::Pos2, x: f32, w: f32, h: f32, value: &str) {
     let r = rect(base, x, 0., w, h);
     let mut c = child(ui, r, ("column", x.to_bits()));
@@ -1258,26 +1372,41 @@ fn tree(
     mut click: impl FnMut(i32),
 ) {
     panel(ui, r, Color32::WHITE);
-    let header = rect(r.min, 1., 1., r.width() - 2., 24.);
-    ui.painter().rect_filled(header, 0., HEADER);
-    let mut h = child(ui, header, ("header", id));
-    column(&mut h, header.min, 23., 293., 24., "파일명");
-    column(&mut h, header.min, 324., 82., 24., "크기");
-    column(&mut h, header.min, 413., r.width() - 431., 24., "오프셋");
     let mut c = child(
         ui,
         rect(r.min, 1., 25., r.width() - 2., r.height() - 26.),
         id,
     );
+    let gutter = table_scroll(&mut c);
+    let header = rect(r.min, 1., 1., r.width() - 2., 24.);
+    ui.painter().rect_filled(header, 0., HEADER);
+    let mut h = child(
+        ui,
+        header.with_max_x(header.right() - gutter),
+        ("header", id),
+    );
+    column(&mut h, header.min, 23., 293., 24., "파일명");
+    column(&mut h, header.min, 324., 82., 24., "크기");
+    column(
+        &mut h,
+        header.min,
+        413.,
+        (header.width() - gutter - 417.).max(1.),
+        24.,
+        "오프셋",
+    );
     c.spacing_mut().item_spacing.y = 0.;
     ScrollArea::vertical()
         .id_salt(id)
         .auto_shrink([false, false])
-        .show_rows(&mut c, 18., rows.row_count(), |ui, range| {
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .show_rows(&mut c, TABLE_ROW_HEIGHT, rows.row_count(), |ui, range| {
             for i in range {
                 if let Some(row) = rows.row_data(i) {
-                    let (row_rect, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 18.), Sense::hover());
+                    let (row_rect, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), TABLE_ROW_HEIGHT),
+                        Sense::hover(),
+                    );
                     ui.push_id(i, |ui| {
                         if selectable && row.selected {
                             ui.painter().rect_filled(row_rect, 0., ROW_SELECT);
@@ -1286,14 +1415,28 @@ fn tree(
                                 .rect_filled(row_rect, 0., Color32::from_gray(249));
                         }
                         let mut row_ui = child(ui, row_rect, ("row", i));
-                        column(&mut row_ui, row_rect.min, 23., 293., 18., &row.name);
-                        column(&mut row_ui, row_rect.min, 324., 82., 18., &row.size);
+                        column(
+                            &mut row_ui,
+                            row_rect.min,
+                            23.,
+                            293.,
+                            TABLE_ROW_HEIGHT,
+                            &row.name,
+                        );
+                        column(
+                            &mut row_ui,
+                            row_rect.min,
+                            324.,
+                            82.,
+                            TABLE_ROW_HEIGHT,
+                            &row.size,
+                        );
                         column(
                             &mut row_ui,
                             row_rect.min,
                             413.,
-                            (row_rect.width() - 413.).max(1.),
-                            18.,
+                            (row_rect.width() - 417.).max(1.),
+                            TABLE_ROW_HEIGHT,
                             &row.offset,
                         );
                         if selectable
@@ -1337,37 +1480,49 @@ fn content_columns(ui: &mut Ui, base: egui::Pos2, w: f32, h: f32, dlc: bool, fie
 }
 fn content_table(ui: &mut Ui, r: Rect, rows: &ModelRc<ContentRow>, dlc: bool) {
     panel(ui, r, Color32::WHITE);
-    let header = rect(r.min, 1., 1., r.width() - 2., 24.);
-    ui.painter().rect_filled(header, 0., HEADER);
-    let mut h = child(ui, header, ("content-header", dlc));
-    content_columns(
-        &mut h,
-        header.min,
-        header.width(),
-        24.,
-        dlc,
-        ["#", "타이틀 ID", "버전", "최소 시스템 버전", "빌드 ID"],
-    );
     let mut c = child(
         ui,
         rect(r.min, 1., 25., r.width() - 2., r.height() - 26.),
         ("content", dlc),
     );
+    let gutter = table_scroll(&mut c);
+    let header = rect(r.min, 1., 1., r.width() - 2., 24.);
+    ui.painter().rect_filled(header, 0., HEADER);
+    let mut h = child(
+        ui,
+        header.with_max_x(header.right() - gutter),
+        ("content-header", dlc),
+    );
+    content_columns(
+        &mut h,
+        header.min,
+        header.width() - gutter,
+        24.,
+        dlc,
+        ["#", "타이틀 ID", "버전", "최소 시스템 버전", "빌드 ID"],
+    );
+
     c.spacing_mut().item_spacing.y = 0.;
     ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show_rows(&mut c, 18., rows.row_count(), |ui, range| {
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .show_rows(&mut c, TABLE_ROW_HEIGHT, rows.row_count(), |ui, range| {
             for i in range {
                 if let Some(row) = rows.row_data(i) {
-                    let (r, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 18.), Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), TABLE_ROW_HEIGHT),
+                        Sense::hover(),
+                    );
+                    if i % 2 == 1 {
+                        ui.painter().rect_filled(r, 0., Color32::from_gray(249));
+                    }
                     let mut row_ui = child(ui, r, ("content-row", i));
                     let index = (i + 1).to_string();
                     content_columns(
                         &mut row_ui,
                         r.min,
                         r.width(),
-                        18.,
+                        TABLE_ROW_HEIGHT,
                         dlc,
                         [
                             &index,
@@ -1549,6 +1704,102 @@ mod tests {
         let task = app.0.receiver.borrow().try_recv()?;
         task();
         assert_eq!(app.get_status_text(), "worker-complete");
+        Ok(())
+    }
+
+    #[test]
+    fn stage2840_adaptive_width_dpi_and_populated_rows() -> anyhow::Result<()> {
+        // Physical pixels / native DPI / application zoom must all lead
+        // to the same design coordinates. No system DPI settings are changed.
+        for native in [
+            vec2(1400., 760.),
+            vec2(950., 760.),
+            vec2(800., 520.),
+            vec2(1200., 650.),
+            vec2(1920., 1080.),
+        ] {
+            for dpi in [1., 1.25, 1.5, 2.] {
+                let physical = native * dpi;
+                let z = fit_zoom(physical / dpi);
+                let logical = physical / (dpi * z);
+                assert!(logical.x + 0.5 >= FORM_WIDTH && logical.y + 0.5 >= DESIGN_HEIGHT);
+                if native == vec2(950., 760.) {
+                    assert_eq!(z, 1.);
+                    assert!(compact_layout(logical.x));
+                }
+                assert!((fit_zoom(logical * z) - z).abs() < 0.001);
+            }
+        }
+        let app = AppWindow::new()?;
+        app.set_selected_tab(5);
+        app.set_core_count(12);
+        app.set_compression_level(18.);
+        app.set_thread_count(4.);
+        app.set_input_items(ModelRc::new(VecModel::from(
+            (0..1000)
+                .map(|i| {
+                    StandardListViewItem::from(format!(
+                        "D:/Long library folder/Long package name {i:04}.nsp"
+                    ))
+                })
+                .collect::<Vec<_>>(),
+        )));
+        let ops = Rc::new(Cell::new(0));
+        let count = ops.clone();
+        app.on_start_operation(move |_| count.set(count.get() + 1));
+        let ctx = egui::Context::default();
+        super::super::fonts::install(&ctx);
+        let mut view = View::new(AppWindow(app.0.clone()), &ctx);
+        let narrow = |view: &mut View, events: Vec<Event>| {
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(950., 760.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| view.draw(ui),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let press = |view: &mut View, x: f32, y: f32| {
+            let pos = pos2(x, y);
+            narrow(view, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                narrow(
+                    view,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+            narrow(view, vec![]);
+        };
+        let output = narrow(&mut view, vec![]);
+        assert!(
+            output.shapes.len() < 1000,
+            "virtual row list must not render every row"
+        );
+        press(&mut view, 690., 125.);
+        assert_eq!(app.get_input_current(), 1);
+        press(&mut view, 890., 13.);
+        assert!(view.compact_logs);
+        press(&mut view, 400., 695.);
+        assert_eq!(ops.get(), 0);
+        press(&mut view, 890., 13.);
+        assert!(!view.compact_logs);
+        press(&mut view, 400., 695.);
+        assert_eq!(ops.get(), 1);
+        press(&mut view, 890., 13.);
+        assert!(view.compact_logs);
+        frame(&ctx, &mut view, vec![]);
+        assert!(!view.compact_logs, "wide view restores both panes");
+        println!(
+            "STAGE2840 adaptive geometry 20/20; 1000-row virtualization, full-row click, compact log safety PASS"
+        );
         Ok(())
     }
 
