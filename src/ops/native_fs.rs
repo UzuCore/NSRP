@@ -21,7 +21,7 @@ use crate::{
         container::{self, ContainerEntry},
         native_bktr::BktrVirtualReader,
         native_compressed::{CompressedBktrReader, validate_standalone_compressed_layout},
-        native_legacy::{StandaloneStorage, read_standalone_info},
+        native_legacy::{StandaloneStorage, read_pair_patch_info, read_standalone_info},
         native_meta::{
             SectionReader, partitionfs_integrity_required, skip_hash_romfs_prefix,
             supports_xts_partition, supports_xts_romfs, verify_partitionfs_hashes,
@@ -213,8 +213,13 @@ fn unpack_nca_region_selected(
     file.seek(SeekFrom::Start(nca_base))?;
     let mut header = [0u8; NCA_XTS_HEADER_SIZE];
     file.read_exact(&mut header)?;
-    let (info, storage) =
-        read_standalone_info(&mut file, nca_base, nca_size, &header, keys, Some(cancel))?;
+    let (info, storage) = if want_exefs && !want_romfs {
+        // A clear compound update's ExeFS is independently readable
+        // without its overlay base, including inside a package region.
+        read_pair_patch_info(&mut file, nca_base, nca_size, &header, keys, cancel)?
+    } else {
+        read_standalone_info(&mut file, nca_base, nca_size, &header, keys, Some(cancel))?
+    };
     ensure!(!info.sections.is_empty(), "NCA has no filesystem sections");
     let multiple_pfs = info
         .sections
@@ -521,8 +526,8 @@ fn unpack_patched_nca_impl(
     let patch_size = patch_stamp.length;
     let mut patch_header = [0u8; NCA_XTS_HEADER_SIZE];
     patch.read_exact(&mut patch_header)?;
-    let patch_info = read_extraction_header(&patch_header, keys)?;
-    validate_region_for_read(&patch_info, patch_size)?;
+    let (patch_info, patch_storage) =
+        read_pair_patch_info(&mut patch, 0, patch_size, &patch_header, keys, cancel)?;
     let sparse_patch = supports_sparse_patch_exefs(&patch_info, patch_size);
     // A complete replacement filesystem is independent of the base.
     if !patch_info.sections.iter().any(|section| {
@@ -547,8 +552,21 @@ fn unpack_patched_nca_impl(
     let base_size = base_stamp.length;
     let mut base_header = [0u8; NCA_XTS_HEADER_SIZE];
     base.read_exact(&mut base_header)?;
-    let base_info = read_extraction_header(&base_header, keys)?;
-    validate_region_for_read(&base_info, base_size)?;
+    let (base_info, base_storage) =
+        read_standalone_info(&mut base, 0, base_size, &base_header, keys, Some(cancel))?;
+    // NCA0 raw overlays address local headers before IVFC slicing. The
+    // standalone view is not an overlay source until separately qualified.
+    ensure!(
+        &base_info.decrypted_header[0x200..0x204] != b"NCA0",
+        "NCA0 raw base overlay not yet qualified"
+    );
+    let missing_base = NcaSection {
+        index: usize::MAX,
+        offset: 0,
+        size: 0,
+        encryption_type: 1,
+        counter: [0; 16],
+    };
     // Atmosphere NcaFileSystemDriver opens the original with the exact
     // patch filesystem index, not the first RomFS in the base NCA.
     let overlays = patch_info
@@ -595,14 +613,28 @@ fn unpack_patched_nca_impl(
         let original = base_info
             .sections
             .iter()
-            .find(|section| {
-                let fs = &base_info.decrypted_header
-                    [0x400 + section.index * 0x200..0x600 + section.index * 0x200];
-                section.index == overlay.index
-                    && (fs[2], fs[3]) == (0, 3)
-                    && (matches!(section.encryption_type, 1 | 3) || supports_xts_romfs(fs, section))
-            })
-            .context("Base Program has no matching supported RomFS section")?;
+            .find(|section| section.index == overlay.index);
+        let Some(original) = original else {
+            let pfs = &patch_info.decrypted_header
+                [0x400 + overlay.index * 0x200..0x600 + overlay.index * 0x200];
+            ensure!(
+                pfs[0xc8..0xe8].iter().any(|&b| b != 0),
+                "Missing base requires authenticated complete overlay"
+            );
+            // Zero-length source. The reader must prove all relocations
+            // are patch-only before the output can be created.
+            bases.push((&missing_base, false, None));
+            continue;
+        };
+        let original_fs = &base_info.decrypted_header
+            [0x400 + original.index * 0x200..0x600 + original.index * 0x200];
+        ensure!(
+            (original_fs[2], original_fs[3]) == (0, 3)
+                && (base_storage.is_legacy()
+                    || matches!(original.encryption_type, 1 | 3)
+                    || supports_xts_romfs(original_fs, original)),
+            "Base Program has no matching supported RomFS section"
+        );
         let at = 0x400 + original.index * 0x200;
         let fs = &base_info.decrypted_header[at..at + 0x200];
         let hash_at = 0x280 + original.index * 32;
@@ -623,7 +655,7 @@ fn unpack_patched_nca_impl(
         }
         // Qualified mapped or XTS base data must be bound to a declared
         // overlay IVFC. Zero-digest legacy overlays are not sufficient.
-        if sparse || original.encryption_type == 2 {
+        if sparse || original.encryption_type == 2 || base_storage.is_legacy() {
             let pfs = &patch_info.decrypted_header
                 [0x400 + overlay.index * 0x200..0x600 + overlay.index * 0x200];
             ensure!(
@@ -701,29 +733,56 @@ fn unpack_patched_nca_impl(
             )?;
         }
     }
-    let patch_key = if patch_info
-        .sections
-        .iter()
-        .any(|s| matches!(s.encryption_type, 3 | 4 | 6))
+    let patch_key = if !patch_storage.is_legacy()
+        && patch_info
+            .sections
+            .iter()
+            .any(|s| matches!(s.encryption_type, 3 | 4 | 6))
     {
         derive_section_key(&patch_info, keys)?
     } else {
         [0; 16]
     };
-    let base_ctr_key = bases
-        .iter()
-        .any(|(s, _, _)| s.encryption_type == 3)
-        .then(|| derive_section_key(&base_info, keys))
-        .transpose()?;
+    let base_ctr_key = (!base_storage.is_legacy()
+        && bases.iter().any(|(s, _, _)| s.encryption_type == 3))
+    .then(|| derive_section_key(&base_info, keys))
+    .transpose()?;
+
+    // Open missing-base overlays before creating even an independent
+    // companion ExeFS. Invalid references to NullStorage must fail in
+    // preflight, as the former same-index check did. Reuse validated
+    // readers, rather than parsing the relocation/crypto indexes twice.
+    let mut missing_readers = Vec::new();
+    for overlay in &overlays {
+        if !base_info.sections.iter().any(|b| b.index == overlay.index) {
+            ensure_not_cancelled(cancel)?;
+            let fs = &patch_info.decrypted_header
+                [0x400 + overlay.index * 0x200..0x600 + overlay.index * 0x200];
+            let reader = BktrVirtualReader::open_with_storage(
+                base_path,
+                patch_path,
+                &missing_base,
+                overlay,
+                fs,
+                None,
+                None,
+                None,
+                patch_key,
+                patch_storage.is_legacy(),
+            )?;
+            missing_readers.push((overlay.index, reader));
+        }
+    }
 
     let selected_exefs = if want_exefs && multiple_pfs && !allow_multiple {
-        Some(select_verified_program_exefs(
+        Some(select_verified_program_exefs_with_storage(
             &mut patch,
             0,
             patch_size,
             &patch_info,
             keys,
             cancel,
+            patch_storage,
         )?)
     } else {
         None
@@ -745,7 +804,11 @@ fn unpack_patched_nca_impl(
             }
             let (base_romfs, compressed_base, sparse_base) = bases
                 .iter()
-                .find(|(s, _, _)| s.index == section.index)
+                .find(|(s, _, _)| {
+                    s.index == section.index
+                        || (s.index == usize::MAX
+                            && !base_info.sections.iter().any(|b| b.index == section.index))
+                })
                 .context("Missing preflighted base")?;
             let base_key = if base_romfs.encryption_type == 3 {
                 base_ctr_key
@@ -757,14 +820,36 @@ fn unpack_patched_nca_impl(
             } else {
                 "romfs".to_owned()
             });
-            let mut reader = if base_romfs.encryption_type == 2 || sparse_base.is_some() {
-                let xts_key = (base_romfs.encryption_type == 2)
-                    .then(|| crate::formats::nca::derive_xts_section_key_for_read(&base_info, keys))
-                    .transpose()?;
+            let mut raw_base = (*base_romfs).clone();
+            if base_storage.is_legacy() {
+                raw_base.encryption_type = 1;
+            }
+            let xts_key = (raw_base.encryption_type == 2)
+                .then(|| crate::formats::nca::derive_xts_section_key_for_read(&base_info, keys))
+                .transpose()?;
+            let mut reader = if let Some(i) = missing_readers
+                .iter()
+                .position(|(slot, _)| *slot == section.index)
+            {
+                missing_readers.swap_remove(i).1
+            } else if patch_storage.is_legacy() {
+                BktrVirtualReader::open_with_storage(
+                    base_path,
+                    patch_path,
+                    &raw_base,
+                    section,
+                    fs,
+                    base_key,
+                    xts_key,
+                    sparse_base.clone(),
+                    patch_key,
+                    true,
+                )?
+            } else if xts_key.is_some() || sparse_base.is_some() {
                 BktrVirtualReader::open_with_base_crypto(
                     base_path,
                     patch_path,
-                    base_romfs,
+                    &raw_base,
                     section,
                     fs,
                     base_key,
@@ -774,7 +859,7 @@ fn unpack_patched_nca_impl(
                 )?
             } else {
                 BktrVirtualReader::open(
-                    base_path, patch_path, base_romfs, section, fs, base_key, patch_key,
+                    base_path, patch_path, &raw_base, section, fs, base_key, patch_key,
                 )?
             };
             let virtual_size = reader.virtual_size();
@@ -785,6 +870,9 @@ fn unpack_patched_nca_impl(
             // authenticate their logical IVFC too. Never publish a mapped
             // payload merely because its relocation tables parsed.
             if multiple
+                || base_romfs.size == 0
+                || patch_storage.is_legacy()
+                || base_storage.is_legacy()
                 || *compressed_base
                 || section.encryption_type != 4
                 || fs[0xc8..0xe8].iter().any(|b| *b != 0)
@@ -853,31 +941,20 @@ fn unpack_patched_nca_impl(
             if fs[2] == 1 && selected_exefs.is_some_and(|slot| slot != section.index) {
                 continue;
             }
-            let mut reader = if sparse_patch && section.index == 0 {
-                SectionReader::new_sparse(
-                    &mut patch,
-                    0,
-                    patch_size,
-                    section,
-                    &patch_info,
-                    keys,
-                    Some(cancel),
-                )?
-            } else if section.encryption_type == 2 && fs[2] == 0 {
-                SectionReader::new_xts_romfs(&mut patch, 0, section, &patch_info, keys)?
-            } else if section.encryption_type == 2 {
-                SectionReader::new_verified_xts_partition(
-                    &mut patch,
-                    0,
-                    section,
-                    &patch_info,
-                    keys,
-                    Some(cancel),
-                )?
-            } else {
-                let key = (section.encryption_type == 3).then_some(patch_key);
-                SectionReader::new(&mut patch, 0, section, key)
-            };
+            let mut reader = SectionReader::open_standalone(
+                &mut patch,
+                0,
+                patch_size,
+                section,
+                &patch_info,
+                keys,
+                Some(cancel),
+                patch_storage,
+            )?;
+            let legacy_partition = patch_storage.is_legacy() && fs[2] == 1;
+            if legacy_partition && selected_exefs != Some(section.index) {
+                verify_partitionfs_hashes(&mut reader, fs, section.size, Some(cancel))?;
+            }
             let partition_name = if multiple_pfs && allow_multiple {
                 Some(format!("section{}", section.index))
             } else {
@@ -898,7 +975,7 @@ fn unpack_patched_nca_impl(
                 &mut stats,
                 want_romfs,
                 want_exefs,
-                selected_exefs == Some(section.index),
+                legacy_partition || selected_exefs == Some(section.index),
             )?;
         }
     }

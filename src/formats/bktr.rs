@@ -110,6 +110,26 @@ pub fn verify_patch_metadata_integrity<R: Read + Seek>(
     fs: &[u8],
     key: &[u8; 16],
 ) -> Result<bool> {
+    verify_patch_metadata_integrity_inner(
+        reader,
+        nca_base,
+        nca_size,
+        section_offset,
+        section_size,
+        fs,
+        Some(key),
+    )
+}
+
+fn verify_patch_metadata_integrity_inner<R: Read + Seek>(
+    reader: &mut R,
+    nca_base: u64,
+    nca_size: u64,
+    section_offset: u64,
+    section_size: u64,
+    fs: &[u8],
+    key: Option<&[u8; 16]>,
+) -> Result<bool> {
     ensure!(fs.len() == 0x200, "BKTR metadata FS header truncated");
     ensure!(
         fs[0x148..0x178].iter().all(|&b| b == 0) && fs[0x1d0..0x200].iter().all(|&b| b == 0),
@@ -176,7 +196,10 @@ pub fn verify_patch_metadata_integrity<R: Read + Seek>(
             .context("BKTR metadata source offset overflow")?;
         reader.seek(SeekFrom::Start(absolute))?;
         reader.read_exact(target)?;
-        nca_ctr_xcrypt_range(target, key, &counter, section_position)
+        if let Some(key) = key {
+            nca_ctr_xcrypt_range(target, key, &counter, section_position)?;
+        }
+        Ok(())
     };
     let mut metadata = [0u8; 0xe8];
     read_decrypted(info_offset, &mut metadata)?;
@@ -356,6 +379,26 @@ pub fn collect_relocations_from_reader<R: Read + Seek>(
     fs_header: &[u8],
     section_key: &[u8; 16],
 ) -> Result<BktrRelocationTable> {
+    collect_relocations_from_reader_inner(
+        reader,
+        nca_base,
+        nca_size,
+        section_offset,
+        section_size,
+        fs_header,
+        Some(section_key),
+    )
+}
+
+fn collect_relocations_from_reader_inner<R: Read + Seek>(
+    reader: &mut R,
+    nca_base: u64,
+    nca_size: u64,
+    section_offset: u64,
+    section_size: u64,
+    fs_header: &[u8],
+    section_key: Option<&[u8; 16]>,
+) -> Result<BktrRelocationTable> {
     if fs_header.len() < 0x200 {
         bail!("BKTR relocation FS header is truncated");
     }
@@ -406,7 +449,9 @@ pub fn collect_relocations_from_reader<R: Read + Seek>(
     reader.seek(SeekFrom::Start(absolute))?;
     reader.read_exact(&mut tree)?;
     let ctr = normal_section_counter(fs_header);
-    nca_ctr_xcrypt_range(&mut tree, section_key, &ctr, section_offset + tree_offset)?;
+    if let Some(key) = section_key {
+        nca_ctr_xcrypt_range(&mut tree, key, &ctr, section_offset + tree_offset)?;
+    }
 
     parse_relocation_tree(&tree, total_count, bucket_count, node_bytes, tree_offset)
 }
@@ -522,6 +567,26 @@ pub fn collect_from_reader<R: Read + Seek>(
     fs_header: &[u8],
     section_key: &[u8; 16],
 ) -> Result<BktrSectionInfo> {
+    collect_from_reader_inner(
+        reader,
+        nca_base,
+        nca_size,
+        section_offset,
+        section_size,
+        fs_header,
+        Some(section_key),
+    )
+}
+
+fn collect_from_reader_inner<R: Read + Seek>(
+    reader: &mut R,
+    nca_base: u64,
+    nca_size: u64,
+    section_offset: u64,
+    section_size: u64,
+    fs_header: &[u8],
+    section_key: Option<&[u8; 16]>,
+) -> Result<BktrSectionInfo> {
     if fs_header.len() < 0x200 {
         bail!("BKTR FS header가 0x200보다 짧습니다");
     }
@@ -539,7 +604,7 @@ pub fn collect_from_reader<R: Read + Seek>(
         ensure!(
             bktr_offset == 0
                 && fs_header[5] == 1
-                && verify_patch_metadata_integrity(
+                && verify_patch_metadata_integrity_inner(
                     reader,
                     nca_base,
                     nca_size,
@@ -622,12 +687,9 @@ pub fn collect_from_reader<R: Read + Seek>(
             .context("BKTR root source offset overflow")?,
     ))?;
     reader.read_exact(&mut root)?;
-    nca_ctr_xcrypt_range(
-        &mut root,
-        section_key,
-        &normal_section_counter(fs_header),
-        root_abs,
-    )?;
+    if let Some(key) = section_key {
+        nca_ctr_xcrypt_range(&mut root, key, &normal_section_counter(fs_header), root_abs)?;
+    }
     let mut entry_storage = vec![0u8; entry_storage_size];
     reader.seek(SeekFrom::Start(
         nca_base
@@ -640,12 +702,9 @@ pub fn collect_from_reader<R: Read + Seek>(
     for i in 0..8 {
         normal_counter[i] = fs_header[FS_COUNTER_OFFSET + 7 - i];
     }
-    nca_ctr_xcrypt_range(
-        &mut entry_storage,
-        section_key,
-        &normal_counter,
-        entry_abs_in_nca,
-    )?;
+    if let Some(key) = section_key {
+        nca_ctr_xcrypt_range(&mut entry_storage, key, &normal_counter, entry_abs_in_nca)?;
+    }
 
     // BucketTree stores its entries in physical, ascending order. Sorting
     // untrusted records can hide swapped or damaged encryption leaves and
@@ -725,6 +784,48 @@ pub fn collect_from_reader<R: Read + Seek>(
         secure_value,
         entries,
     })
+}
+
+/// Plaintext NCA exported by LibHac retains its CTR-EX descriptor and
+/// both lookup tables, but its physical data and metadata are already
+/// clear. Reuse the complete table validators, then use an inert crypto map.
+pub(crate) fn collect_clear_ctr_ex<R: Read + Seek>(
+    reader: &mut R,
+    nca_size: u64,
+    section_offset: u64,
+    section_size: u64,
+    fs: &[u8],
+) -> Result<(BktrRelocationTable, BktrSectionInfo)> {
+    ensure!(
+        fs.len() == 0x200 && fs[2..5] == [0, 3, 4] && fs[0xc8..0xe8].iter().any(|&b| b != 0),
+        "Clear CTR-EX requires authenticated RomFS"
+    );
+    verify_patch_metadata_integrity_inner(
+        reader,
+        0,
+        nca_size,
+        section_offset,
+        section_size,
+        fs,
+        None,
+    )?;
+    let relocation = collect_relocations_from_reader_inner(
+        reader,
+        0,
+        nca_size,
+        section_offset,
+        section_size,
+        fs,
+        None,
+    )?;
+    let mut crypto =
+        collect_from_reader_inner(reader, 0, nca_size, section_offset, section_size, fs, None)?;
+    crypto.entries = vec![AesCtrExEntry {
+        offset: 0,
+        encrypted: false,
+        generation: 0,
+    }];
+    Ok((relocation, crypto))
 }
 
 pub fn aes_ctr_ex_counter(secure_value: u32, generation: u32) -> [u8; 16] {

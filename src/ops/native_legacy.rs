@@ -253,6 +253,77 @@ pub(crate) fn read_standalone_info<R: Read + Seek>(
     Ok((info, StandaloneStorage::Native))
 }
 
+/// Paired storage has its own explicit entry point. A clear Type4 archive
+/// is not a standalone filesystem: it still needs its relocation table.
+/// All companion headers and bounds must be authenticated before opening it.
+pub(crate) fn read_pair_patch_info<R: Read + Seek>(
+    file: &mut R,
+    base: u64,
+    size: u64,
+    header: &[u8; NCA_XTS_HEADER_SIZE],
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<(NcaInfo, StandaloneStorage)> {
+    check_cancel(Some(cancel))?;
+    if matches!(&header[0x200..0x204], b"NCA2" | b"NCA3") {
+        let info = parse_decrypted_header(header.to_vec(), true)?;
+        if info.sections.iter().any(|s| s.encryption_type == 4) {
+            declared_extents(&info, size, NCA_XTS_HEADER_SIZE as u64)?;
+            for s in &info.sections {
+                let at = 0x400 + s.index * 0x200;
+                let hash = 0x280 + s.index * 32;
+                let fs = &info.decrypted_header[at..at + 0x200];
+                let digest = &info.decrypted_header[hash..hash + 32];
+                if s.encryption_type == 4 {
+                    crate::integrity::require_match(
+                        digest == Sha256::digest(fs).as_slice(),
+                        "Clear BKTR filesystem header digest mismatch",
+                    )?;
+                    ensure!(
+                        u16::from_le_bytes(fs[..2].try_into()?) == 2
+                            && fs[2..5] == [0, 3, 4]
+                            && &fs[8..12] == b"IVFC"
+                            && fs[0xc8..0xe8].iter().any(|&b| b != 0)
+                            && fs[0x148..0x178].iter().all(|&b| b == 0),
+                        "Unsupported clear BKTR storage layers"
+                    );
+                } else {
+                    require_ordinary_authenticated_fs(fs, digest, s.size)?;
+                }
+            }
+            return Ok((info, StandaloneStorage::Plain));
+        }
+        // Plain indirect without a crypto tree uses the native clear
+        // reader, not the standalone adapter's non-indirect profile.
+        if info.sections.iter().any(|s| {
+            let at = 0x400 + s.index * 0x200;
+            crate::formats::bktr::plain_indirect_extent(
+                &info.decrypted_header[at..at + 0x200],
+                s.size,
+            )
+            .is_some()
+        }) {
+            declared_extents(&info, size, NCA_XTS_HEADER_SIZE as u64)?;
+            for s in &info.sections {
+                let at = 0x400 + s.index * 0x200;
+                let fs = &info.decrypted_header[at..at + 0x200];
+                let ha = 0x280 + s.index * 32;
+                let digest = &info.decrypted_header[ha..ha + 32];
+                if crate::formats::bktr::plain_indirect_extent(fs, s.size).is_some() {
+                    crate::integrity::require_match(
+                        digest == Sha256::digest(fs).as_slice(),
+                        "Clear indirect filesystem header digest mismatch",
+                    )?;
+                } else {
+                    require_ordinary_authenticated_fs(fs, digest, s.size)?;
+                }
+            }
+            return Ok((info, StandaloneStorage::Plain));
+        }
+    }
+    read_standalone_info(file, base, size, header, keys, Some(cancel))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,6 +723,176 @@ mod tests {
                 "STAGE4217 {case} generic={} selected={} unselected_companion_corruption_rejected=true",
                 expected.len(),
                 wanted.len()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent LibHac paired-storage synthetic references"]
+    fn stage4222_libhac_clear_and_missing_base_overlay_matrix() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage4219-pair-native/fixtures");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(root.join("matrix.json"))?)?;
+        assert_eq!(rows.len(), 9);
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        for row in rows {
+            let name = row["case"].as_str().context("case missing")?;
+            assert_eq!(row["exit"], 0);
+            assert_eq!(row["exact"], true);
+            let folder = root.join(name);
+            let base = folder.join("base.nca");
+            let patch = folder.join("patch.nca");
+            let base_bytes = fs::read(&base)?;
+            let patch_bytes = fs::read(&patch)?;
+            assert_eq!(
+                hex::encode(Sha256::digest(&base_bytes)),
+                row["base_sha256"].as_str().context("base hash missing")?
+            );
+            assert_eq!(
+                hex::encode(Sha256::digest(&patch_bytes)),
+                row["patch_sha256"].as_str().context("patch hash missing")?
+            );
+            let output = temp.path().join(name);
+            let stats = crate::ops::native_fs::unpack_patched_nca(
+                &patch, &base, &output, &keys, &cancel, true, false,
+            )?;
+            let expected: std::collections::BTreeMap<String, String> =
+                serde_json::from_value(row["files"].clone())?;
+            assert_eq!(stats.romfs_files, expected.len(), "{name}");
+            assert_eq!(hashes(&output.join("romfs"))?, expected, "{name}");
+            // All overlay bytes are authenticated; damage the first physical
+            // patch payload byte rather than merely the archive magic.
+            let mut damaged = patch_bytes.clone();
+            let mut reader = Cursor::new(&patch_bytes);
+            let header: &[u8; NCA_XTS_HEADER_SIZE] =
+                patch_bytes[..NCA_XTS_HEADER_SIZE].try_into()?;
+            let (info, _) = read_pair_patch_info(
+                &mut reader,
+                0,
+                patch_bytes.len() as u64,
+                header,
+                &keys,
+                &cancel,
+            )?;
+            damaged[info.sections[0].offset as usize] ^= 1;
+            let bad = temp.path().join(format!("{name}-bad.nca"));
+            fs::write(&bad, damaged)?;
+            let rejected = temp.path().join(format!("{name}-rejected"));
+            let error = crate::ops::native_fs::unpack_patched_nca(
+                &bad, &base, &rejected, &keys, &cancel, true, false,
+            )
+            .unwrap_err();
+            assert!(crate::integrity::is_mismatch(&error), "{name}: {error:#}");
+            assert!(!rejected.exists());
+            assert_eq!(fs::read(&base)?, base_bytes);
+            assert_eq!(fs::read(&patch)?, patch_bytes);
+            println!(
+                "STAGE4222 {name} files={} corruption_rejected=true",
+                expected.len()
+            );
+        }
+        // A true base-dependent overlay cannot silently substitute a
+        // different section or the zero-length source.
+        let missing = root.join("missing_base_full_clear/base.nca");
+        let patch = root.join("both_clear_ctr_ex/patch.nca");
+        let rejected = temp.path().join("missing-required-base");
+        assert!(
+            crate::ops::native_fs::unpack_patched_nca(
+                &patch, &missing, &rejected, &keys, &cancel, true, false
+            )
+            .is_err()
+        );
+        assert!(!rejected.exists());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent LibHac compressed and compound paired references"]
+    fn stage4223_libhac_clear_compressed_and_compound_overlay_matrix() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage4219-pair-native/fixtures");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(root.join("extended_matrix.json"))?)?;
+        assert_eq!(rows.len(), 4);
+        let keys = KeySet::default(); // All archives and tables are already clear.
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        for row in rows {
+            let name = row["case"].as_str().context("case missing")?;
+            assert_eq!(row["exit"], 0);
+            assert_eq!(row["exact"], true);
+            let compound = row["compound"].as_bool().context("missing compound flag")?;
+            let folder = root.join(name);
+            let base = folder.join("base.nca");
+            let patch = folder.join("patch.nca");
+            let base_bytes = fs::read(&base)?;
+            let patch_bytes = fs::read(&patch)?;
+            assert_eq!(
+                hex::encode(Sha256::digest(&base_bytes)),
+                row["base_sha256"].as_str().context("base hash missing")?
+            );
+            assert_eq!(
+                hex::encode(Sha256::digest(&patch_bytes)),
+                row["patch_sha256"].as_str().context("patch hash missing")?
+            );
+            let output = temp.path().join(name);
+            let stats = crate::ops::native_fs::unpack_patched_nca(
+                &patch, &base, &output, &keys, &cancel, true, compound,
+            )?;
+            let expected: std::collections::BTreeMap<String, String> =
+                serde_json::from_value(row["files"].clone())?;
+            assert_eq!(stats.total(), expected.len(), "{name}");
+            assert_eq!(
+                hashes(&if compound {
+                    output.clone()
+                } else {
+                    output.join("romfs")
+                })?,
+                expected,
+                "{name}"
+            );
+            if compound {
+                let only = temp.path().join(format!("{name}-exefs-only"));
+                let stats = crate::ops::native_fs::unpack_patched_nca(
+                    &patch, &base, &only, &keys, &cancel, false, true,
+                )?;
+                assert_eq!(stats.pfs0_files, 3);
+                assert!(!only.join("romfs").exists());
+                let exefs: std::collections::BTreeMap<_, _> = expected
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("exefs/"))
+                    .map(|(name, v)| (name.clone(), v.clone()))
+                    .collect();
+                assert_eq!(hashes(&only)?, exefs);
+            }
+            let mut reader = Cursor::new(&patch_bytes);
+            let h: &[u8; NCA_XTS_HEADER_SIZE] = patch_bytes[..NCA_XTS_HEADER_SIZE].try_into()?;
+            let (info, _) =
+                read_pair_patch_info(&mut reader, 0, patch_bytes.len() as u64, h, &keys, &cancel)?;
+            let overlay = info
+                .sections
+                .iter()
+                .find(|s| s.encryption_type == 4)
+                .context("missing overlay")?;
+            let mut damaged = patch_bytes.clone();
+            damaged[overlay.offset as usize] ^= 1;
+            let bad = temp.path().join(format!("{name}-bad.nca"));
+            fs::write(&bad, damaged)?;
+            let rejected = temp.path().join(format!("{name}-rejected"));
+            assert!(
+                crate::ops::native_fs::unpack_patched_nca(
+                    &bad, &base, &rejected, &keys, &cancel, true, false
+                )
+                .is_err()
+            );
+            assert!(!rejected.exists());
+            assert_eq!(fs::read(&base)?, base_bytes);
+            assert_eq!(fs::read(&patch)?, patch_bytes);
+            println!(
+                "STAGE4223 {name} files={} no_keys=true corruption_rejected=true",
+                expected.len()
             );
         }
         Ok(())

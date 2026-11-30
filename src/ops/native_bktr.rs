@@ -314,6 +314,33 @@ impl BktrVirtualReader {
         base_sparse: Option<Arc<SparseMap>>,
         patch_key: [u8; 16],
     ) -> Result<Self> {
+        Self::open_with_storage(
+            base_path,
+            patch_path,
+            base_section,
+            patch_section,
+            patch_fs_header,
+            base_key,
+            base_xts_key,
+            base_sparse,
+            patch_key,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_storage(
+        base_path: &Path,
+        patch_path: &Path,
+        base_section: &NcaSection,
+        patch_section: &NcaSection,
+        patch_fs_header: &[u8],
+        base_key: Option<[u8; 16]>,
+        base_xts_key: Option<[u8; 32]>,
+        base_sparse: Option<Arc<SparseMap>>,
+        patch_key: [u8; 16],
+        patch_clear: bool,
+    ) -> Result<Self> {
         let started = Instant::now();
         let plain = patch_section.encryption_type == 1
             && crate::formats::bktr::plain_indirect_extent(patch_fs_header, patch_section.size)
@@ -359,6 +386,14 @@ impl BktrVirtualReader {
             crate::formats::bktr::collect_plain_indirect(
                 &mut patch,
                 0,
+                patch_size,
+                patch_section.offset,
+                patch_section.size,
+                patch_fs_header,
+            )?
+        } else if patch_clear {
+            crate::formats::bktr::collect_clear_ctr_ex(
+                &mut patch,
                 patch_size,
                 patch_section.offset,
                 patch_section.size,
@@ -417,6 +452,9 @@ impl BktrVirtualReader {
             } else {
                 base_section.size
             };
+            // LibHac NullStorage semantics: an absent matching base is
+            // represented by a zero-length source. Reject every reference
+            // to it; never manufacture zero bytes or read a different slot.
             ensure!(
                 entry
                     .source_offset
