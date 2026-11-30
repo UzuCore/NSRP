@@ -85,14 +85,13 @@ impl Hfs0Index {
             "HFS0 header outside its bounded region"
         );
         reader.seek(SeekFrom::Start(base))?;
-        let mut magic = [0u8; 4];
-        reader.read_exact(&mut magic)?;
-        if &magic != b"HFS0" {
+        let mut header = [0u8; 16];
+        reader.read_exact(&mut header)?;
+        if &header[..4] != b"HFS0" {
             bail!("HFS0 magic 불일치");
         }
-        let count = reader.read_u32::<LittleEndian>()?;
-        let string_size = reader.read_u32::<LittleEndian>()?;
-        let _reserved = reader.read_u32::<LittleEndian>()?;
+        let count = u32::from_le_bytes(header[4..8].try_into()?);
+        let string_size = u32::from_le_bytes(header[8..12].try_into()?);
         if (!allow_empty && count == 0) || count > 16_384 || string_size > 64 * 1024 * 1024 {
             bail!("비정상 HFS0 헤더");
         }
@@ -122,16 +121,9 @@ impl Hfs0Index {
             let _reserved = c.read_u64::<LittleEndian>()?;
             let mut hash = [0u8; 32];
             c.read_exact(&mut hash)?;
-            if string_offset >= strings.len() {
-                bail!("HFS0 문자열 오프셋 오류");
-            }
-            let end = strings[string_offset..]
-                .iter()
-                .position(|&b| b == 0)
-                .map(|n| string_offset + n)
-                .context("HFS0 파일명 종료 문자 없음")?;
-            let name = std::str::from_utf8(&strings[string_offset..end])?.to_owned();
-            validate_name(&name)?;
+            let name = crate::formats::name::parse_container_filename(&strings, string_offset)
+                .context("HFS0 파일명 오류")?
+                .to_owned();
             if !seen.insert(name.to_lowercase()) {
                 bail!("중복 HFS0 파일명: {name}");
             }

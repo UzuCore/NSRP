@@ -17,6 +17,15 @@ use std::{
 
 static USER_FILE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+/// Serialize in-process settings reads/validation with the atomic writer.
+/// Windows can deny a replace while another thread is opening its target.
+pub(crate) fn with_user_file_lock<T>(operation: impl FnOnce() -> T) -> T {
+    let _guard = USER_FILE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    operation()
+}
+
 fn output_parent(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -26,12 +35,23 @@ fn output_parent(path: &Path) -> &Path {
 /// Write a complete new text/database/configuration file before replacing
 /// the old one. Independent temporary names also make concurrent saves safe.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    // On Windows two concurrent rename-over-existing attempts can fail with
-    // ERROR_ACCESS_DENIED. Serialize small settings/keys saves within the
-    // process while retaining independent temporary files and atomic commit.
-    let _guard = USER_FILE_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    write_atomic_checked(path, bytes, || Ok(()))
+}
+
+/// Validate the current destination while holding the same lock as publish.
+/// Never call another user-file lock or writer inside `validate`.
+pub(crate) fn write_atomic_checked(
+    path: &Path,
+    bytes: &[u8],
+    validate: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    with_user_file_lock(|| {
+        validate()?;
+        write_atomic_unlocked(path, bytes)
+    })
+}
+
+fn write_atomic_unlocked(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = output_parent(path);
     fs::create_dir_all(parent)?;
     let mut stage = tempfile::Builder::new()

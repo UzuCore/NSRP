@@ -102,14 +102,14 @@ impl Pfs0Index {
             bail!("PFS0 header exceeds its bounded region");
         }
         reader.seek(SeekFrom::Start(base))?;
-        let mut magic = [0u8; 4];
-        reader.read_exact(&mut magic)?;
-        if &magic != b"PFS0" {
+        let mut header = [0u8; 16];
+        reader.read_exact(&mut header)?;
+        if &header[..4] != b"PFS0" {
             bail!("PFS0 magic 불일치");
         }
-        let count = reader.read_u32::<LittleEndian>()?;
-        let string_size = reader.read_u32::<LittleEndian>()?;
-        let reserved = reader.read_u32::<LittleEndian>()?;
+        let count = u32::from_le_bytes(header[4..8].try_into()?);
+        let string_size = u32::from_le_bytes(header[8..12].try_into()?);
+        let reserved = u32::from_le_bytes(header[12..16].try_into()?);
         if verified_partition
             && count == 0
             && string_size == 0
@@ -147,18 +147,9 @@ impl Pfs0Index {
             let size = c.read_u64::<LittleEndian>()?;
             let string_offset = c.read_u32::<LittleEndian>()? as usize;
             let _reserved = c.read_u32::<LittleEndian>()?;
-            if string_offset >= strings.len() {
-                bail!("PFS0 문자열 오프셋 오류");
-            }
-            let end = strings[string_offset..]
-                .iter()
-                .position(|&b| b == 0)
-                .map(|n| string_offset + n)
-                .context("PFS0 파일명 종료 문자가 없습니다")?;
-            let name = std::str::from_utf8(&strings[string_offset..end])
-                .context("PFS0 파일명이 UTF-8이 아닙니다")?
+            let name = crate::formats::name::parse_container_filename(&strings, string_offset)
+                .context("PFS0 파일명 오류")?
                 .to_owned();
-            validate_name(&name)?;
             let folded = name.to_lowercase();
             if !seen.insert(folded) {
                 bail!("중복 PFS0 파일명: {name}");

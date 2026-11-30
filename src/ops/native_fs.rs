@@ -1556,12 +1556,14 @@ fn extract_pfs0<R: Read + Seek>(
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 struct RomfsPlan {
     dirs: Vec<PathBuf>,
     files: Vec<RomfsFile>,
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 struct RomfsFile {
     relative: PathBuf,
     offset: u64,
@@ -1940,8 +1942,19 @@ fn scan_romfs<R: Read + Seek>(
     size: u64,
     cancel: &AtomicBool,
 ) -> Result<RomfsPlan> {
+    scan_romfs_with_cache_limit(reader, base, size, cancel, MAX_PREFETCH_METADATA)
+}
+
+fn scan_romfs_with_cache_limit<R: Read + Seek>(
+    reader: &mut R,
+    base: u64,
+    size: u64,
+    cancel: &AtomicBool,
+    cache_limit: u64,
+) -> Result<RomfsPlan> {
     ensure_not_cancelled(cancel)?;
-    let head = read_bounded(reader, base, size, 0, 0x50)?;
+    let mut head = [0u8; 0x50];
+    read_bounded_into(reader, base, size, 0, &mut head)?;
     ensure!(read_u64(&head, 0)? == 0x50, "RomFS header size is not 0x50");
     let h = RomfsHeader {
         dir_table: read_u64(&head, 0x18)?,
@@ -1966,7 +1979,7 @@ fn scan_romfs<R: Read + Seek>(
     let cached = if h
         .dir_size
         .checked_add(h.file_size)
-        .is_some_and(|total| total <= MAX_PREFETCH_METADATA)
+        .is_some_and(|total| total <= cache_limit.min(MAX_PREFETCH_METADATA))
     {
         Some((
             read_bounded(
@@ -1995,6 +2008,14 @@ fn scan_romfs<R: Read + Seek>(
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     let mut path_bytes = 0usize;
+    let (dir_cache, file_cache) = cached.as_ref().map_or((None, None), |(dir, file)| {
+        (Some(dir.as_slice()), Some(file.as_slice()))
+    });
+    // Borrow prefetched records directly. On the bounded streaming path,
+    // reuse the same stack records and name buffer for the entire scan.
+    let mut dir_scratch = [0u8; 0x18];
+    let mut file_scratch = [0u8; 0x20];
+    let mut name_scratch = [0u8; MAX_NAME_BYTES as usize];
 
     while let Some((entry_offset, parent)) = dir_queue.pop() {
         ensure_not_cancelled(cancel)?;
@@ -2005,36 +2026,34 @@ fn scan_romfs<R: Read + Seek>(
         );
         let at = u64::from(entry_offset);
         check_region(at, 0x18, h.dir_size)?;
-        let dir = if let Some((table, _)) = &cached {
-            table
-                .get(usize::try_from(at)?..usize::try_from(at + 0x18)?)
-                .context("RomFS cached directory record truncated")?
-                .to_vec()
-        } else {
-            read_bounded(reader, base, size, h.dir_table + at, 0x18)?
-        };
-        let sibling = read_u32(&dir, 4)?;
-        let child_dir = read_u32(&dir, 8)?;
-        let child_file = read_u32(&dir, 12)?;
-        let name_size = read_u32(&dir, 20)?;
+        let dir = read_romfs_table(
+            reader,
+            base,
+            size,
+            dir_cache,
+            h.dir_table,
+            at,
+            &mut dir_scratch,
+        )?;
+        let sibling = read_u32(dir, 4)?;
+        let child_dir = read_u32(dir, 8)?;
+        let child_file = read_u32(dir, 12)?;
+        let name_size = read_u32(dir, 20)?;
         ensure!(name_size <= MAX_NAME_BYTES, "RomFS directory name too long");
         check_region(at, 0x18 + u64::from(name_size), h.dir_size)?;
         let relative = if entry_offset == 0 {
             ensure!(name_size == 0, "RomFS root must have an empty name");
             parent.clone()
         } else {
-            let name = if let Some((table, _)) = &cached {
-                decode_name(
-                    table
-                        .get(
-                            usize::try_from(at + 0x18)?
-                                ..usize::try_from(at + 0x18 + u64::from(name_size))?,
-                        )
-                        .context("RomFS cached directory name truncated")?,
-                )?
-            } else {
-                read_name(reader, base, size, h.dir_table + at + 0x18, name_size)?
-            };
+            let name = decode_name(read_romfs_table(
+                reader,
+                base,
+                size,
+                dir_cache,
+                h.dir_table,
+                at + 0x18,
+                &mut name_scratch[..usize::try_from(name_size)?],
+            )?)?;
             let relative = parent.join(name);
             charge_romfs_path(&relative, &mut path_bytes)?;
             let folded = relative.to_string_lossy().to_lowercase();
@@ -2058,38 +2077,30 @@ fn scan_romfs<R: Read + Seek>(
             );
             let entry_at = u64::from(current);
             check_region(entry_at, 0x20, h.file_size)?;
-            let f = if let Some((_, table)) = &cached {
-                table
-                    .get(usize::try_from(entry_at)?..usize::try_from(entry_at + 0x20)?)
-                    .context("RomFS cached file record truncated")?
-                    .to_vec()
-            } else {
-                read_bounded(reader, base, size, h.file_table + entry_at, 0x20)?
-            };
-            let next = read_u32(&f, 4)?;
-            let data_off = read_u64(&f, 8)?;
-            let data_size = read_u64(&f, 0x10)?;
-            let name_size = read_u32(&f, 0x1c)?;
+            let f = read_romfs_table(
+                reader,
+                base,
+                size,
+                file_cache,
+                h.file_table,
+                entry_at,
+                &mut file_scratch,
+            )?;
+            let next = read_u32(f, 4)?;
+            let data_off = read_u64(f, 8)?;
+            let data_size = read_u64(f, 0x10)?;
+            let name_size = read_u32(f, 0x1c)?;
             ensure!(name_size <= MAX_NAME_BYTES, "RomFS filename too long");
             check_region(entry_at, 0x20 + u64::from(name_size), h.file_size)?;
-            let name = if let Some((_, table)) = &cached {
-                decode_name(
-                    table
-                        .get(
-                            usize::try_from(entry_at + 0x20)?
-                                ..usize::try_from(entry_at + 0x20 + u64::from(name_size))?,
-                        )
-                        .context("RomFS cached filename truncated")?,
-                )?
-            } else {
-                read_name(
-                    reader,
-                    base,
-                    size,
-                    h.file_table + entry_at + 0x20,
-                    name_size,
-                )?
-            };
+            let name = decode_name(read_romfs_table(
+                reader,
+                base,
+                size,
+                file_cache,
+                h.file_table,
+                entry_at + 0x20,
+                &mut name_scratch[..usize::try_from(name_size)?],
+            )?)?;
             let path = relative.join(name);
             charge_romfs_path(&path, &mut path_bytes)?;
             ensure!(
@@ -2129,21 +2140,35 @@ fn charge_romfs_path(path: &Path, total: &mut usize) -> Result<()> {
     Ok(())
 }
 
-fn read_name<R: Read + Seek>(
+fn read_romfs_table<'a, R: Read + Seek>(
     reader: &mut R,
     base: u64,
     size: u64,
-    offset: u64,
-    count: u32,
-) -> Result<String> {
-    let bytes = read_bounded(reader, base, size, offset, usize::try_from(count)?)?;
-    decode_name(&bytes)
+    cached: Option<&'a [u8]>,
+    table_offset: u64,
+    record_offset: u64,
+    scratch: &'a mut [u8],
+) -> Result<&'a [u8]> {
+    if let Some(table) = cached {
+        let start = usize::try_from(record_offset)?;
+        let end = start
+            .checked_add(scratch.len())
+            .context("RomFS record address overflow")?;
+        return table
+            .get(start..end)
+            .context("RomFS cached record truncated");
+    }
+    let relative = table_offset
+        .checked_add(record_offset)
+        .context("RomFS record address overflow")?;
+    read_bounded_into(reader, base, size, relative, scratch)?;
+    Ok(scratch)
 }
 
-fn decode_name(bytes: &[u8]) -> Result<String> {
+fn decode_name(bytes: &[u8]) -> Result<&str> {
     let name = std::str::from_utf8(bytes).context("RomFS filename is not UTF-8")?;
     safe_name(name)?;
-    Ok(name.to_owned())
+    Ok(name)
 }
 
 fn safe_name(name: &str) -> Result<()> {
@@ -2165,6 +2190,22 @@ fn read_bounded<R: Read + Seek>(
     let mut bytes = vec![0u8; count];
     reader.read_exact(&mut bytes)?;
     Ok(bytes)
+}
+
+fn read_bounded_into<R: Read + Seek>(
+    reader: &mut R,
+    base: u64,
+    limit: u64,
+    relative: u64,
+    bytes: &mut [u8],
+) -> Result<()> {
+    check_region(relative, bytes.len() as u64, limit)?;
+    let absolute = base
+        .checked_add(relative)
+        .context("NCA read address overflow")?;
+    reader.seek(SeekFrom::Start(absolute))?;
+    reader.read_exact(bytes)?;
+    Ok(())
 }
 
 fn check_region(offset: u64, size: u64, limit: u64) -> Result<()> {
@@ -3583,6 +3624,76 @@ mod tests {
             }
         }
         image
+    }
+
+    #[test]
+    fn stage4203_romfs_cached_and_streamed_records_match() -> Result<()> {
+        let cancel = AtomicBool::new(false);
+        let qa = tempfile::tempdir()?;
+        let input = qa.path().join("input");
+        let nested = input.join("\u{AC00}\u{B098}").join("nested");
+        fs::create_dir_all(&nested)?;
+        fs::write(input.join("base.bin"), [1, 2, 3])?;
+        fs::write(nested.join("empty"), [])?;
+        fs::write(nested.join("\u{65E5}\u{672C}.bin"), [4, 5, 6, 7])?;
+        let built = qa.path().join("sample.romfs");
+        crate::ops::native_romfs::build_romfs(&input, &built, &cancel)?;
+        for image in [many_file_image(40), fs::read(built)?] {
+            let size = image.len() as u64;
+            let cached = scan_romfs_with_cache_limit(
+                &mut Cursor::new(&image),
+                0,
+                size,
+                &cancel,
+                MAX_PREFETCH_METADATA,
+            )?;
+            let streamed =
+                scan_romfs_with_cache_limit(&mut Cursor::new(&image), 0, size, &cancel, 0)?;
+            assert_eq!(cached, streamed);
+            assert!(!cached.files.is_empty());
+        }
+        let mut bad = vec![
+            sample_image("CON", None),
+            sample_image("ok.bin", Some(u64::MAX)),
+        ];
+        let mut cycle = sample_image("ok.bin", None);
+        cycle[0x84..0x88].copy_from_slice(&0u32.to_le_bytes());
+        bad.push(cycle);
+        let mut overlong = sample_image("ok.bin", None);
+        overlong[0x9c..0xa0].copy_from_slice(&(MAX_NAME_BYTES + 1).to_le_bytes());
+        bad.push(overlong);
+        let mut invalid_utf8 = sample_image("ok.bin", None);
+        invalid_utf8[0xa0] = 0xff;
+        bad.push(invalid_utf8);
+        for image in bad {
+            for limit in [0, MAX_PREFETCH_METADATA] {
+                assert!(
+                    scan_romfs_with_cache_limit(
+                        &mut Cursor::new(&image),
+                        0,
+                        image.len() as u64,
+                        &cancel,
+                        limit,
+                    )
+                    .is_err()
+                );
+            }
+        }
+        cancel.store(true, Ordering::Relaxed);
+        for limit in [0, MAX_PREFETCH_METADATA] {
+            let image = many_file_image(40);
+            assert!(
+                scan_romfs_with_cache_limit(
+                    &mut Cursor::new(&image),
+                    0,
+                    image.len() as u64,
+                    &cancel,
+                    limit,
+                )
+                .is_err()
+            );
+        }
+        Ok(())
     }
 
     #[test]

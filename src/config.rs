@@ -1,4 +1,4 @@
-use crate::atomic_file::write_atomic;
+use crate::atomic_file::{with_user_file_lock, write_atomic_checked};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
@@ -99,28 +99,32 @@ impl Default for DecompressorConfig {
 
 impl AppConfig {
     pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
-            .unwrap_or_default()
+        with_user_file_lock(|| {
+            fs::read_to_string(path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Self>(&text).ok())
+                .unwrap_or_default()
+        })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        // A malformed existing configuration must not be replaced by
-        // defaults silently loaded after a parse error.
-        if path.is_file() {
-            let existing = fs::read_to_string(path).with_context(|| {
-                format!("기존 설정 파일을 읽을 수 없습니다: {}", path.display())
-            })?;
-            serde_json::from_str::<Self>(&existing).with_context(|| {
-                format!(
-                    "기존 설정 파일에 오류가 있어 덮어쓰지 않습니다: {}",
-                    path.display()
-                )
-            })?;
-        }
         let text = serde_json::to_string_pretty(self)?;
-        write_atomic(path, format!("{text}\n").as_bytes())
+        write_atomic_checked(path, format!("{text}\n").as_bytes(), || {
+            // A malformed existing configuration must not be replaced by
+            // defaults silently loaded after a parse error.
+            if path.is_file() {
+                let existing = fs::read_to_string(path).with_context(|| {
+                    format!("기존 설정 파일을 읽을 수 없습니다: {}", path.display())
+                })?;
+                serde_json::from_str::<Self>(&existing).with_context(|| {
+                    format!(
+                        "기존 설정 파일에 오류가 있어 덮어쓰지 않습니다: {}",
+                        path.display()
+                    )
+                })?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -154,6 +158,40 @@ mod stage73_config_tests {
             1,
             "Concurrent saves must not leave json.tmp or other fragments"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stage4204_concurrent_settings_reads_and_checked_writes_preserve_valid_json() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("nsrp_config.json");
+        let mut config = AppConfig::default();
+        config.main.last_tab = 7;
+        config.save(&path)?;
+        let start = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let mut workers = Vec::new();
+        for i in 0..6 {
+            let path = path.clone();
+            let start = start.clone();
+            workers.push(std::thread::spawn(move || -> Result<()> {
+                start.wait();
+                for _ in 0..24 {
+                    if i < 3 {
+                        let mut value = AppConfig::default();
+                        value.main.last_tab = 7;
+                        value.save(&path)?;
+                    } else {
+                        assert_eq!(AppConfig::load(&path).main.last_tab, 7);
+                    }
+                }
+                Ok(())
+            }));
+        }
+        for worker in workers {
+            worker.join().expect("settings worker panicked")?;
+        }
+        assert_eq!(AppConfig::load(&path).main.last_tab, 7);
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
         Ok(())
     }
 
