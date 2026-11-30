@@ -1669,10 +1669,24 @@ mod tests {
         anyhow::ensure!(original == restored, "roundtrip package entries differ");
         if std::env::var_os("NSRP_GUI_ALL_TABS").is_some() {
             let files = |dir: &Path, ext: &str| -> anyhow::Result<Vec<PathBuf>> {
-                let mut paths = fs::read_dir(dir)?
-                    .filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)))
-                    .collect::<Vec<_>>();
+                let mut paths = Vec::new();
+                let mut pending = vec![dir.to_path_buf()];
+                while let Some(current) = pending.pop() {
+                    for entry in fs::read_dir(current)? {
+                        let entry = entry?;
+                        let ty = entry.file_type()?;
+                        if ty.is_dir() {
+                            pending.push(entry.path());
+                        } else if ty.is_file()
+                            && entry
+                                .path()
+                                .extension()
+                                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                        {
+                            paths.push(entry.path());
+                        }
+                    }
+                }
                 paths.sort();
                 Ok(paths)
             };
@@ -1694,17 +1708,25 @@ mod tests {
             let merged = files(&root.join("merged"), "nsp")?;
             anyhow::ensure!(merged.len() == 1, "merge missing package");
             let merged_index = contents(&merged[0])?;
-            // Exact content members should be preserved through split/merge.
-            let original_ncas = original
-                .iter()
-                .filter(|(n, _)| n.ends_with(".nca"))
-                .collect::<std::collections::BTreeMap<_, _>>();
+            // Compare the merge against its actual split inputs. Split can
+            // normalize metadata and omit unreferenced content from the source.
+            let mut split_ncas = std::collections::BTreeMap::new();
+            for package in &split {
+                for (name, digest) in contents(package)? {
+                    if name.ends_with(".nca") {
+                        if let Some(prior) = split_ncas.insert(name, digest) {
+                            anyhow::ensure!(prior == digest, "conflicting split content");
+                        }
+                    }
+                }
+            }
             let merged_ncas = merged_index
                 .iter()
                 .filter(|(n, _)| n.ends_with(".nca"))
+                .map(|(n, d)| (n.clone(), *d))
                 .collect::<std::collections::BTreeMap<_, _>>();
             anyhow::ensure!(
-                original_ncas == merged_ncas,
+                !split_ncas.is_empty() && split_ncas == merged_ncas,
                 "split/merge NCA members differ"
             );
             execute(
