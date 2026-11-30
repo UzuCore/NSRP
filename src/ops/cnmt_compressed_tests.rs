@@ -1459,7 +1459,6 @@ fn stage1370_metadata_requires_complete_partition_selection() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(feature = "legacy-hactoolnet"))]
 #[test]
 fn stage1371_raw_metadata_failure_never_materializes_native_retry() -> Result<()> {
     let temp = tempfile::tempdir()?;

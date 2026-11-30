@@ -53,9 +53,9 @@ NSRP/
 
 로컬 개발 환경에는 개인 키, 테스트 게임, 출력물, QA 로그가 별도로 존재할 수 있지만 **공개 Git 저장소에는 등록하지 않습니다**. 공개 소스만으로 빌드할 수 있으며 상위 폴더의 `bin` 또는 `assets`를 요구하지 않습니다.
 
-일반 Program/Control 추출, CNMT 검사·편집, XCI 스트리밍 생성은 Rust 네이티브 경로를 우선 사용합니다. hactool과 hacbuild는 실행 및 내장 입력에서 제거했습니다. 기본 빌드는 외부 ROM 처리 실행 파일을 사용하지 않으며 특수 NCA 구조에 대한 hactoolnet은 명시적 호환 빌드에서만 사용할 수 있습니다. XCI는 Rust 네이티브 생성기를 사용하고, 명시적 역사적 INI 호환 옵션은 Windows 프로필 API로 처리합니다. 검증 범위 밖의 레이아웃은 기존 출력을 보존한 채 거부합니다. Program/Control NCA 재패키징은 기존 GPL 패커 없이 처리합니다. 각 구성 요소의 라이선스는 [외부 라이선스 고지](THIRD_PARTY_NOTICES.md)를 참고하세요.
+CNMT 검사·편집 및 Control 추출은 모든 빌드에서 네이티브 경로만 사용합니다. hactool과 hacbuild는 실행 및 내장 입력에서 제거했습니다. 기본 빌드는 외부 ROM 처리 실행 파일을 사용하지 않으며 명시적 호환 빌드의 일반 NCA 분해 및 Program 추출 두 경로만 hactoolnet을 사용할 수 있습니다. XCI는 Rust 네이티브 생성기를 사용하고, 명시적 역사적 INI 호환 옵션은 Windows 프로필 API로 처리합니다. 검증 범위 밖의 레이아웃은 기존 출력을 보존한 채 거부합니다. Program/Control NCA 재패키징은 기존 GPL 패커 없이 처리합니다. 각 구성 요소의 라이선스는 [외부 라이선스 고지](THIRD_PARTY_NOTICES.md)를 참고하세요.
 
-구형 NCA0의 일반 키 영역 및 본문 XTS, 평문 NCA0/NCA2/NCA3의 인증된 PartitionFS·RomFS와 압축 저장소는 읽기 전용으로 처리합니다. 원래 헤더의 암호화 표시를 유지하는 평문 아카이브도 복호화를 중복 수행하지 않습니다. 베타 고정 키·RSA-OAEP 키 영역 및 아직 검증되지 않은 결합 저장소는 이 호환 범위에 포함하지 않습니다.
+구형 NCA0의 일반 키 영역 및 본문 XTS, 평문 NCA0/NCA2/NCA3의 인증된 PartitionFS·RomFS와 압축 저장소는 읽기 전용으로 처리합니다. 원래 헤더의 암호화 표시를 유지하는 평문 아카이브도 복호화를 중복 수행하지 않습니다. NCA0 본편과 최신 업데이트 결합, 입력 자체의 고정 키 영역 검출, Windows 기본 암호화 API의 RSA-OAEP SHA-256 복호화를 지원합니다. 베타 RSA 키 영역은 사용자가 승인된 키 파일에 제공한 `beta_nca0_rsa_modulus`, `beta_nca0_rsa_prime1`, `beta_nca0_rsa_prime2`, 선택적 `beta_nca0_rsa_public_exponent`(기본 65537)를 요구합니다. RSA 동작은 합성 참조로 검증했으며 실제 베타 NCA 및 고정 키 아카이브의 실물 호환성은 아직 확인하지 않았습니다. 키 데이터는 내장하지 않습니다.
 
 인증된 BKTR 결합에서는 평문 NCA2/NCA3의 CTR-EX 업데이트 및 평문 CTR/XTS 본편을 네이티브로 읽습니다. 압축 RomFS와 독립적인 ExeFS 선택 분해도 지원합니다. 대응하는 본편 섹션이 없더라도 모든 재배치가 업데이트 자체를 참조하는 경우에는 처리하며, 실제 본편 데이터가 필요한 매핑은 출력 생성 전에 거부합니다.
 

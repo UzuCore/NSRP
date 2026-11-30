@@ -5,6 +5,7 @@ pub mod container;
 pub mod convert;
 pub mod extract;
 pub mod merge;
+pub(crate) mod native_beta_rsa;
 pub(crate) mod native_bktr;
 pub(crate) mod native_cnmt_edit;
 pub(crate) mod native_compressed;

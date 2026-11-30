@@ -1,6 +1,6 @@
 use crate::{
     formats::ncz_stream::{decompress_ncz_region_to_nca, reconstructed_nca_size},
-    keys::{KeySet, sanitize_title_keys_file},
+    keys::KeySet,
     ops::{
         container::{ContainerEntry, extract_entry, list_entries},
         native_fs,
@@ -9,12 +9,10 @@ use crate::{
         },
         title_support::nacp_language_records,
     },
-    process::run_tool,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::HashSet,
-    ffi::OsString,
     fs::{self, File},
     io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
@@ -27,7 +25,6 @@ const MAX_IN_MEMORY_CNMT_NCA: u64 = 64 * 1024 * 1024;
 // A disk-backed retry can cover larger compressed metadata without turning
 // an untrusted NCZ declaration into unlimited temporary output.
 const MAX_DISK_CNMT_NCA: u64 = 512 * 1024 * 1024;
-const MAX_CNMT_PAYLOAD: u64 = 16 * 1024 * 1024;
 
 #[cfg(test)]
 #[path = "cnmt_compressed_tests.rs"]
@@ -470,7 +467,8 @@ pub fn extract_and_parse_cnmts(
     fs::create_dir_all(temp_dir)?;
     let mut result = Vec::new();
     // Read metadata directly from the encrypted container whenever possible.
-    // Unsupported layouts still use the proven hactool/LibHac fallback.
+    // Unsupported or invalid layouts fail closed; the only retry is
+    // bounded native reconstruction of compressed metadata.
     let native_keys = KeySet::load_with_local_title_keys(prod_keys);
     for entry in entries.iter().filter(|e| is_cnmt_container_entry(&e.name)) {
         if cancel.load(Ordering::Relaxed) {
@@ -493,9 +491,8 @@ pub fn extract_and_parse_cnmts(
         // as a separate raw NCA. Copying it cannot fix an unsupported layout,
         // missing key, invalid header or I/O failure. NCZ may still benefit
         // from its bounded disk-backed reconstruction.
-        if !cfg!(feature = "legacy-hactoolnet")
-            && (!crate::formats::name::ends_with_ascii_case(entry.name.as_ref(), ".ncz")
-                || native_keys.is_err())
+        if !crate::formats::name::ends_with_ascii_case(entry.name.as_ref(), ".ncz")
+            || native_keys.is_err()
         {
             return Err(
                 native_error.context(format!("Native metadata read failed: {}", entry.name))
@@ -558,9 +555,8 @@ pub(crate) fn extract_and_parse_cnmts_best_effort(
             },
             Err(error) => anyhow::anyhow!("Native metadata keys unavailable: {error:#}"),
         };
-        if !cfg!(feature = "legacy-hactoolnet")
-            && (!crate::formats::name::ends_with_ascii_case(entry.name.as_ref(), ".ncz")
-                || native_keys.is_err())
+        if !crate::formats::name::ends_with_ascii_case(entry.name.as_ref(), ".ncz")
+            || native_keys.is_err()
         {
             ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
             report_failure(
@@ -592,8 +588,8 @@ pub(crate) fn extract_and_parse_cnmts_best_effort(
     Ok(result)
 }
 
-/// External metadata-only fallback for unsupported encrypted sections.
-/// The native compressed route above normally avoids scratch NCA entirely.
+/// Bounded disk-backed native retry for compressed metadata.
+/// The normal compressed route above avoids creating scratch NCA files.
 fn extract_metadata_nca(
     container: &Path,
     entry: &ContainerEntry,
@@ -646,140 +642,27 @@ fn extract_metadata_nca(
 pub fn parse_cnmt_nca_file(
     nca_path: &Path,
     nca_name: &str,
-    out_dir: &Path,
-    hactool: &Path,
+    _out_dir: &Path,
+    _hactool: &Path,
     prod_keys: &Path,
     cancel: &AtomicBool,
 ) -> Result<CnmtInfo> {
-    // No temporary plaintext or external process for supported CNMT NCAs.
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    let native = (|| -> Result<Vec<u8>> {
-        let keys = KeySet::load_with_local_title_keys(prod_keys)?;
-        read_cnmt_from_nca_region_with_cancel(
-            nca_path,
-            0,
-            fs::metadata(nca_path)?.len(),
-            &keys,
-            Some(cancel),
-        )
-    })();
-    let native_error = match native {
-        Ok(raw) => {
-            return parse_cnmt(&raw, nca_name.to_owned()).map_err(|error| {
-                crate::integrity::require_match(false, "Native CNMT payload is invalid")
-                    .unwrap_err()
-                    .context(error)
-            });
-        }
-
-        Err(error) => error,
-    };
-    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    if crate::integrity::is_mismatch(&native_error) {
-        return Err(native_error
-            .context("Metadata integrity validation failed; compatibility retry refused"));
-    }
-    if !cfg!(feature = "legacy-hactoolnet") {
-        return Err(native_error)
-            .context("Native metadata read failed; compatibility helpers disabled");
-    }
-    fs::create_dir_all(out_dir)?;
-    let stage = tempfile::Builder::new()
-        .prefix("nsrp_meta_helper_")
-        .tempdir_in(out_dir)?;
-    let cnmt_path =
-        extract_cnmt_payload(nca_path, nca_name, stage.path(), hactool, prod_keys, cancel)
-            .with_context(|| format!("Native metadata read: {native_error:#}"))?;
-    let raw = read_bounded_cnmt_payload(&cnmt_path)?;
-    parse_cnmt(&raw, nca_name.to_owned())
-}
-
-fn read_bounded_cnmt_payload(path: &Path) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        meta.is_file()
-            && !meta.file_type().is_symlink()
-            && (0x20..=MAX_CNMT_PAYLOAD).contains(&meta.len()),
-        "Invalid CNMT payload file size or type"
-    );
-    let mut raw = Vec::with_capacity(meta.len() as usize);
-    File::open(path)?
-        .take(MAX_CNMT_PAYLOAD + 1)
-        .read_to_end(&mut raw)?;
-    ensure!(
-        raw.len() as u64 == meta.len(),
-        "CNMT payload changed during reading"
-    );
-    Ok(raw)
-}
-
-fn extract_cnmt_payload(
-    nca_path: &Path,
-    nca_name: &str,
-    out_dir: &Path,
-    hactool: &Path,
-    prod_keys: &Path,
-    cancel: &AtomicBool,
-) -> Result<PathBuf> {
-    let helper = crate::process::nca_compatibility_tool(hactool)?;
-    fs::create_dir_all(out_dir)?;
-    let args = vec![
-        OsString::from("-k"),
-        prod_keys.as_os_str().to_owned(),
-        OsString::from("--disablekeywarns"),
-        OsString::from("-t"),
-        OsString::from("nca"),
-        OsString::from("--section0dir"),
-        out_dir.as_os_str().to_owned(),
-        nca_path.as_os_str().to_owned(),
-    ];
-    let output = run_tool(&helper, args, out_dir.parent(), cancel)?;
-    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    if output.success()
-        && let Some(path) = find_cnmt_payload(out_dir)?
-    {
-        return Ok(path);
-    }
-    bail!(
-        "CNMT NCA extraction failed ({nca_name}): {}",
-        first_line(&output.combined())
+    let keys = KeySet::load_with_local_title_keys(prod_keys)?;
+    let raw = read_cnmt_from_nca_region_with_cancel(
+        nca_path,
+        0,
+        fs::metadata(nca_path)?.len(),
+        &keys,
+        Some(cancel),
     )
-}
-
-fn find_cnmt_payload(out_dir: &Path) -> Result<Option<PathBuf>> {
-    let mut found = None;
-    for entry in walkdir::WalkDir::new(out_dir).follow_links(false) {
-        let entry = entry?;
-        let meta = fs::symlink_metadata(entry.path())?;
-        ensure!(
-            meta.is_file() || meta.is_dir(),
-            "Unexpected file type in metadata output"
-        );
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            ensure!(
-                meta.file_attributes() & 0x400 == 0,
-                "Reparse point in metadata output"
-            );
-        }
-        if meta.is_file()
-            && entry
-                .path()
-                .extension()
-                .and_then(|v| v.to_str())
-                .is_some_and(|v| v.eq_ignore_ascii_case("cnmt"))
-        {
-            ensure!(found.is_none(), "Ambiguous CNMT compatibility output");
-            ensure!(
-                (0x20..=MAX_CNMT_PAYLOAD).contains(&meta.len()),
-                "Invalid CNMT compatibility payload size"
-            );
-            found = Some(entry.path().to_path_buf());
-        }
-    }
-    Ok(found)
+    .context("Native metadata read failed")?;
+    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    parse_cnmt(&raw, nca_name.to_owned()).map_err(|error| {
+        crate::integrity::require_match(false, "Native CNMT payload is invalid")
+            .unwrap_err()
+            .context(error)
+    })
 }
 
 pub fn get_nacp_summary_from_control_nca(
@@ -880,80 +763,26 @@ pub fn extract_control_romfs(
 fn extract_control_romfs_staged(
     control_nca: &Path,
     romfs: &Path,
-    hactool: &Path,
+    _hactool: &Path,
     prod_keys: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    fs::create_dir_all(romfs)?;
-    let native = (|| -> Result<()> {
-        let keys = KeySet::load_with_local_title_keys(prod_keys)?;
-        let parent = romfs.parent().unwrap_or_else(|| Path::new("."));
-        let stage = tempfile::Builder::new()
-            .prefix("nsrp_native_control_")
-            .tempdir_in(parent)?;
-        let staged_romfs = stage.path().join("romfs");
-        native_fs::unpack_nca_selected(control_nca, stage.path(), &keys, cancel, true, false)?;
-        // A successful native extraction with missing, malformed or
-        // ambiguous Control data is not an unsupported format. Do not
-        // allow a second backend to choose a partial/first section.
-        crate::integrity::require_match(
-            contains_control_nacp(&staged_romfs),
-            "Control has no unique valid NACP in a single RomFS",
-        )?;
-        fs::remove_dir(romfs)?;
-        fs::rename(staged_romfs, romfs)?;
-        Ok(())
-    })();
-    let native_error = match native {
-        Ok(()) => return Ok(()),
-        Err(error) => error,
-    };
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    if crate::integrity::is_mismatch(&native_error) {
-        return Err(native_error
-            .context("Control integrity validation failed; compatibility retry refused"));
-    }
-    if !cfg!(feature = "legacy-hactoolnet") {
-        return Err(
-            native_error.context("Native Control extraction failed; legacy helpers disabled")
-        );
-    }
-    // LibHac is the only remaining NCA compatibility backend.
-    let helper = crate::process::nca_compatibility_tool(hactool)
-        .with_context(|| format!("Native Control extraction: {native_error:#}"))?;
-    let mut args = vec![
-        OsString::from("-k"),
-        prod_keys.as_os_str().to_owned(),
-        OsString::from("--disablekeywarns"),
-        OsString::from("-t"),
-        OsString::from("nca"),
-    ];
-    let title_keys = prod_keys
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("title.keys");
-    let key_stage = tempfile::Builder::new()
-        .prefix("nsrp_external_title_keys_")
-        .tempdir_in(romfs.parent().unwrap_or_else(|| Path::new(".")))?;
-    if title_keys.is_file() {
-        let staged = key_stage.path().join("title.keys");
-        fs::copy(&title_keys, &staged)?;
-        sanitize_title_keys_file(&staged)?;
-        args.extend([OsString::from("--titlekeys"), staged.as_os_str().to_owned()]);
-    }
-    args.extend([
-        OsString::from("--romfsdir"),
-        romfs.as_os_str().to_owned(),
-        control_nca.as_os_str().to_owned(),
-    ]);
-    let net = run_tool(&helper, args, control_nca.parent(), cancel)?;
-    if net.success() && contains_control_nacp(romfs) {
-        return Ok(());
-    }
-    bail!(
-        "Control RomFS extraction failed: {}",
-        first_line(&net.combined())
-    )
+    let keys = KeySet::load_with_local_title_keys(prod_keys)?;
+    let parent = romfs.parent().unwrap_or_else(|| Path::new("."));
+    let stage = tempfile::Builder::new()
+        .prefix("nsrp_native_control_")
+        .tempdir_in(parent)?;
+    let staged_romfs = stage.path().join("romfs");
+    native_fs::unpack_nca_selected(control_nca, stage.path(), &keys, cancel, true, false)
+        .context("Native Control extraction failed")?;
+    crate::integrity::require_match(
+        contains_control_nacp(&staged_romfs),
+        "Control has no unique valid NACP in a single RomFS",
+    )?;
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    fs::rename(staged_romfs, romfs)?;
+    Ok(())
 }
 
 fn contains_control_nacp(romfs: &Path) -> bool {
@@ -1194,13 +1023,6 @@ fn is_reasonable_title(value: &str) -> bool {
     !value.chars().any(|c| c.is_control() && c != '\t')
 }
 
-fn first_line(value: &str) -> &str {
-    value
-        .lines()
-        .find(|s| !s.trim().is_empty())
-        .unwrap_or("알 수 없는 오류")
-}
-
 pub fn resolve_content_entry<'a>(
     entries: &'a [ContainerEntry],
     nca_name: &str,
@@ -1277,17 +1099,9 @@ mod tests {
     }
 
     #[test]
-    fn stage386_compatibility_output_requires_unique_bounded_metadata() -> Result<()> {
+    fn stage386_native_control_output_requires_unique_nacp() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
-        assert!(find_cnmt_payload(root)?.is_none());
-        fs::write(root.join("one.cnmt"), [0u8; 0x40])?;
-        assert_eq!(find_cnmt_payload(root)?, Some(root.join("one.cnmt")));
-        fs::write(root.join("two.CNMT"), [0u8; 0x40])?;
-        assert!(find_cnmt_payload(root).is_err());
-        fs::remove_file(root.join("two.CNMT"))?;
-        fs::write(root.join("one.cnmt"), [0u8; 3])?;
-        assert!(find_cnmt_payload(root).is_err());
         fs::write(root.join("control.nacp"), vec![0u8; 0x4000])?;
         assert!(contains_control_nacp(root));
         fs::create_dir(root.join("duplicate"))?;

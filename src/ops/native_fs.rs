@@ -554,12 +554,7 @@ fn unpack_patched_nca_impl(
     base.read_exact(&mut base_header)?;
     let (base_info, base_storage) =
         read_standalone_info(&mut base, 0, base_size, &base_header, keys, Some(cancel))?;
-    // NCA0 raw overlays address local headers before IVFC slicing. The
-    // standalone view is not an overlay source until separately qualified.
-    ensure!(
-        &base_info.decrypted_header[0x200..0x204] != b"NCA0",
-        "NCA0 raw base overlay not yet qualified"
-    );
+    let nca0_base = &base_info.decrypted_header[0x200..0x204] == b"NCA0";
     let missing_base = NcaSection {
         index: usize::MAX,
         offset: 0,
@@ -758,7 +753,7 @@ fn unpack_patched_nca_impl(
             ensure_not_cancelled(cancel)?;
             let fs = &patch_info.decrypted_header
                 [0x400 + overlay.index * 0x200..0x600 + overlay.index * 0x200];
-            let reader = BktrVirtualReader::open_with_storage(
+            let mut reader = BktrVirtualReader::open_with_storage(
                 base_path,
                 patch_path,
                 &missing_base,
@@ -769,7 +764,11 @@ fn unpack_patched_nca_impl(
                 None,
                 patch_key,
                 patch_storage.is_legacy(),
+                None,
             )?;
+            if nca0_base {
+                reader.slice_legacy_prefix(0x200)?;
+            }
             missing_readers.push((overlay.index, reader));
         }
     }
@@ -821,47 +820,84 @@ fn unpack_patched_nca_impl(
                 "romfs".to_owned()
             });
             let mut raw_base = (*base_romfs).clone();
-            if base_storage.is_legacy() {
-                raw_base.encryption_type = 1;
+            if nca0_base && raw_base.size != 0 {
+                // The indirect table addresses the raw local FS header
+                // plus body, not the standalone reader's sliced IVFC.
+                raw_base.offset = raw_base
+                    .offset
+                    .checked_sub(0x200)
+                    .context("NCA0 raw section offset underflow")?;
+                raw_base.size = raw_base
+                    .size
+                    .checked_add(0x200)
+                    .context("NCA0 raw section size overflow")?;
             }
-            let xts_key = (raw_base.encryption_type == 2)
-                .then(|| crate::formats::nca::derive_xts_section_key_for_read(&base_info, keys))
-                .transpose()?;
-            let mut reader = if let Some(i) = missing_readers
+            let body_xts = if raw_base.size != 0 {
+                match base_storage {
+                    StandaloneStorage::Nca0BodyXts(key) => Some(key),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if base_storage.is_legacy() {
+                raw_base.encryption_type = if body_xts.is_some() { 2 } else { 1 };
+            }
+            let xts_key = if let Some(key) = body_xts {
+                Some(key)
+            } else {
+                (raw_base.encryption_type == 2)
+                    .then(|| crate::formats::nca::derive_xts_section_key_for_read(&base_info, keys))
+                    .transpose()?
+            };
+            let (mut reader, already_sliced) = if let Some(i) = missing_readers
                 .iter()
                 .position(|(slot, _)| *slot == section.index)
             {
-                missing_readers.swap_remove(i).1
-            } else if patch_storage.is_legacy() {
-                BktrVirtualReader::open_with_storage(
-                    base_path,
-                    patch_path,
-                    &raw_base,
-                    section,
-                    fs,
-                    base_key,
-                    xts_key,
-                    sparse_base.clone(),
-                    patch_key,
-                    true,
-                )?
+                (missing_readers.swap_remove(i).1, true)
+            } else if patch_storage.is_legacy() || body_xts.is_some() {
+                (
+                    BktrVirtualReader::open_with_storage(
+                        base_path,
+                        patch_path,
+                        &raw_base,
+                        section,
+                        fs,
+                        base_key,
+                        xts_key,
+                        sparse_base.clone(),
+                        patch_key,
+                        patch_storage.is_legacy(),
+                        body_xts.map(|_| 0x400),
+                    )?,
+                    false,
+                )
             } else if xts_key.is_some() || sparse_base.is_some() {
-                BktrVirtualReader::open_with_base_crypto(
-                    base_path,
-                    patch_path,
-                    &raw_base,
-                    section,
-                    fs,
-                    base_key,
-                    xts_key,
-                    sparse_base.clone(),
-                    patch_key,
-                )?
+                (
+                    BktrVirtualReader::open_with_base_crypto(
+                        base_path,
+                        patch_path,
+                        &raw_base,
+                        section,
+                        fs,
+                        base_key,
+                        xts_key,
+                        sparse_base.clone(),
+                        patch_key,
+                    )?,
+                    false,
+                )
             } else {
-                BktrVirtualReader::open(
-                    base_path, patch_path, &raw_base, section, fs, base_key, patch_key,
-                )?
+                (
+                    BktrVirtualReader::open(
+                        base_path, patch_path, &raw_base, section, fs, base_key, patch_key,
+                    )?,
+                    false,
+                )
             };
+            if nca0_base && !already_sliced {
+                reader.slice_legacy_prefix(0x200)?;
+            }
             let virtual_size = reader.virtual_size();
             // All verification and extraction workers reuse the validated
             // immutable map with independent source handles.

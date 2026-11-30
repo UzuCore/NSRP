@@ -797,7 +797,10 @@ pub(crate) fn collect_clear_ctr_ex<R: Read + Seek>(
     fs: &[u8],
 ) -> Result<(BktrRelocationTable, BktrSectionInfo)> {
     ensure!(
-        fs.len() == 0x200 && fs[2..5] == [0, 3, 4] && fs[0xc8..0xe8].iter().any(|&b| b != 0),
+        fs.len() == 0x200
+            && fs[2..4] == [0, 3]
+            && (fs[4] == 4 || supports_skip_hash_indirect(fs, section_size))
+            && fs[0xc8..0xe8].iter().any(|&b| b != 0),
         "Clear CTR-EX requires authenticated RomFS"
     );
     verify_patch_metadata_integrity_inner(

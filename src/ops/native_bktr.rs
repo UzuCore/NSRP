@@ -163,6 +163,7 @@ pub(crate) struct BktrVirtualReader {
     relocation_hint: usize,
     crypto_hint: usize,
     base_xts_key: Option<[u8; 32]>,
+    base_xts_origin: Option<u64>,
     base_sparse: Option<Arc<SparseMap>>,
     base_xts: Option<Box<XtsSectionState>>,
     base_cipher: Option<CachedCtr>,
@@ -185,6 +186,7 @@ pub(crate) struct BktrReaderTemplate {
     patch_section: NcaSection,
     base_key: Option<[u8; 16]>,
     base_xts_key: Option<[u8; 32]>,
+    base_xts_origin: Option<u64>,
     base_sparse: Option<Arc<SparseMap>>,
     patch_key: [u8; 16],
     relocation: Arc<BktrRelocationTable>,
@@ -231,6 +233,7 @@ impl BktrVirtualReader {
         patch_section: NcaSection,
         base_key: Option<[u8; 16]>,
         base_xts_key: Option<[u8; 32]>,
+        base_xts_origin: Option<u64>,
         base_sparse: Option<Arc<SparseMap>>,
         patch_key: [u8; 16],
         relocation: Arc<BktrRelocationTable>,
@@ -260,6 +263,7 @@ impl BktrVirtualReader {
             relocation_hint: 0,
             crypto_hint: 0,
             base_xts_key,
+            base_xts_origin,
             base_sparse,
             base_xts: base_xts_key
                 .as_ref()
@@ -325,6 +329,7 @@ impl BktrVirtualReader {
             base_sparse,
             patch_key,
             false,
+            None,
         )
     }
 
@@ -340,6 +345,7 @@ impl BktrVirtualReader {
         base_sparse: Option<Arc<SparseMap>>,
         patch_key: [u8; 16],
         patch_clear: bool,
+        base_xts_origin: Option<u64>,
     ) -> Result<Self> {
         let started = Instant::now();
         let plain = patch_section.encryption_type == 1
@@ -360,6 +366,12 @@ impl BktrVirtualReader {
                     && base_section.offset.is_multiple_of(0x200))
                 && (patch_section.encryption_type == 4 || plain || skip),
             "unsupported BKTR base/patch section crypto"
+        );
+        ensure!(
+            base_xts_origin.is_none_or(|origin| base_xts_key.is_some()
+                && origin <= base_section.offset
+                && origin.is_multiple_of(0x200)),
+            "Invalid BKTR whole-body XTS origin"
         );
         if base_section.encryption_type == 3 && base_key.is_none() {
             bail!("BKTR base crypto key unavailable");
@@ -477,12 +489,41 @@ impl BktrVirtualReader {
             patch_section.clone(),
             base_key,
             base_xts_key,
+            base_xts_origin,
             base_sparse,
             patch_key,
             Arc::new(relocation),
             Arc::new(crypto),
             started,
         )
+    }
+
+    /// LibHac CreateVerificationStorage drops the local 0x200-byte FS
+    /// header when the original archive is NCA0, *after* indirect mapping.
+    /// Adjust the already bounded relocation view before sharing workers.
+    pub(crate) fn slice_legacy_prefix(&mut self, prefix: u64) -> Result<()> {
+        ensure!(
+            self.position == 0 && prefix < self.relocation.virtual_size,
+            "Invalid legacy overlay prefix"
+        );
+        let table = Arc::make_mut(&mut self.relocation);
+        let start = table
+            .entries
+            .partition_point(|e| e.virtual_offset <= prefix)
+            .checked_sub(1)
+            .ok_or_else(|| anyhow::anyhow!("Legacy overlay prefix is unmapped"))?;
+        table.entries.drain(..start);
+        let first = &mut table.entries[0];
+        first.source_offset = first
+            .source_offset
+            .checked_add(prefix - first.virtual_offset)
+            .ok_or_else(|| anyhow::anyhow!("Legacy overlay source overflow"))?;
+        first.virtual_offset = prefix;
+        for e in &mut table.entries {
+            e.virtual_offset -= prefix;
+        }
+        table.virtual_size -= prefix;
+        Ok(())
     }
 
     pub(crate) fn virtual_size(&self) -> u64 {
@@ -508,6 +549,7 @@ impl BktrVirtualReader {
             patch_section: self.patch_section.clone(),
             base_key: self.base_key,
             base_xts_key: self.base_xts_key,
+            base_xts_origin: self.base_xts_origin,
             base_sparse: self.base_sparse.clone(),
             patch_key: self.patch_key,
             relocation: Arc::clone(&self.relocation),
@@ -558,6 +600,7 @@ impl BktrReaderTemplate {
             self.patch_section.clone(),
             self.base_key,
             self.base_xts_key,
+            self.base_xts_origin,
             self.base_sparse.clone(),
             self.patch_key,
             Arc::clone(&self.relocation),
@@ -659,12 +702,11 @@ impl Read for BktrVirtualReader {
                 actual
             } else {
                 if let Some(xts) = self.base_xts.as_mut() {
-                    xts.read_at(
-                        &mut self.base,
-                        self.base_section.offset,
-                        source,
-                        &mut output[..count],
-                    )?;
+                    let origin = self.base_xts_origin.unwrap_or(self.base_section.offset);
+                    let position = absolute
+                        .checked_sub(origin)
+                        .ok_or_else(|| io::Error::other("BKTR XTS position underflow"))?;
+                    xts.read_at(&mut self.base, origin, position, &mut output[..count])?;
                 } else {
                     read_at(
                         &mut self.base,
@@ -1530,6 +1572,7 @@ mod tests {
             relocation_hint: 0,
             crypto_hint: 0,
             base_xts_key: None,
+            base_xts_origin: None,
             base_sparse: None,
             base_xts: None,
             base_cipher: None,

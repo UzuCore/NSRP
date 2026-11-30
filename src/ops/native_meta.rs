@@ -2,7 +2,7 @@
 //!
 //! This is an original Rust implementation using NSRP's existing format and
 //! AES primitives; no code is imported from third-party ROM tools.
-//! Unsupported section layouts continue through the established tool fallback.
+//! Unsupported section layouts are refused rather than sent to an external parser.
 
 use crate::{
     crypto::nintendo_tweak,
@@ -134,7 +134,8 @@ pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
         // layer. Never parse compressed bytes directly as a logical PFS0.
         let sparse = supports_sparse(fs, section, &info, nca_size);
         let compressed = (fs[2], fs[3]) == (1, 2)
-            && matches!(section.encryption_type, 1..=3)
+            && (matches!(section.encryption_type, 1..=3)
+                || (storage.is_legacy() && section.encryption_type == 5))
             && fs[0x178..0x1a0].iter().any(|b| *b != 0)
             && (sparse || fs[0x148..0x178].iter().all(|b| *b == 0))
             && fs[0x1a0..0x200].iter().all(|b| *b == 0);
