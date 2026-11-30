@@ -10,7 +10,7 @@ use crate::{
     ops::{
         native_compressed::validate_standalone_compressed_layout,
         native_meta::{XtsSectionState, partitionfs_integrity_required},
-        native_sparse::validate_region_for_read,
+        native_sparse::{supports_sparse, validate_region_for_read},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -63,6 +63,27 @@ fn declared_extents(info: &NcaInfo, size: u64, min_offset: u64) -> Result<()> {
     Ok(())
 }
 
+fn clear_sparse_section(
+    info: &NcaInfo,
+    section: &crate::formats::nca::NcaSection,
+    size: u64,
+) -> bool {
+    let at = 0x400 + section.index * 0x200;
+    supports_sparse(&info.decrypted_header[at..at + 0x200], section, info, size)
+}
+fn validate_clear_extents(info: &NcaInfo, size: u64) -> Result<()> {
+    // Virtual sparse offsets need not fit in the physical archive.
+    // The ordinary extent check is still mandatory for other layouts.
+    if info
+        .sections
+        .iter()
+        .any(|s| clear_sparse_section(info, s, size))
+    {
+        validate_region_for_read(info, size)
+    } else {
+        declared_extents(info, size, NCA_XTS_HEADER_SIZE as u64)
+    }
+}
 fn ordinary_extensions(fs: &[u8]) -> bool {
     fs[5] == 0
         && fs[0x100..0x140].iter().all(|&b| b == 0)
@@ -246,13 +267,18 @@ pub(crate) fn read_standalone_info<R: Read + Seek>(
                     .iter()
                     .any(|s| matches!(s.encryption_type, 2 | 3 | 5))
                 && info.sections.iter().all(|s| {
-                    ordinary_extensions(
-                        &info.decrypted_header[0x400 + s.index * 0x200..0x600 + s.index * 0x200],
-                    )
+                    clear_sparse_section(&info, s, size)
+                        || ordinary_extensions(
+                            &info.decrypted_header
+                                [0x400 + s.index * 0x200..0x600 + s.index * 0x200],
+                        )
                 })))
     {
-        declared_extents(&info, size, NCA_XTS_HEADER_SIZE as u64)?;
+        validate_clear_extents(&info, size)?;
         for s in &info.sections {
+            if clear_sparse_section(&info, s, size) {
+                continue;
+            }
             let at = 0x400 + s.index * 0x200;
             let hash = 0x280 + s.index * 32;
             require_ordinary_authenticated_fs(
@@ -287,7 +313,7 @@ pub(crate) fn read_pair_patch_info<R: Read + Seek>(
             .iter()
             .any(|s| matches!(s.encryption_type, 4 | 6))
         {
-            declared_extents(&info, size, NCA_XTS_HEADER_SIZE as u64)?;
+            validate_clear_extents(&info, size)?;
             for s in &info.sections {
                 let at = 0x400 + s.index * 0x200;
                 let hash = 0x280 + s.index * 32;
@@ -308,7 +334,7 @@ pub(crate) fn read_pair_patch_info<R: Read + Seek>(
                             && fs[0x148..0x178].iter().all(|&b| b == 0),
                         "Unsupported clear BKTR storage layers"
                     );
-                } else {
+                } else if !clear_sparse_section(&info, s, size) {
                     require_ordinary_authenticated_fs(fs, digest, s.size, true)?;
                 }
             }
@@ -324,7 +350,7 @@ pub(crate) fn read_pair_patch_info<R: Read + Seek>(
             )
             .is_some()
         }) {
-            declared_extents(&info, size, NCA_XTS_HEADER_SIZE as u64)?;
+            validate_clear_extents(&info, size)?;
             for s in &info.sections {
                 let at = 0x400 + s.index * 0x200;
                 let fs = &info.decrypted_header[at..at + 0x200];
@@ -335,7 +361,7 @@ pub(crate) fn read_pair_patch_info<R: Read + Seek>(
                         digest == Sha256::digest(fs).as_slice(),
                         "Clear indirect filesystem header digest mismatch",
                     )?;
-                } else {
+                } else if !clear_sparse_section(&info, s, size) {
                     require_ordinary_authenticated_fs(fs, digest, s.size, true)?;
                 }
             }
@@ -1122,6 +1148,233 @@ mod tests {
                 "STAGE4228 {name} files={} no_keys=true corrupted_rejected=true",
                 expected.len()
             );
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "independent LibHac completed overlay and mixed replacement references"]
+    fn stage4233_standalone_complete_and_mixed_overlay_matrix() -> Result<()> {
+        use crate::ops::{
+            extract::{ExtractOptions, extract},
+            native_fs::{unpack_nca, unpack_patched_nca_generic},
+        };
+        let qa = std::env::current_dir()?.join("_qa");
+        let prior = qa.join("stage4219-pair-native/fixtures");
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let keys = KeySet::load(&prior.join("synthetic.keys"), None)?;
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(prior.join("matrix.json"))?)?;
+        let mut complete = 0;
+        for row in rows {
+            let name = row["case"].as_str().context("case missing")?;
+            if !name.starts_with("missing_base_full_") {
+                continue;
+            }
+            let source = prior.join(name).join("patch.nca");
+            let raw = fs::read(&source)?;
+            let expected: std::collections::BTreeMap<String, String> =
+                serde_json::from_value(row["files"].clone())?;
+            let out = temp.path().join(name);
+            let stats = unpack_nca(&source, &out, &keys, &cancel)?;
+            assert_eq!(stats.total(), expected.len());
+            assert_eq!(hashes(&out.join("romfs"))?, expected);
+            // Exercise the public extraction wrapper with a completely
+            // absent executable; publish the verified tree, not raw NCA.
+            let package = temp.path().join(format!("{name}.nsp"));
+            crate::formats::pfs0::build_from_paths(
+                &[("fixture.nca".into(), source.clone())],
+                &package,
+            )?;
+            let prod = temp.path().join("synthetic.keys");
+            fs::copy(prior.join("synthetic.keys"), &prod)?;
+            let result = extract(
+                &package,
+                &temp.path().join(format!("{name}-wrapper")),
+                &temp.path().join("work"),
+                &temp.path().join("no-tool.exe"),
+                &prod,
+                &ExtractOptions::default(),
+                &cancel,
+                &mut |_| {},
+                &mut |_| {},
+            )?;
+            assert_eq!(result.len(), 1);
+            assert_eq!(hashes(&result[0].join("romfs"))?, expected);
+            assert_eq!(fs::read(&source)?, raw);
+            complete += 1;
+            println!(
+                "STAGE4233_COMPLETE {name} files={} wrapper=true",
+                expected.len()
+            );
+        }
+        assert_eq!(complete, 3);
+        let needs_base = prior.join("both_clear_ctr_ex/patch.nca");
+        let rejected = temp.path().join("missing-required-base");
+        assert!(unpack_nca(&needs_base, &rejected, &keys, &cancel).is_err());
+        assert!(!rejected.exists());
+        let package = temp.path().join("needs-base.nsp");
+        crate::formats::pfs0::build_from_paths(
+            &[("missing.nca".into(), needs_base.clone())],
+            &package,
+        )?;
+        let result = extract(
+            &package,
+            &temp.path().join("raw-preserved"),
+            &temp.path().join("work"),
+            &temp.path().join("no-tool.exe"),
+            &temp.path().join("synthetic.keys"),
+            &ExtractOptions::default(),
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )?;
+        assert_eq!(fs::read(&result[0])?, fs::read(needs_base)?);
+        let root = qa.join("stage4233-native-only/fixtures");
+        let keys = KeySet::load(&qa.join("stage560/multi_v2/synthetic.keys"), None)?;
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(root.join("mixed_verified.json"))?)?;
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            let name = row["case"].as_str().context("case missing")?;
+            assert_eq!(row["exit"], 0);
+            assert_eq!(row["exact"], true);
+            let folder = root.join(name);
+            let patch = folder.join("patch.nca");
+            let base = folder.join("base.nca");
+            let raw = fs::read(&patch)?;
+            let original = fs::read(&base)?;
+            assert_eq!(
+                hex::encode(Sha256::digest(&raw)),
+                row["sha256"].as_str().context("hash missing")?
+            );
+            assert_eq!(
+                hex::encode(Sha256::digest(&original)),
+                row["base_sha256"].as_str().context("hash missing")?
+            );
+            let out = temp.path().join(name);
+            let expected: std::collections::BTreeMap<String, String> =
+                serde_json::from_value(row["files"].clone())?;
+            let stats = unpack_patched_nca_generic(&patch, &base, &out, &keys, &cancel)?;
+            assert_eq!(stats.total(), expected.len());
+            assert_eq!(hashes(&out)?, expected);
+            // The Program patch API intentionally refuses ambiguous
+            // multiple RomFS targets rather than selecting one silently.
+            let strict = temp.path().join(format!("{name}-strict"));
+            assert!(
+                crate::ops::native_fs::unpack_patched_nca(
+                    &patch, &base, &strict, &keys, &cancel, true, true
+                )
+                .is_err()
+            );
+            assert!(!strict.exists());
+            let info = crate::formats::nca::read_extraction_header(&raw, &keys)?;
+            let slot = info
+                .sections
+                .iter()
+                .find(|s| s.index == 2)
+                .context("replacement missing")?;
+            let mut corrupted = raw.clone();
+            corrupted[slot.offset as usize] ^= 1;
+            let bad = temp.path().join(format!("{name}-corrupt.nca"));
+            fs::write(&bad, corrupted)?;
+            let error = unpack_patched_nca_generic(
+                &bad,
+                &base,
+                &temp.path().join(format!("{name}-corrupt")),
+                &keys,
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+            assert_eq!(fs::read(&patch)?, raw);
+            assert_eq!(fs::read(&base)?, original);
+            println!(
+                "STAGE4233_MIXED {name} files={} corruption_rejected=true",
+                expected.len()
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "independently extracted LibHac clear sparse maps and overlays"]
+    fn stage4235_clear_sparse_maps_keep_independent_crypto() -> Result<()> {
+        let qa = std::env::current_dir()?.join("_qa");
+        let root = qa.join("stage4233-native-only/fixtures/clear_sparse");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(root.join("matrix.json"))?)?;
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            assert_eq!(row["exit"], 0);
+            assert_eq!(row["exact"], true);
+            let name = row["case"].as_str().context("case missing")?;
+            let patch = qa.join(row["patch"].as_str().context("patch missing")?);
+            let raw = fs::read(&patch)?;
+            assert_eq!(
+                hex::encode(Sha256::digest(&raw)),
+                row["sha256"].as_str().context("hash missing")?
+            );
+            let out = temp.path().join(name);
+            let expected: std::collections::BTreeMap<String, String> =
+                serde_json::from_value(row["files"].clone())?;
+            let stats = if let Some(base) = row["base"].as_str() {
+                let base = qa.join(base);
+                assert_eq!(
+                    hex::encode(Sha256::digest(fs::read(&base)?)),
+                    row["base_sha256"].as_str().context("base hash missing")?
+                );
+                crate::ops::native_fs::unpack_patched_nca(
+                    &patch, &base, &out, &keys, &cancel, true, true,
+                )?
+            } else {
+                crate::ops::native_fs::unpack_nca(&patch, &out, &keys, &cancel)?
+            };
+            assert_eq!(stats.total(), expected.len());
+            // Native selected Program uses exefs; generic standalone
+            // also classifies the primary PFS as ExeFS, not section0.
+            let expected = expected
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        if k.starts_with("section0/") {
+                            k.replacen("section0/", "exefs/", 1)
+                        } else {
+                            k
+                        },
+                        v,
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(hashes(&out)?, expected);
+            if raw[0x200..0x203] == *b"NCA" {
+                let phys = u64::from_le_bytes(raw[0x568..0x570].try_into()?) as usize;
+                let map = u64::from_le_bytes(raw[0x548..0x550].try_into()?) as usize;
+                let mut damaged = raw.clone();
+                damaged[phys + map] ^= 1;
+                let bad = temp.path().join(format!("{name}-bad.nca"));
+                fs::write(&bad, damaged)?;
+                let rejected = temp.path().join(format!("{name}-rejected"));
+                let result = if let Some(base) = row["base"].as_str() {
+                    crate::ops::native_fs::unpack_patched_nca(
+                        &bad,
+                        &qa.join(base),
+                        &rejected,
+                        &keys,
+                        &cancel,
+                        true,
+                        true,
+                    )
+                } else {
+                    crate::ops::native_fs::unpack_nca(&bad, &rejected, &keys, &cancel)
+                };
+                assert!(result.is_err());
+                assert!(!rejected.exists());
+            }
+            assert_eq!(fs::read(&patch)?, raw);
+            println!("STAGE4235 {name} files={} exact=true", expected.len());
         }
         Ok(())
     }

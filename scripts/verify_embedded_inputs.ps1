@@ -1,4 +1,4 @@
-# Hash the optional external tools and icon that are compiled into NSRP.
+# Hash the reviewed data and icon compiled into NSRP.
 # No game content, keys or user settings are read.
 [CmdletBinding()]
 param()
@@ -25,5 +25,5 @@ foreach ($line in [IO.File]::ReadAllLines($manifest)) {
     }
     $count += 1
 }
-if ($count -ne 5) { throw "Expected five compile-time inputs, got $count" }
+if ($count -ne 4) { throw "Expected four compile-time inputs, got $count" }
 Write-Output "[OK] Verified $count compile-time embedded inputs"

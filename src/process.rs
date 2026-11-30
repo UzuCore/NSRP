@@ -1,56 +1,11 @@
-#[cfg(feature = "legacy-hactoolnet")]
-use anyhow::Context;
-#[cfg(feature = "legacy-hactoolnet")]
-use anyhow::ensure;
+//! Former external helper API retained for Rust callers only.
+//! No runtime process launcher is compiled in any feature profile.
 use anyhow::{Result, bail};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
-
-#[cfg(any(test, feature = "legacy-hactoolnet"))]
-use std::io::Read;
-#[cfg(feature = "legacy-hactoolnet")]
-use std::{
-    process::{Command, Stdio},
-    sync::atomic::Ordering,
-    thread,
-    time::Duration,
-};
-
-// Tool output can be arbitrarily large or malformed. Preserve the useful
-// trailing diagnostics while always draining pipes to prevent deadlocks.
-#[cfg(any(test, feature = "legacy-hactoolnet"))]
-const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
-
-#[cfg(any(test, feature = "legacy-hactoolnet"))]
-fn read_tool_output_tail(mut stream: impl Read) -> Vec<u8> {
-    let mut output = Vec::with_capacity(MAX_TOOL_OUTPUT_BYTES);
-    let mut cursor = 0;
-    let mut chunk = [0u8; 16 * 1024];
-    loop {
-        let count = match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-            Ok(count) => count,
-        };
-        let fill = count.min(MAX_TOOL_OUTPUT_BYTES - output.len());
-        output.extend_from_slice(&chunk[..fill]);
-        if fill < count {
-            let rest = &chunk[fill..count];
-            let first = rest.len().min(MAX_TOOL_OUTPUT_BYTES - cursor);
-            output[cursor..cursor + first].copy_from_slice(&rest[..first]);
-            output[..rest.len() - first].copy_from_slice(&rest[first..]);
-            cursor = (cursor + rest.len()) % MAX_TOOL_OUTPUT_BYTES;
-        }
-    }
-    // Rotate once, rather than shifting the entire 256 KiB log on every
-    // 16 KiB read after the buffer fills.
-    output.rotate_left(cursor);
-    output
-}
 
 #[derive(Debug, Clone)]
 pub struct ToolOutput {
@@ -82,100 +37,6 @@ impl ToolOutput {
     }
 }
 
-/// Resolve the only supported NCA fallback. Older library callers may still
-/// supply a sibling hactool.exe locator; that executable is never launched.
-#[cfg(feature = "legacy-hactoolnet")]
-pub(crate) fn nca_compatibility_tool(locator: &Path) -> Result<PathBuf> {
-    let tool = locator
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("hactoolnet.exe");
-    ensure!(tool.is_file(), "LibHac compatibility helper missing");
-    Ok(tool)
-}
-
-#[cfg(not(feature = "legacy-hactoolnet"))]
-pub(crate) fn nca_compatibility_tool(_locator: &Path) -> Result<PathBuf> {
-    bail!("LibHac fallback disabled")
-}
-
-#[cfg(feature = "legacy-hactoolnet")]
-pub fn run_tool<I, S>(
-    program: &Path,
-    args: I,
-    cwd: Option<&Path>,
-    cancel: &AtomicBool,
-) -> Result<ToolOutput>
-where
-    I: IntoIterator<Item = S>,
-    S: Into<OsString>,
-{
-    // A native-only profile never launches legacy helper processes, even if
-    // an old runtime or a caller-supplied path still contains an executable.
-    let name = program
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    let enabled =
-        cfg!(feature = "legacy-hactoolnet") && name.eq_ignore_ascii_case("hactoolnet.exe");
-    if !enabled {
-        bail!("Legacy helper disabled in this build profile: {name}");
-    }
-    if !program.is_file() {
-        bail!("필수 도구가 없습니다: {}", program.display());
-    }
-    if cancel.load(Ordering::Relaxed) {
-        bail!("작업이 중단되었습니다");
-    }
-    let mut command = Command::new(program);
-    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    command.args(&args);
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("도구 실행 실패: {}", program.display()))?;
-    let stdout = child.stdout.take().context("stdout pipe 생성 실패")?;
-    let stderr = child.stderr.take().context("stderr pipe 생성 실패")?;
-    let out_thread = thread::spawn(move || read_tool_output_tail(stdout));
-    let err_thread = thread::spawn(move || read_tool_output_tail(stderr));
-
-    let status = loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = out_thread.join();
-            let _ = err_thread.join();
-            bail!("작업이 중단되었습니다");
-        }
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        thread::sleep(Duration::from_millis(40));
-    };
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
-    Ok(ToolOutput {
-        code: status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
-    })
-}
-
-// Preserve the public library signature without a process launcher in a
-// native build. Old cached or caller-supplied helpers are never inspected.
-#[cfg(not(feature = "legacy-hactoolnet"))]
 pub fn run_tool<I, S>(
     program: &Path,
     _args: I,
@@ -187,7 +48,7 @@ where
     S: Into<OsString>,
 {
     bail!(
-        "Legacy helper disabled in this build profile: {}",
+        "Legacy helper disabled; ROM processing is native-only: {}",
         program.file_name().unwrap_or_default().to_string_lossy()
     )
 }
@@ -204,6 +65,28 @@ pub fn require_tools(base: &Path, names: &[&str]) -> Result<Vec<PathBuf>> {
             }
         })
         .collect()
+}
+
+/// Pinned executable for explicitly requested, ignored QA comparisons.
+/// This function and its subprocess callers never enter production code.
+#[cfg(test)]
+pub(crate) fn test_reference_libhac() -> Result<PathBuf> {
+    use anyhow::ensure;
+    use sha2::{Digest, Sha256};
+    let path = std::env::var_os("NSRP_LIBHAC_REFERENCE_EXE")
+        .map(PathBuf::from)
+        .unwrap_or(
+            std::env::current_dir()?.join("_qa/libhac-upstream-fefa38ff/oracle/hactoolnet.exe"),
+        );
+    let mut file = std::fs::File::open(&path)?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest)?;
+    ensure!(
+        hex::encode(digest.finalize())
+            == "dd7bba5fea4332c6df581511c38e3e6920b6a5292325573e7a5c1ea40d6a306d",
+        "LibHac QA reference binary hash mismatch"
+    );
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -229,31 +112,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_output_capture_keeps_tail_with_bounded_memory() {
-        let mut bytes = vec![b'x'; 1024 * 1024];
-        bytes.extend_from_slice(b"\nFATAL: final error message\n");
-        let output = read_tool_output_tail(std::io::Cursor::new(bytes));
-        assert_eq!(output.len(), MAX_TOOL_OUTPUT_BYTES);
-        assert!(output.ends_with(b"FATAL: final error message\n"));
-    }
-
-    #[test]
-    fn stage109_tool_log_ring_preserves_exact_tail_across_wrap_boundaries() {
-        for len in [
-            0,
-            7,
-            MAX_TOOL_OUTPUT_BYTES - 1,
-            MAX_TOOL_OUTPUT_BYTES,
-            MAX_TOOL_OUTPUT_BYTES + 7,
-            3 * MAX_TOOL_OUTPUT_BYTES + 127,
-        ] {
-            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-            let expected = &data[len.saturating_sub(MAX_TOOL_OUTPUT_BYTES)..];
-            assert_eq!(read_tool_output_tail(std::io::Cursor::new(&data)), expected);
-        }
-    }
-
-    #[test]
     fn tool_launch_rejects_missing_file_and_pre_cancelled_operations() {
         let temp = tempfile::tempdir().unwrap();
         let cancelled = AtomicBool::new(true);
@@ -268,7 +126,7 @@ mod tests {
         for (name, enabled) in [
             ("hacbuild.exe", false),
             ("hactool.exe", false),
-            ("hactoolnet.exe", cfg!(feature = "legacy-hactoolnet")),
+            ("hactoolnet.exe", false),
         ] {
             if !enabled {
                 let path = temp.path().join(name);

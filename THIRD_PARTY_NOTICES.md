@@ -1,14 +1,14 @@
 # Third-party tools and attribution
 
-NSRP is built from its own Rust sources. The optional NCA compatibility
-profile embeds hactoolnet as byte-identical data and extracts it to a private
-per-user runtime directory. The default build embeds no external ROM
-processing executables. hactool and hacbuild have been retired from current
-source build inputs and runtime execution. Historical XCI INI compatibility
-uses the native writer with the Windows profile API, based on the documented
-upstream MIT-licensed IniFile.cs and XCIManager.cs behavior. License notices
-remain for prior distributions, derived behavior and independent reference
-tests. The historical external tools are not original NSRP implementations.
+NSRP is built from its own Rust sources. All production feature profiles
+are native-only. hactool, hactoolnet and hacbuild have been retired from
+current build inputs, embedded executable resources and runtime execution.
+Historical XCI INI compatibility uses the native writer and the Windows
+profile API. The native NCA storage adapters were qualified against the
+recorded LibHac source revision and independently produced reference
+fixtures. License notices remain for prior distributions, source-derived
+behavior and independent reference tests. The historical external tools
+are not original NSRP implementations.
 
 | Component | Source reference | License notice |
 | --- | --- | --- |
@@ -19,10 +19,11 @@ tests. The historical external tools are not original NSRP implementations.
 | egui / eframe 0.37.0 (UI framework) | <https://github.com/emilk/egui> | MIT OR Apache-2.0; see the appended license texts |
 | sevenz-rust2 0.25.0 (7z decoding and AES-256, native Rust) | <https://github.com/hasenbanck/sevenz-rust2> | `licenses/sevenz-rust2-Apache-2.0.txt` (Apache-2.0) |
 
-The build source includes the one remaining optional helper binary, a fixed-size gamecard
-preset and an icon for *byte-identical* local reproduction. Every input is
-protected by `scripts/embedded_files.sha256`. No console keys, copyrighted
-game images, game content or user configuration are part of these inputs.
+The build source includes a fixed-size gamecard preset, historical LibHac
+provenance and license data, and an icon for reproducible local builds.
+The reviewed inputs are protected by scripts/embedded_files.sha256.
+No external executable, console keys, copyrighted game images, game
+content or user configuration is a current compile-time input.
 
 **GPL removal:** Starting with the native-only NCA repacker, this repository
 no longer contains, executes, packages or embeds `hacpack.exe` or its GPL-2.0
@@ -32,17 +33,16 @@ be pushed** to the public GitHub repository. Nonstandard Program/Control
 NCA layouts that require unsupported operations now fail closed instead of
 silently calling the removed external builder.
 
-**Remaining binary provenance:** hactool's upstream license is ISC and hacbuild's
-upstream is MIT. `hactoolnet.exe` records a LibHac source revision in
-`bin/hactoolnet_BUILD_INFO.txt`. The remaining embedded EXE is SHA-256 pinned, and
-their copyright/license notices are included. The exact corresponding
-upstream release/build artifacts for the historical helper binaries have **not**
-all been independently matched by checksum or fully reproduced from source.
-Do not describe this as a comprehensive independent supply-chain audit.
-The `hactool` source tree also carries Mbed TLS cryptography, whose upstream
-license file elects Apache-2.0; the original Apache-2.0 license is included
-separately for its bundled implementation. This does not assert an exact
-source-to-binary provenance match for the historical hactool executable.
+**Historical binary provenance:** hactool's upstream license is ISC and
+hacbuild's upstream is MIT. The historical hactoolnet binary's recorded
+LibHac revision is preserved in bin/hactoolnet_BUILD_INFO.txt. The exact
+original source revision is archived by Software Heritage. A pinned
+binary can be retained locally in ignored QA for independent comparison;
+it is neither built into nor shipped with the application. The exact
+corresponding upstream build artifacts for historical helpers have not
+all been reproduced byte-for-byte. This is not a comprehensive independent
+supply-chain audit. Historical hactool also used Mbed TLS under the
+Apache-2.0 option; its license is retained.
 
 **GUI license:** egui and eframe 0.37.0 declare MIT OR Apache-2.0. Earlier GUI code and its license remain in Git history. Third-party crates and assets keep their own
 licenses and conditions; check them before wider public release.

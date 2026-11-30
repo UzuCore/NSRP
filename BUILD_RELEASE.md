@@ -31,18 +31,17 @@ does not require private keys or game samples.
 
 ### Native dependency profiles
 
-The default build embeds only the LibHac NCA fallback (hactoolnet).
-hactool has been retired from runtime, source build inputs and the helper
-launch allowlist. Standard XCI builds use the Rust writer, including the
-source-verified last-sector capacity transitions through 32 GiB + 512 B.
-The explicit all-features compatibility build retains hacbuild only for
-unqualified custom presets and historical layouts. Use
-`cargo build --release --locked --all-features` when those layouts are
-required. `--no-default-features` embeds no executables and blocks every
-helper launch. This does not claim complete native support for all unusual
-NCA storage. Runtime resource directories remain separated by profile;
-older caches are neither reused nor deleted. The former legacy-nca-tools
-alias selects only legacy-hactoolnet.
+All current Cargo profiles embed and launch zero external ROM processing
+executables. hactool, hactoolnet and hacbuild are retired from runtime and
+current source build inputs. The legacy-nca-tools and legacy-hactoolnet
+feature names remain inert aliases for older build scripts. Historical
+Windows INI syntax compatibility still uses the native XCI writer via
+legacy-xci-builder. Runtime resource directories do not reuse or delete
+older executable caches. The old pinned reference binary, when locally
+available, is used only by explicitly requested ignored QA tests, not
+production code or release packaging. No claim is made that every unusual
+NCA storage geometry or actual beta archive is supported; unsupported or
+unverified inputs fail closed while preserving existing outputs.
 
 Stage 151-180 expands the default-preset native XCI builder to populated
 update/normal partitions and a nonempty logo partition. Independently

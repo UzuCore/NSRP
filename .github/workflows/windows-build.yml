@@ -54,7 +54,7 @@ jobs:
         shell: cmd
         run: cargo test --locked --no-default-features --lib
 
-      - name: Verify explicit historical NCA and XCI compatibility profile
+      - name: Verify all-feature native-only profile and historical INI syntax
         shell: cmd
         run: cargo test --locked --all-features --lib
 
@@ -62,7 +62,7 @@ jobs:
         shell: cmd
         run: cargo test --locked --bin nsrp -- --test-threads=1
 
-      - name: Verify optional historical NCA GUI compatibility profile
+      - name: Verify deprecated NCA feature remains native-only
         shell: cmd
         run: cargo test --locked --features legacy-hactoolnet --bin nsrp -- --test-threads=1
 

@@ -258,7 +258,7 @@ pub(crate) fn try_native_nsz_to_xci(
                     &meta_file,
                     &entry.name,
                     &work.join(format!("cnmt_{i}")),
-                    &resource_dir.join("bin").join("hactoolnet.exe"),
+                    &resource_dir.join("bin").join("native-only"),
                     prod_keys,
                     cancel,
                 )

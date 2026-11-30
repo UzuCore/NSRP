@@ -2920,7 +2920,7 @@ mod tests {
             let title_info = nsrp::ops::title::analyze_title(
                 &titles[0],
                 &root.join("work"),
-                &paths.tool("hactoolnet.exe"),
+                &paths.tool("native-only"),
                 &paths.key("prod.keys"),
                 &cancel,
             )?;

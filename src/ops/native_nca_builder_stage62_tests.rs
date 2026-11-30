@@ -37,7 +37,7 @@ fn stage590_reference(
     dirs: &[(&str, &Path)],
     work: &Path,
 ) -> Result<()> {
-    let helper = std::env::current_dir()?.join("bin/hactoolnet.exe");
+    let helper = crate::process::test_reference_libhac()?;
     let profile = work.join("profile");
     fs::create_dir_all(&profile)?;
     let mut cmd = std::process::Command::new(helper);
@@ -139,7 +139,7 @@ fn stage900_program_reference(
     companion: bool,
 ) -> Result<()> {
     fs::create_dir_all(output)?;
-    let helper = std::env::current_dir()?.join("bin/hactoolnet.exe");
+    let helper = crate::process::test_reference_libhac()?;
     let profile = work.join("profile");
     fs::create_dir_all(&profile)?;
     let mut cmd = std::process::Command::new(helper);

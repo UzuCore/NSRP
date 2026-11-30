@@ -50,12 +50,9 @@
 **/QA_*.md
 **/NEW_CHAT_HANDOFF.md
 
-# Only checksum-pinned, reviewed helper binaries may be public inputs.
+# No executable is a public source input.
 *.exe
 /bin/*
-!/bin/hacbuild.exe
-!/bin/hactool.exe
-!/bin/hactoolnet.exe
 !/bin/game_info_preset.ini
 !/bin/LibHac_LICENSE.txt
 !/bin/hactoolnet_BUILD_INFO.txt

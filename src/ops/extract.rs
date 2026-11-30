@@ -13,13 +13,11 @@ use crate::{
             verify_decoded_ncz,
         },
     },
-    process::run_tool,
 };
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -667,13 +665,14 @@ pub fn extract(
 
         if options.unpack_nca && output_name.to_ascii_lowercase().ends_with(".nca") {
             let unpack_temp = tempfile::Builder::new()
-                .prefix("nsrp_hactool_nca_")
+                .prefix("nsrp_native_nca_")
                 .tempdir_in(workspace)?;
             let unpack_dir = unpack_temp.path().join("unpacked");
             fs::create_dir_all(&unpack_dir)?;
             let mut manual_base = None;
             let mut program_base = None;
             let mut integrity_error = None;
+            let mut native_error = None;
             let native_result = native_keys.as_ref().and_then(|keys| {
                 match native_fs::unpack_nca(&output_path, &unpack_dir, keys, cancel) {
                     Ok(stats) if stats.total() > 0 && unpack_has_output(&unpack_dir) => Some(stats),
@@ -681,9 +680,15 @@ pub fn extract(
                         integrity_error = Some(error);
                         None
                     }
-                    _ => {
+                    result => {
+                        native_error = Some(match result {
+                            Err(error) => error,
+                            Ok(_) => {
+                                anyhow::anyhow!("Native extraction produced no complete filesystem")
+                            }
+                        });
                         // An incomplete native attempt must never mingle
-                        // with another native strategy or the tool fallback.
+                        // with another native strategy.
                         let _ = fs::remove_dir_all(&unpack_dir);
                         fs::create_dir_all(&unpack_dir).ok()?;
                         if let Some(cnmts) = discovered_cnmts.as_deref() {
@@ -765,94 +770,41 @@ pub fn extract(
                 progress(0.75 + 0.25 * ((index + 1) as f32 / selected.len() as f32));
                 continue;
             }
-            // Never combine partial native output with a fallback result.
-            if cancel.load(Ordering::Relaxed) {
-                bail!("작업이 중단되었습니다");
-            }
-            let _ = fs::remove_dir_all(&unpack_dir);
-            fs::create_dir_all(&unpack_dir)?;
-            let mut has_output = false;
-            let mut detail =
-                "Native NCA extraction failed; LibHac compatibility backend unavailable".to_owned();
-            if let Some(error) = integrity_error {
-                detail = format!(
-                    "Native input verification failed; compatibility retry refused: {error:#}"
-                );
-            } else if let Ok(hactoolnet) = crate::process::nca_compatibility_tool(hactool) {
-                let mut net_args = vec![
-                    OsString::from("-k"),
-                    prod_keys.as_os_str().to_owned(),
-                    OsString::from("--disablekeywarns"),
-                    OsString::from("-t"),
-                    OsString::from("nca"),
-                ];
-                let title_keys = prod_keys
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("title.keys");
-                let key_stage = tempfile::Builder::new()
-                    .prefix("nsrp_extract_external_keys_")
-                    .tempdir_in(workspace)?;
-                if title_keys.is_file() {
-                    let staged_keys = key_stage.path().join("title.keys");
-                    fs::copy(&title_keys, &staged_keys)?;
-                    sanitize_title_keys_file(&staged_keys)?;
-                    net_args.extend([
-                        OsString::from("--titlekeys"),
-                        staged_keys.as_os_str().to_owned(),
-                    ]);
-                }
-                net_args.extend([
-                    OsString::from("--romfsdir"),
-                    unpack_dir.join("romfs").as_os_str().to_owned(),
-                    OsString::from("--exefsdir"),
-                    unpack_dir.join("exefs").as_os_str().to_owned(),
-                    OsString::from("--section0dir"),
-                    unpack_dir.join("section0").as_os_str().to_owned(),
-                    output_path.as_os_str().to_owned(),
-                ]);
-                match run_tool(&hactoolnet, net_args, Some(workspace), cancel) {
-                    Ok(net) => {
-                        has_output = net.success() && unpack_has_output(&unpack_dir);
-                        if !has_output {
-                            detail = net.combined();
-                        }
-                    }
-                    Err(err) => detail = format!("{err:#}"),
-                }
-            }
+            // Native-only: retain the verified raw NCA if its filesystem
+            // cannot be completely extracted. No second process or
+            // unauthenticated partial output is permitted.
             ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-
-            if has_output {
-                publish_unpacked_tree(&unpack_dir, &output_path, cancel)?;
-                outputs.pop();
-                outputs.push(output_path.clone());
-                log(format!("NCA 내부 추출 완료: {output_name}"));
+            let _ = fs::remove_dir_all(&unpack_dir);
+            let detail = if let Some(error) = integrity_error {
+                format!("Native input verification failed; compatibility retry refused: {error:#}")
+            } else if let Some(error) = native_error {
+                format!("Native NCA extraction failed: {error:#}")
             } else {
-                let _ = fs::remove_dir_all(&unpack_dir);
-                if lower.ends_with(".ncz")
-                    && let (Some(record), Some(keys)) = (
-                        legacy_repair.get(&output_name.to_ascii_lowercase()),
-                        repair_keys.as_ref(),
-                    )
-                    && let Some(title_id) = record.title_id.as_deref()
-                    && !keys.title.is_empty()
-                    && crate::formats::nca::restore_legacy_rights_header_region_if_key_available(
-                        &output_path,
-                        0,
-                        fs::metadata(&output_path)?.len(),
-                        title_id,
-                        &record.hash,
-                        keys,
-                    )?
-                {
-                    log(format!("레거시 NCZ rights 헤더 복원: {output_name}"));
-                }
-                log(format!(
-                    "NCA 내부 추출 경고: {output_name} — {}",
-                    detail.lines().next().unwrap_or("분해 결과 없음")
-                ));
+                "Native NCA extraction failed; required keys or supported layout unavailable"
+                    .to_owned()
+            };
+            if lower.ends_with(".ncz")
+                && let (Some(record), Some(keys)) = (
+                    legacy_repair.get(&output_name.to_ascii_lowercase()),
+                    repair_keys.as_ref(),
+                )
+                && let Some(title_id) = record.title_id.as_deref()
+                && !keys.title.is_empty()
+                && crate::formats::nca::restore_legacy_rights_header_region_if_key_available(
+                    &output_path,
+                    0,
+                    fs::metadata(&output_path)?.len(),
+                    title_id,
+                    &record.hash,
+                    keys,
+                )?
+            {
+                log(format!("레거시 NCZ rights 헤더 복원: {output_name}"));
             }
+            log(format!(
+                "NCA 내부 추출 경고: {output_name} — {}",
+                detail.lines().next().unwrap_or("분해 결과 없음")
+            ));
         }
         done += entry.size;
         progress(0.75 + 0.25 * ((index + 1) as f32 / selected.len() as f32));
@@ -862,17 +814,28 @@ pub fn extract(
 }
 
 fn unpack_has_output(unpack_dir: &Path) -> bool {
-    ["romfs", "exefs", "section0"]
-        .iter()
-        .map(|name| unpack_dir.join(name))
-        .any(|path| {
-            path.is_dir()
-                && walkdir::WalkDir::new(path)
-                    .follow_links(false)
-                    .into_iter()
-                    .filter_map(|entry| entry.ok())
-                    .any(|entry| entry.file_type().is_file())
-        })
+    [
+        "romfs",
+        "exefs",
+        "section0",
+        "section1",
+        "section2",
+        "section3",
+        "romfs-section0",
+        "romfs-section1",
+        "romfs-section2",
+        "romfs-section3",
+    ]
+    .iter()
+    .map(|name| unpack_dir.join(name))
+    .any(|path| {
+        path.is_dir()
+            && walkdir::WalkDir::new(path)
+                .follow_links(false)
+                .into_iter()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_type().is_file())
+    })
 }
 
 fn merge_ticket_title_keys(
@@ -1076,6 +1039,31 @@ fn replace_extension(name: &str, ext: &str) -> String {
 mod tests {
     use super::*;
     use crate::formats::pfs0::build_from_paths;
+
+    #[test]
+    fn stage4234_indexed_native_outputs_are_recognized() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for name in [
+            "section1",
+            "section2",
+            "section3",
+            "romfs-section0",
+            "romfs-section1",
+            "romfs-section2",
+            "romfs-section3",
+        ] {
+            let dir = temp.path().join(name);
+            fs::create_dir(&dir)?;
+            assert!(!unpack_has_output(temp.path()));
+            fs::write(dir.join("file"), b"verified")?;
+            assert!(unpack_has_output(temp.path()));
+            fs::remove_dir_all(dir)?;
+        }
+        fs::create_dir(temp.path().join("unknown"))?;
+        fs::write(temp.path().join("unknown/file"), b"unrecognized")?;
+        assert!(!unpack_has_output(temp.path()));
+        Ok(())
+    }
 
     #[test]
     fn stage229_unpacked_tree_preserves_raw_output_on_publication_failure() -> Result<()> {

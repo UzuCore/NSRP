@@ -5,8 +5,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg(feature = "legacy-hactoolnet")]
-const HACTOOLNET_EXE: &[u8] = include_bytes!("../bin/hactoolnet.exe");
 const GAME_INFO_PRESET: &[u8] = include_bytes!("../bin/game_info_preset.ini");
 const LIBHAC_LICENSE: &[u8] = include_bytes!("../bin/LibHac_LICENSE.txt");
 const HACTOOLNET_BUILD_INFO: &[u8] = include_bytes!("../bin/hactoolnet_BUILD_INFO.txt");
@@ -133,14 +131,9 @@ impl AppPaths {
 }
 
 fn prepare_embedded_runtime(workspace_root: &Path) -> Result<PathBuf> {
-    // Separate profiles so a cached legacy binary cannot accidentally
-    // become a dependency of a native-only build.
-    let root = workspace_root.join(format!(
-        "runtime-{}-ht{}-hn{}-native-xci",
-        env!("CARGO_PKG_VERSION"),
-        0u8,
-        u8::from(cfg!(feature = "legacy-hactoolnet")),
-    ));
+    // Use a new immutable native resource directory. Do not inspect,
+    // execute or delete any cached executable from older installations.
+    let root = workspace_root.join(format!("runtime-{}-native-only", env!("CARGO_PKG_VERSION")));
     let bin = root.join("bin");
     let assets = root.join("assets");
     fs::create_dir_all(&bin)
@@ -148,8 +141,6 @@ fn prepare_embedded_runtime(workspace_root: &Path) -> Result<PathBuf> {
     fs::create_dir_all(&assets)
         .with_context(|| format!("내장 리소스 폴더 생성 실패: {}", assets.display()))?;
 
-    #[cfg(feature = "legacy-hactoolnet")]
-    ensure_embedded_file(&bin.join("hactoolnet.exe"), HACTOOLNET_EXE)?;
     ensure_embedded_file(&bin.join("game_info_preset.ini"), GAME_INFO_PRESET)?;
     ensure_embedded_file(&bin.join("LibHac_LICENSE.txt"), LIBHAC_LICENSE)?;
     ensure_embedded_file(
@@ -259,16 +250,10 @@ mod tests {
                     .then(|| entry.file_name().to_string_lossy().into_owned())
             })
             .collect::<BTreeSet<_>>();
-        let expected = [
-            ("hacbuild.exe", false),
-            ("hactool.exe", false),
-            ("hactoolnet.exe", cfg!(feature = "legacy-hactoolnet")),
-        ]
-        .into_iter()
-        .filter(|(_, enabled)| *enabled)
-        .map(|(name, _)| name.to_owned())
-        .collect::<BTreeSet<_>>();
-        assert_eq!(executables, expected);
+        assert!(
+            executables.is_empty(),
+            "Native runtime must not contain helper executables"
+        );
         assert!(!runtime.join("bin/hacpack.exe").exists());
         assert!(runtime.join("assets/icon.ico").is_file());
         assert!(runtime.join("bin/game_info_preset.ini").is_file());
@@ -285,6 +270,12 @@ mod tests {
             .join(format!("runtime-{}", env!("CARGO_PKG_VERSION")));
         fs::create_dir_all(old.join("bin"))?;
         fs::write(old.join("bin/hacbuild.exe"), b"old cached fixture")?;
+        let optional = temp.path().join(format!(
+            "runtime-{}-ht0-hn1-native-xci",
+            env!("CARGO_PKG_VERSION")
+        ));
+        fs::create_dir_all(optional.join("bin"))?;
+        fs::write(optional.join("bin/hactoolnet.exe"), b"old cached LibHac")?;
         let runtime = prepare_embedded_runtime(temp.path())?;
         assert_ne!(runtime, old);
         assert_eq!(
@@ -292,6 +283,11 @@ mod tests {
             b"old cached fixture"
         );
         assert!(!runtime.join("bin/hacbuild.exe").is_file());
+        assert!(!runtime.join("bin/hactoolnet.exe").exists());
+        assert_eq!(
+            fs::read(optional.join("bin/hactoolnet.exe"))?,
+            b"old cached LibHac"
+        );
         Ok(())
     }
 }

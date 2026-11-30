@@ -723,7 +723,7 @@ fn stage362_real_paired_program_reference() -> Result<()> {
     let prod = PathBuf::from(
         std::env::var_os("NSRP_STAGE89_PROD_KEYS").context("Missing runtime key path")?,
     );
-    let helper = std::env::current_dir()?.join("bin/hactoolnet.exe");
+    let helper = crate::process::test_reference_libhac()?;
     let cancel = AtomicBool::new(false);
     let mut samples = Vec::new();
     for item in walkdir::WalkDir::new(root).follow_links(false) {
@@ -1061,24 +1061,23 @@ fn stage324_retired_hactool_locator_uses_only_libhac() -> Result<()> {
     let retired = tools.join("hactool.exe");
     fs::write(&retired, b"retired helper must never execute")?;
     fs::copy(
-        root.join("bin/hactoolnet.exe"),
+        crate::process::test_reference_libhac()?,
         tools.join("hactoolnet.exe"),
     )?;
     let cancel = AtomicBool::new(false);
     let out = temp.path().join("meta");
     let result = parse_cnmt_nca_file(&source, "fixture.cnmt.nca", &out, &retired, &prod, &cancel);
-    // Stage366 qualifies the clear NCA3 metadata natively in both
-    // profiles. The compatibility locator itself still respects the flag.
     assert_eq!(result?.raw, fs::read(reference.join("old.cnmt"))?);
-    assert_eq!(
-        crate::process::nca_compatibility_tool(&retired).is_ok(),
-        cfg!(feature = "legacy-hactoolnet")
-    );
+    let error = crate::process::run_tool(
+        &tools.join("hactoolnet.exe"),
+        Vec::<std::ffi::OsString>::new(),
+        None,
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Legacy helper disabled"));
     assert_eq!(fs::read(retired)?, b"retired helper must never execute");
-    println!(
-        "STAGE324_HELPER_LOCATOR libhac_enabled={} retired_unchanged=true",
-        cfg!(feature = "legacy-hactoolnet")
-    );
+    println!("STAGE324_HELPER_LOCATOR libhac_enabled=false retired_unchanged=true");
     Ok(())
 }
 

@@ -53,7 +53,7 @@ NSRP/
 
 로컬 개발 환경에는 개인 키, 테스트 게임, 출력물, QA 로그가 별도로 존재할 수 있지만 **공개 Git 저장소에는 등록하지 않습니다**. 공개 소스만으로 빌드할 수 있으며 상위 폴더의 `bin` 또는 `assets`를 요구하지 않습니다.
 
-CNMT 검사·편집 및 Control 추출은 모든 빌드에서 네이티브 경로만 사용합니다. hactool과 hacbuild는 실행 및 내장 입력에서 제거했습니다. 기본 빌드는 외부 ROM 처리 실행 파일을 사용하지 않으며 명시적 호환 빌드의 일반 NCA 분해 및 Program 추출 두 경로만 hactoolnet을 사용할 수 있습니다. XCI는 Rust 네이티브 생성기를 사용하고, 명시적 역사적 INI 호환 옵션은 Windows 프로필 API로 처리합니다. 검증 범위 밖의 레이아웃은 기존 출력을 보존한 채 거부합니다. Program/Control NCA 재패키징은 기존 GPL 패커 없이 처리합니다. 각 구성 요소의 라이선스는 [외부 라이선스 고지](THIRD_PARTY_NOTICES.md)를 참고하세요.
+CNMT 검사·편집, Control 추출, 일반 NCA 분해, Program 추출·재패키징 및 XCI 생성은 모든 빌드에서 네이티브 엔진을 사용합니다. hactool, hactoolnet 및 hacbuild는 현재 소스의 빌드 입력, 내장 리소스 및 실행 경로에서 모두 제거했습니다. 기존 Cargo 호환 기능 이름은 더 이상 외부 도구를 활성화하지 않습니다. XCI의 명시적 역사적 INI 호환 옵션은 Windows 프로필 API로 처리합니다. 본편 없이도 모든 재배치가 업데이트 자체에 포함된 인증된 BKTR은 독립적으로 분해합니다. 검증되지 않은 구조, 필요한 키나 본편이 없는 입력은 무결성 검사를 우회하지 않으며 원래 출력과 추출된 원시 NCA를 보존합니다. [외부 라이선스 고지](THIRD_PARTY_NOTICES.md)를 참고하세요.
 
 구형 NCA0의 일반 키 영역 및 본문 XTS, 평문 NCA0/NCA2/NCA3의 인증된 PartitionFS·RomFS와 압축 저장소는 읽기 전용으로 처리합니다. 원래 헤더의 암호화 표시를 유지하는 평문 아카이브도 복호화를 중복 수행하지 않습니다. NCA0 본편과 최신 업데이트 결합, 입력 자체의 고정 키 영역 검출, Windows 기본 암호화 API의 RSA-OAEP SHA-256 복호화를 지원합니다. 베타 RSA 키 영역은 사용자가 승인된 키 파일에 제공한 `beta_nca0_rsa_modulus`, `beta_nca0_rsa_prime1`, `beta_nca0_rsa_prime2`, 선택적 `beta_nca0_rsa_public_exponent`(기본 65537)를 요구합니다. RSA 동작은 합성 참조로 검증했으며 실제 베타 NCA 및 고정 키 아카이브의 실물 호환성은 아직 확인하지 않았습니다. 키 데이터는 내장하지 않습니다.
 
@@ -113,7 +113,7 @@ cargo build --release --locked --no-default-features --features egui-ui
 cargo test --release --locked --no-default-features --features egui-ui --bin nsrp -- --test-threads=1
 ```
 
-For an explicit NCA compatibility build, use `cargo build --release --locked --features legacy-hactoolnet`. For historical Windows INI syntax compatibility, add `legacy-xci-builder`; this retained option uses the native XCI writer and does not embed or execute hacbuild. Neither option is enabled in the normal release. The earlier GUI is preserved in Git history. Rust 1.95 or newer is required. Use the pinned toolchain. The migration branch must pass the release gates before publication.
+All Cargo feature profiles are native-only. The legacy-nca-tools and legacy-hactoolnet feature names are inert compatibility aliases for existing build commands. For historical Windows INI syntax compatibility, add legacy-xci-builder; this uses the native XCI writer and does not embed or execute hacbuild. The earlier GUI is preserved in Git history. Rust 1.95 or newer is required. Use the pinned toolchain. The migration branch must pass release gates before publication.
 
 
 ## 라이선스

@@ -6,8 +6,8 @@ rust-version = "1.95"
 build = "build.rs"
 
 [features]
-# Native Rust is the standard distribution. Historical helper backends
-# remain explicitly opt-in until the unqualified format matrix is resolved.
+# All profiles are native-only. The old NCA feature names are inert
+# aliases kept solely to avoid breaking existing Cargo build commands.
 default = ["egui-ui"]
 egui-ui = ["dep:eframe", "dep:egui_system_font_provider", "dep:skrifa", "dep:raw-window-handle", "dep:memmap2", "image/bmp", "image/ico"]
 legacy-nca-tools = ["legacy-hactoolnet"]

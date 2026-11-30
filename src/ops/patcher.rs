@@ -1,9 +1,6 @@
 use crate::{
-    formats::{
-        nca::{NCA_XTS_HEADER_SIZE, decrypt_header, derive_section_key},
-        pfs0::{Pfs0Source, build_from_sources},
-    },
-    keys::{KeySet, merge_ticket_keys_from_nsp_file, sanitize_title_keys_file},
+    formats::pfs0::{Pfs0Source, build_from_sources},
+    keys::{KeySet, merge_ticket_keys_from_nsp_file},
     ops::{
         cnmt::{
             CnmtInfo, ContentMetaType, base_title_id, extract_and_parse_cnmts,
@@ -24,13 +21,11 @@ use crate::{
         title_support::{find_cnmt_content_row, patch_cnmt_nca, sha256_file},
         xcz::{XczOptions, compress_xci},
     },
-    process::run_tool,
 };
 use anyhow::{Context, Result, bail, ensure};
 use sevenz_rust2::{ArchiveReader as SevenZReader, Password as SevenZPassword};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    ffi::OsString,
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
@@ -651,18 +646,8 @@ fn materialize_raw(
     Ok(())
 }
 
-fn title_key_for_nca(path: &Path, keys: &KeySet) -> Result<Option<[u8; 16]>> {
-    let mut header = vec![0u8; NCA_XTS_HEADER_SIZE];
-    File::open(path)?.read_exact(&mut header)?;
-    let info = decrypt_header(&header, keys)?;
-    if info.rights_id.iter().all(|&b| b == 0) {
-        return Ok(None);
-    }
-    Ok(Some(derive_section_key(&info, keys)?))
-}
-
-/// The native decoder and external fallback may both fail after writing files.
-/// Neither backend is allowed to touch the caller's existing output directory.
+/// The native decoder may fail after writing files.
+/// It is not allowed to touch the caller's existing output directory.
 /// The only visible transition is a verified directory rename after extraction.
 /// A nested Program recovery folder does not survive if the patcher's outer
 /// TempDir removes its entire tree. Retain that owner whenever the inner
@@ -1108,16 +1093,14 @@ fn extract_program_staged(
     base_nca: Option<&Path>,
     romfs: Option<&Path>,
     exefs: Option<&Path>,
-    hactool: &Path,
-    prod_keys: &Path,
+    _hactool: &Path,
+    _prod_keys: &Path,
     keys: &KeySet,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    // Native first for all sizes. The legacy reader is a layout fallback,
-    // not a mandatory dependency based solely on a file-size threshold.
+    // Native-only for every size and feature profile.
     let native_error = {
-        // Stage in an isolated folder so an unsupported layout cannot
-        // contaminate the legacy fallback output.
+        // Keep every attempted filesystem in a private publication stage.
         let native_result = (|| -> Result<()> {
             let staging = tempfile::Builder::new()
                 .prefix("nsrp_program_native_")
@@ -1147,17 +1130,23 @@ fn extract_program_staged(
                     exefs.is_some(),
                 )?;
             }
+            let staged_romfs = staging.path().join("romfs");
+            let staged_exefs = staging.path().join("exefs");
+            ensure!(
+                requested_program_outputs_complete(
+                    romfs.map(|_| staged_romfs.as_path()),
+                    exefs.map(|_| staged_exefs.as_path()),
+                    cancel
+                ),
+                "Native Program staging incomplete"
+            );
             let mut outputs = Vec::new();
             for (name, target) in [("romfs", romfs), ("exefs", exefs)] {
                 if let Some(target) = target {
                     let staged = staging.path().join(name);
-                    if !staged.is_dir()
-                        || fs::read_dir(&staged)?.next().is_none()
-                        || (target.exists() && fs::read_dir(target)?.next().is_some())
-                    {
+                    if target.exists() && fs::read_dir(target)?.next().is_some() {
                         bail!("Native Program staging incomplete or destination not empty");
                     }
-                    validate_staged_program(&staged, cancel)?;
                     outputs.push((staged, target));
                 }
             }
@@ -1177,7 +1166,7 @@ fn extract_program_staged(
             bail!("작업이 중단되었습니다");
         }
         // These directories belong to the outer private extraction stage.
-        // A failed second rename must not mix native files into fallback.
+        // A failed second rename must not leave an incomplete result.
         for path in [romfs, exefs].into_iter().flatten() {
             if path.exists() {
                 fs::remove_dir_all(path)?;
@@ -1191,79 +1180,8 @@ fn extract_program_staged(
         return Err(native_error
             .context("Program integrity validation failed; compatibility retry refused"));
     }
-    let helper = match crate::process::nca_compatibility_tool(hactool) {
-        Ok(helper) => helper,
-        Err(_) => {
-            return Err(native_error)
-                .context("Native Program extraction failed; LibHac fallback unavailable");
-        }
-    };
-    extract_program_with_hactoolnet(
-        nca, base_nca, romfs, exefs, &helper, prod_keys, keys, cancel,
-    )
-    .with_context(|| format!("Native Program extraction: {native_error:#}"))
-}
-
-fn extract_program_with_hactoolnet(
-    nca: &Path,
-    base_nca: Option<&Path>,
-    romfs: Option<&Path>,
-    exefs: Option<&Path>,
-    hactoolnet: &Path,
-    prod_keys: &Path,
-    keys: &KeySet,
-    cancel: &AtomicBool,
-) -> Result<()> {
-    let mut args = vec![
-        OsString::from("-k"),
-        prod_keys.as_os_str().to_owned(),
-        OsString::from("--disablekeywarns"),
-        OsString::from("-t"),
-        OsString::from("nca"),
-    ];
-    let title_keys = prod_keys
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("title.keys");
-    let key_stage = tempfile::Builder::new()
-        .prefix("nsrp_external_title_keys_")
-        .tempdir_in(nca.parent().unwrap_or_else(|| Path::new(".")))?;
-    if title_keys.is_file() {
-        let staged = key_stage.path().join("title.keys");
-        fs::copy(&title_keys, &staged)?;
-        sanitize_title_keys_file(&staged)?;
-        args.extend([OsString::from("--titlekeys"), staged.as_os_str().to_owned()]);
-    }
-    // Preserve the prior hactool path's explicit title key when the
-    // caller has already resolved one, including package-local tickets.
-    if let Ok(Some(key)) = title_key_for_nca(nca, keys) {
-        args.extend([
-            OsString::from("--titlekey"),
-            OsString::from(hex::encode(key)),
-        ]);
-    }
-    if let Some(base) = base_nca {
-        args.extend([OsString::from("--basenca"), base.as_os_str().to_owned()]);
-    }
-    if let Some(path) = romfs {
-        fs::create_dir_all(path)?;
-        args.extend([OsString::from("--romfsdir"), path.as_os_str().to_owned()]);
-    }
-    if let Some(path) = exefs {
-        fs::create_dir_all(path)?;
-        args.extend([OsString::from("--exefsdir"), path.as_os_str().to_owned()]);
-    }
-    args.push(nca.as_os_str().to_owned());
-
-    let tool = run_tool(hactoolnet, args, nca.parent(), cancel)?;
-    if !tool.success() {
-        bail!("LibHac NCA 추출 실패: {}", tool.combined());
-    }
-    let has_files = requested_program_outputs_complete(romfs, exefs, cancel);
-    if !has_files {
-        bail!("LibHac NCA 추출 결과가 비어 있습니다");
-    }
-    Ok(())
+    Err(native_error)
+        .context("Native Program extraction failed; unsupported or incomplete filesystem")
 }
 
 fn requested_program_outputs_complete(
@@ -1942,7 +1860,7 @@ mod tests {
         data[0x404] = 1;
         data[0x448..0x450].copy_from_slice(&(pfs.len() as u64).to_le_bytes());
         crate::crypto::nca_xts_transform(
-            &mut data[..NCA_XTS_HEADER_SIZE],
+            &mut data[..crate::formats::nca::NCA_XTS_HEADER_SIZE],
             keys.prod_key("header_key").unwrap(),
             true,
         )?;
@@ -2216,7 +2134,10 @@ mod tests {
             &AtomicBool::new(false),
         );
         let error = format!("{:#}", result.unwrap_err());
-        assert!(error.contains("LibHac") && error.contains("unavailable"));
+        assert!(
+            error.contains("Native Program extraction failed")
+                && error.contains("unsupported or incomplete")
+        );
         assert!(output.is_dir());
         assert_eq!(fs::read_dir(&output)?.count(), 0);
         assert!(

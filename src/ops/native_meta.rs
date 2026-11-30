@@ -512,13 +512,20 @@ impl<'a, R: Read + Seek> SectionReader<'a, R> {
         cancel: Option<&AtomicBool>,
         storage: StandaloneStorage,
     ) -> Result<Self> {
-        if storage.is_legacy() {
-            return Self::new_legacy(file, nca_base, section, storage);
-        }
         let at = 0x400 + section.index * 0x200;
         let fs = &info.decrypted_header[at..at + 0x200];
         if supports_sparse(fs, section, info, nca_size) {
-            return Self::new_sparse(file, nca_base, nca_size, section, info, keys, cancel);
+            let mut reader =
+                Self::new_sparse(file, nca_base, nca_size, section, info, keys, cancel)?;
+            // LibHac always decrypts the independently generated sparse
+            // map, but a clear NCA does not decrypt the remapped data again.
+            if storage.is_legacy() {
+                reader.ctr = None;
+            }
+            return Ok(reader);
+        }
+        if storage.is_legacy() {
+            return Self::new_legacy(file, nca_base, section, storage);
         }
         match section.encryption_type {
             1 => Ok(Self::new(file, nca_base, section, None)),

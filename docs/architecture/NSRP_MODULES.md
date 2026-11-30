@@ -355,3 +355,20 @@ These new paths eliminate helper use for the tested layouts; the four
 LibHac compatibility branches and optional hacbuild branch remain for
 unqualified cases. No new retail-game merge/patch or emulator boot
 claim is made. Performance measurement remains synthetic.
+
+
+## Native-only checkpoint (Stage 4233+)
+
+The production NCA decoder and Program extraction pipeline no longer
+have any executable fallback. process::run_tool remains a rejecting
+source-compatibility stub; the historical feature aliases do not enable
+a process launcher. The only LibHac executable usage is in explicitly
+ignored local QA reference comparisons, using a pinned independent
+oracle outside tracked build inputs. The native decoder validates
+self-contained indirect overlays against a zero-length base source,
+supports authenticated mixed replacement/overlay RomFS trees in generic
+indexed extraction, and rejects missing inherited data. Selected Program
+rebuild remains strict about a single unambiguous RomFS. Unqualified
+storage combinations and actual beta archives are not claimed universally
+supported. The raw NCA or previously published output is preserved on
+failure. Prior stage descriptions above record historical behavior.

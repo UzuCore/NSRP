@@ -213,13 +213,34 @@ fn unpack_nca_region_selected(
     file.seek(SeekFrom::Start(nca_base))?;
     let mut header = [0u8; NCA_XTS_HEADER_SIZE];
     file.read_exact(&mut header)?;
-    let (info, storage) = if want_exefs && !want_romfs {
-        // A clear compound update's ExeFS is independently readable
-        // without its overlay base, including inside a package region.
-        read_pair_patch_info(&mut file, nca_base, nca_size, &header, keys, cancel)?
-    } else {
-        read_standalone_info(&mut file, nca_base, nca_size, &header, keys, Some(cancel))?
-    };
+    let (info, storage) =
+        read_pair_patch_info(&mut file, nca_base, nca_size, &header, keys, cancel)?;
+    // LibHac's missing-section NullStorage can support a self-contained
+    // update. Never reinterpret inherited bytes as a complete RomFS.
+    // For a whole file the paired reader can validate all relocation
+    // spans against a zero-length base without materializing a dummy NCA.
+    if want_romfs
+        && info.sections.iter().any(|section| {
+            let fs = &info.decrypted_header
+                [0x400 + section.index * 0x200..0x600 + section.index * 0x200];
+            qualified_indirect_overlay(fs, section)
+        })
+    {
+        ensure!(
+            nca_base == 0 && nca_size == container_size,
+            "Indirect NCA region requires verified materialization"
+        );
+        return unpack_patched_nca_impl(
+            container,
+            None,
+            output,
+            keys,
+            cancel,
+            want_romfs,
+            want_exefs,
+            indexed_partitions,
+        );
+    }
     ensure!(!info.sections.is_empty(), "NCA has no filesystem sections");
     let multiple_pfs = info
         .sections
@@ -378,9 +399,8 @@ fn select_verified_program_exefs_with_storage<R: Read + Seek>(
             && (1..=3).contains(&partitions.len())
             && partitions.iter().all(|s| s.index <= 2)
             && partitions.iter().any(|s| s.index == 0)
-            && partitions
-                .iter()
-                .all(|s| matches!(s.encryption_type, 1..=3)),
+            && partitions.iter().all(|s| matches!(s.encryption_type, 1..=3)
+                || (storage.is_legacy() && s.encryption_type == 5)),
         "Multiple PartitionFS sections require indexed extraction"
     );
     for section in partitions {
@@ -483,7 +503,14 @@ pub fn unpack_patched_nca(
     want_exefs: bool,
 ) -> Result<NativeFsStats> {
     unpack_patched_nca_impl(
-        patch_path, base_path, output, keys, cancel, want_romfs, want_exefs, false,
+        patch_path,
+        Some(base_path),
+        output,
+        keys,
+        cancel,
+        want_romfs,
+        want_exefs,
+        false,
     )
 }
 
@@ -497,14 +524,21 @@ pub(crate) fn unpack_patched_nca_generic(
     cancel: &AtomicBool,
 ) -> Result<NativeFsStats> {
     unpack_patched_nca_impl(
-        patch_path, base_path, output, keys, cancel, true, true, true,
+        patch_path,
+        Some(base_path),
+        output,
+        keys,
+        cancel,
+        true,
+        true,
+        true,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn unpack_patched_nca_impl(
     patch_path: &Path,
-    base_path: &Path,
+    base_path: Option<&Path>,
     output: &Path,
     keys: &KeySet,
     cancel: &AtomicBool,
@@ -547,14 +581,23 @@ fn unpack_patched_nca_impl(
             allow_multiple,
         );
     }
+    let has_base = base_path.is_some();
+    // With no base archive, reuse a stable patch handle only as an
+    // inert source. The zero-length base section prevents all reads.
+    let base_path = base_path.unwrap_or(patch_path);
     let mut base = crate::atomic_file::open_stable_input(base_path)?;
     let base_stamp = crate::atomic_file::SourceStamp::capture(&base)?;
     let base_size = base_stamp.length;
-    let mut base_header = [0u8; NCA_XTS_HEADER_SIZE];
-    base.read_exact(&mut base_header)?;
-    let (base_info, base_storage) =
-        read_standalone_info(&mut base, 0, base_size, &base_header, keys, Some(cancel))?;
-    let nca0_base = &base_info.decrypted_header[0x200..0x204] == b"NCA0";
+    let (base_info, base_storage) = if has_base {
+        let mut base_header = [0u8; NCA_XTS_HEADER_SIZE];
+        base.read_exact(&mut base_header)?;
+        read_standalone_info(&mut base, 0, base_size, &base_header, keys, Some(cancel))?
+    } else {
+        let mut empty = patch_info.clone();
+        empty.sections.clear();
+        (empty, StandaloneStorage::Native)
+    };
+    let nca0_base = has_base && &base_info.decrypted_header[0x200..0x204] == b"NCA0";
     let missing_base = NcaSection {
         index: usize::MAX,
         offset: 0,
@@ -583,24 +626,31 @@ fn unpack_patched_nca_impl(
         !overlays.is_empty() && romfs_count >= overlays.len() && (!multiple || allow_multiple),
         "Multiple RomFS sections require indexed extraction"
     );
-    // Only the qualified two-slot mixed layout is new here: one overlay
-    // and one fully authenticated, ordinary plaintext replacement.
     if romfs_count > overlays.len() {
         ensure!(
-            romfs_count == 2
-                && overlays.len() == 1
-                && overlays[0].index == 1
-                && overlays[0].encryption_type == 4
-                && patch_info.sections.iter().any(|s| {
-                    let f = &patch_info.decrypted_header
-                        [0x400 + s.index * 0x200..0x600 + s.index * 0x200];
-                    s.index == 2
-                        && f[2..6] == [0, 3, 1, 0]
-                        && f[0xc8..0xe8].iter().any(|b| *b != 0)
-                        && f[0x100..0x200].iter().all(|b| *b == 0)
-                }),
-            "Mixed RomFS layout is not the qualified replacement/overlay pair"
+            allow_multiple,
+            "Multiple RomFS sections require indexed extraction"
         );
+        for section in &patch_info.sections {
+            let at = 0x400 + section.index * 0x200;
+            let fs = &patch_info.decrypted_header[at..at + 0x200];
+            if fs[2] == 0 && !qualified_indirect_overlay(fs, section) {
+                let hash_at = 0x280 + section.index * 32;
+                crate::integrity::require_match(
+                    patch_info.decrypted_header[hash_at..hash_at + 32] == Sha256::digest(fs)[..],
+                    "Replacement RomFS header digest mismatch",
+                )?;
+                ensure!(
+                    (fs[2], fs[3]) == (0, 3)
+                        && fs[0xc8..0xe8].iter().any(|&b| b != 0)
+                        && (patch_storage.is_legacy()
+                            || matches!(section.encryption_type, 1 | 3)
+                            || supports_xts_romfs(fs, section)
+                            || skip_hash_romfs_prefix(fs, section).is_some()),
+                    "Mixed RomFS replacement is not authenticated"
+                );
+            }
+        }
     }
     let multiple_pfs = patch_info.sections.len() - romfs_count > 1;
     let mut bases = Vec::with_capacity(overlays.len());
@@ -692,16 +742,18 @@ fn unpack_patched_nca_impl(
         ensure!(
             matches!((fs[2], fs[3]), (0, 3) | (1, 2))
                 && fs[4] == section.encryption_type
-                && (matches!(section.encryption_type, 1 | 3)
+                && (patch_storage.is_legacy()
+                    || matches!(section.encryption_type, 1 | 3)
                     || overlay
                     || supports_xts_partition(fs, section)
-                    || supports_xts_romfs(fs, section)),
+                    || supports_xts_romfs(fs, section)
+                    || skip_hash_romfs_prefix(fs, section).is_some()),
             "Patch NCA section type requires legacy fallback"
         );
         if sparse_patch && section.index == 0 {
             // Authenticate primary PFS even when only the overlay RomFS
             // was requested, before any output tree can be published.
-            let mut reader = SectionReader::new_sparse(
+            let mut reader = SectionReader::open_standalone(
                 &mut patch,
                 0,
                 patch_size,
@@ -709,6 +761,7 @@ fn unpack_patched_nca_impl(
                 &patch_info,
                 keys,
                 Some(cancel),
+                patch_storage,
             )?;
             verify_partitionfs_hashes(&mut reader, fs, section.size, Some(cancel))?;
         } else if !overlay {
@@ -2703,7 +2756,7 @@ mod tests {
             let reference = temp.path().join("reference");
             let profile = temp.path().join("profile");
             fs::create_dir_all(&profile)?;
-            let status = Command::new(root.join("bin/hactoolnet.exe"))
+            let status = Command::new(crate::process::test_reference_libhac()?)
                 .args(["-k"])
                 .arg(&prod)
                 .args([

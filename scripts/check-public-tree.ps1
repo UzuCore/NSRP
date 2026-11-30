@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param()
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -20,9 +20,7 @@ foreach($item in $required){
         throw "Public source required item missing: $item"
     }
 }
-$publicBinaries=@(
-    'bin/hactoolnet.exe'
-)
+$publicBinaries=@()
 $blockedRegex='(?i)(^|/)(?:prod\.keys|title\.keys|keys\.dat|nsrp_config\.json|config\.json|\.env[^/]*|[^/]+\.(?:keys|pem|pfx|p12|kdbx|nsp|nsz|xci|xcz|nca|ncz|chd|gdi|hdi|iso|db|sqlite|zip|7z|rar|log))$'
 $errors=[Collections.Generic.List[string]]::new()
 $gplHistory=@(& git -C $root rev-list --objects HEAD)
