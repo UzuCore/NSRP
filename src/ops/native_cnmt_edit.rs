@@ -227,7 +227,7 @@ fn try_repack_mapped_cnmt(
         "Compressed metadata filesystem header hash mismatch",
     )?;
     let block = u32::from_le_bytes(fs_header[0x28..0x2c].try_into()?) as usize;
-    if !block.is_power_of_two() || !(0x80..=0x400000).contains(&block) {
+    if !crate::ops::native_meta::supports_partitionfs_hash_block(block as u64) {
         return Ok(false);
     }
     let ctr = (section.encryption_type == 3)
@@ -360,6 +360,9 @@ fn try_repack_mapped_cnmt(
             .div_ceil(block)
             .checked_mul(32)
             .context("Metadata hash overflow")?;
+        if hash_len > 16 * 1024 * 1024 {
+            return Ok(false);
+        }
         let data_start = hash_len.div_ceil(512) * 512;
         let section_len = data_start
             .checked_add(physical.len())
@@ -591,7 +594,7 @@ fn try_repack_ordinary_cnmt(
         "Metadata filesystem header integrity mismatch"
     );
     let block = u32::from_le_bytes(fs[0x28..0x2c].try_into()?) as usize;
-    if !block.is_power_of_two() || !(0x80..=0x400000).contains(&block) {
+    if !crate::ops::native_meta::supports_partitionfs_hash_block(block as u64) {
         return Ok(false);
     }
     let hashes = range(&fs, 0x30, end - start)?;

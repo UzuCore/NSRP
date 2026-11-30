@@ -2268,6 +2268,87 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "independent Stage1600 LibHac fixtures"]
+    fn stage1540_extended_partitionfs_reference_matrix() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage1600/independent");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        for block in [32, 64, 8388608, 16777216, 33554432, 67108864] {
+            for crypto in [1, 3] {
+                let name = format!("pfs-{block}-{crypto}");
+                let source = root.join(format!("{name}.nca"));
+                let bytes = fs::read(&source)?;
+                let out = temp.path().join(&name);
+                let stats = unpack_nca(&source, &out, &keys, &cancel)?;
+                assert_eq!(stats.pfs0_files, 2);
+                for file in ["fixture.cnmt", "payload.bin"] {
+                    assert_eq!(
+                        fs::read(out.join("section0").join(file))?,
+                        fs::read(root.join(&name).join(file))?
+                    );
+                }
+                let cnmt = crate::ops::native_meta::read_cnmt_from_nca_bytes(&bytes, &keys)?;
+                assert_eq!(cnmt, fs::read(root.join(&name).join("fixture.cnmt"))?);
+                let unchanged = temp.path().join(format!("{name}-unchanged.nca"));
+                assert!(crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                    &source, &cnmt, &cnmt, &unchanged, &keys, &cancel,
+                )?);
+                assert_eq!(fs::read(unchanged)?, bytes);
+                let ref_root = root.join("../../stage334_metadata_edit_reference");
+                let replacement = fs::read(ref_root.join("requested.cnmt"))?;
+                let expected = fs::read(ref_root.join("expected.cnmt"))?;
+                let modified = temp.path().join(format!("{name}-edited.nca"));
+                assert!(crate::ops::native_cnmt_edit::try_repack_standard_cnmt(
+                    &source,
+                    &cnmt,
+                    &replacement,
+                    &modified,
+                    &keys,
+                    &cancel
+                )?);
+                assert_eq!(
+                    crate::ops::native_meta::read_cnmt_from_nca_bytes(
+                        &fs::read(&modified)?,
+                        &keys
+                    )?,
+                    expected
+                );
+                let edit_dir = temp.path().join(format!("{name}-edited"));
+                assert_eq!(
+                    unpack_nca(&modified, &edit_dir, &keys, &cancel)?.pfs0_files,
+                    2
+                );
+                assert_eq!(
+                    fs::read(edit_dir.join("section0/payload.bin"))?,
+                    fs::read(out.join("section0/payload.bin"))?
+                );
+                if let Some(destination) = std::env::var_os("NSRP_STAGE1540_EDIT_OUTPUT") {
+                    let destination = PathBuf::from(destination);
+                    ensure!(destination.is_dir(), "expected private QA destination");
+                    let dst = destination.join(format!("{name}-edited.nca"));
+                    ensure!(!dst.exists(), "refusing to overwrite QA output");
+                    fs::copy(&modified, dst)?;
+                }
+                let mut corrupt = bytes.clone();
+                let info = decrypt_header(&bytes, &keys)?;
+                let sec = &info.sections[0];
+                let fs = &info.decrypted_header[0x400..0x600];
+                let end = sec.offset + read_u64(fs, 0x40)? + read_u64(fs, 0x48)?;
+                corrupt[(end - 1) as usize] ^= 1;
+                let error =
+                    crate::ops::native_meta::read_cnmt_from_nca_bytes(&corrupt, &keys).unwrap_err();
+                assert!(crate::integrity::is_mismatch(&error));
+                assert_eq!(fs::read(&source)?, bytes);
+                println!(
+                    "STAGE1540 block={block} crypto={crypto} exact=true corrupt_rejected=true"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "independent LibHac hash-block fixtures under _qa/stage770"]
     fn stage752_partitionfs_block_reference_matrix() -> Result<()> {
         let root = std::env::current_dir()?.join("_qa/stage770/hash_block_probe");

@@ -368,11 +368,17 @@ fn inspect_supported_sources(
     Ok(Some(files))
 }
 
-// HFS0 string offsets are UTF-8 byte offsets, not extension-dependent.
-// Safe arbitrary names are supported, including non-ASCII extensionless
-// auxiliary files. The independent Stage1450 Shell/LibHac readback covers
-// a UTF-8 name with an unlisted extension; existing NCA and path checks
-// remain unchanged. Zero-length payloads remain outside this writer.
+// An independently read-back zero-length HFS0 auxiliary record carries
+// SHA256(empty) and has no hash sector. Never interpret empty ROM payloads
+// or structured metadata as valid placeholders.
+fn permits_empty_auxiliary(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ![
+        ".nca", ".ncz", ".tik", ".cert", ".cnmt", ".nacp", ".npdm", ".pfs0", ".hfs0",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+}
 fn inspect_partition_sources(
     sources: &[XciSource],
     require_nca: bool,
@@ -385,7 +391,10 @@ fn inspect_partition_sources(
     let mut nca_count = 0usize;
     for source in sources {
         let metadata = fs::symlink_metadata(&source.path)?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() || source.length == 0 {
+        if !metadata.is_file()
+            || metadata.file_type().is_symlink()
+            || (source.length == 0 && !permits_empty_auxiliary(&source.name))
+        {
             return Ok(None);
         }
         #[cfg(windows)]
@@ -548,7 +557,7 @@ fn inspect_virtual_sources(
     let mut names = HashSet::new();
     let mut ncas = 0usize;
     for (name, length) in sources {
-        if *length == 0 {
+        if *length == 0 && !permits_empty_auxiliary(name) {
             return Ok(None);
         }
         validate_container_filename(name)?;
@@ -715,9 +724,20 @@ fn verify_native_leaf_hashes(
             .data_start
             .checked_add(entry.offset)
             .context("XCI leaf offset overflow")?;
+        if entry.size == 0 {
+            ensure!(
+                permits_empty_auxiliary(&entry.name)
+                    && entry.hash_target_size == 0
+                    && entry.hash == <[u8; 32]>::from(Sha256::digest([]))
+                    && start.is_multiple_of(0x200)
+                    && start <= partition_end,
+                "Invalid empty XCI auxiliary record: {}",
+                entry.name
+            );
+            continue;
+        }
         ensure!(
-            entry.size > 0
-                && entry.hash_target_size == 0x200
+            entry.hash_target_size == 0x200
                 && start.is_multiple_of(0x200)
                 && start
                     .checked_add(0x200)
@@ -1342,6 +1362,85 @@ mod tests {
                 );
             }
             println!("STAGE612 {case} full payload/layout exact with verified index hashes");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage1560_empty_auxiliary_file_is_valid_but_empty_nca_is_rejected() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let work = temp.path().join("work");
+        for name in ["update", "normal", "secure"] {
+            fs::create_dir_all(work.join(name))?;
+        }
+        let files = [
+            ("a-empty.txt", Vec::new()),
+            ("main.nca", vec![0x53; 1025]),
+            ("z-empty.custom", Vec::new()),
+        ];
+        for (name, bytes) in &files {
+            fs::write(work.join("secure").join(name), bytes)?;
+        }
+        let cancel = AtomicBool::new(false);
+        let physical = temp.path().join("empty.xci");
+        let virtual_file = temp.path().join("virtual.xci");
+        let sources = files
+            .iter()
+            .map(|(name, data)| (name.to_string(), data.len() as u64))
+            .collect::<Vec<_>>();
+        let planned = planned_partitioned_layout_size(&work, GAME_INFO_PRESET)?
+            .context("empty auxiliary layout")?;
+        build_default_xci(&physical, &work, &cancel)?;
+        assert_eq!(fs::metadata(&physical)?.len(), planned);
+        build_default_xci_from_virtual_sources(
+            &virtual_file,
+            &sources,
+            GAME_INFO_PRESET,
+            &cancel,
+            |i, out| {
+                out.write_all(&files[i].1)?;
+                Ok(())
+            },
+        )?;
+        let bytes = fs::read(&physical)?;
+        assert_eq!(&bytes[0x100..], &fs::read(virtual_file)?[0x100..]);
+        checked_reference_bytes(bytes.clone(), true)?;
+        let root = hfs0::find_xci_root(&physical)?;
+        let secure = root.entry("secure").context("missing secure partition")?;
+        let mut f = File::open(&physical)?;
+        let mut child = Hfs0Index::parse_partition_at(
+            &mut f,
+            root.data_start + secure.offset,
+            secure.size,
+            bytes.len() as u64,
+        )?;
+        assert_eq!(child.entries.len(), 3);
+        for (name, expected) in &files {
+            let entry = child.entry(name).context("empty auxiliary missing")?;
+            assert_eq!(entry.size, expected.len() as u64);
+            if expected.is_empty() {
+                assert_eq!(entry.hash_target_size, 0);
+                assert_eq!(entry.hash, <[u8; 32]>::from(Sha256::digest([])));
+            }
+        }
+        child.entries[0].hash[0] ^= 1;
+        assert!(
+            verify_native_leaf_hashes(
+                &mut f,
+                &child,
+                root.data_start + secure.offset + secure.size,
+                &cancel
+            )
+            .is_err()
+        );
+        let invalid = [("empty.nca".into(), 0), ("main.nca".into(), 1025)];
+        assert!(!supports_virtual_sources(&invalid, GAME_INFO_PRESET)?);
+        if let Some(destination) = std::env::var_os("NSRP_STAGE1560_XCI_OUTPUT") {
+            let destination = PathBuf::from(destination);
+            ensure!(destination.is_dir(), "expected private QA output");
+            let path = destination.join("native-empty.xci");
+            ensure!(!path.exists(), "refusing to overwrite QA output");
+            fs::copy(&physical, path)?;
         }
         Ok(())
     }
@@ -1992,8 +2091,9 @@ mod tests {
                 "d40a9ff016d673541cb92e3e49ac9dad24110531e76c1f27410be527988dd140"
             );
         }
-        // Changed cryptographic fields and empty leaves are still not
-        // promoted merely because hacbuild wrote a file.
+        // Changed cryptographic fields and empty required content remain
+        // rejected. Independently verified empty opaque auxiliary files
+        // are supported.
         assert!(supports_virtual_sources(
             &entries,
             default.replace("KEKIndex=0", "KEKIndex=255").as_bytes()
@@ -2005,6 +2105,8 @@ mod tests {
                 .as_bytes()
         )?);
         fs::write(work.join("secure/zz.dat"), [])?;
+        assert!(supports_layout(&work, ini)?);
+        fs::write(work.join("secure/zz.nca"), [])?;
         assert!(!supports_layout(&work, ini)?);
         Ok(())
     }
@@ -2507,6 +2609,8 @@ mod tests {
         )?;
         assert!(supports_layout(&work, GAME_INFO_PRESET)?);
         fs::write(work.join("secure/empty.zip"), [])?;
+        assert!(supports_layout(&work, GAME_INFO_PRESET)?);
+        fs::write(work.join("secure/empty.nca"), [])?;
         assert!(!supports_layout(&work, GAME_INFO_PRESET)?);
         Ok(())
     }
@@ -2612,7 +2716,11 @@ mod tests {
                 let start_entry = child.data_start + entry.offset;
                 let hash_length = u64::from(entry.hash_target_size);
                 ensure!(
-                    hash_length == 0x200 && start_entry + hash_length <= start + partition.size,
+                    (if entry.size == 0 {
+                        permits_empty_auxiliary(&entry.name) && hash_length == 0
+                    } else {
+                        hash_length == 0x200
+                    }) && start_entry + hash_length <= start + partition.size,
                     "Reference leaf hash extent invalid"
                 );
                 ensure!(

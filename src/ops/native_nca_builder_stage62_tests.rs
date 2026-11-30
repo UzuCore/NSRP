@@ -1098,6 +1098,8 @@ fn stage675_batched_hash_io_matches_independent_per_block_reference() -> Result<
     let path = temp.path().join("input.bin");
     fs::write(&path, &bytes)?;
     for (block, pad) in [
+        (32, false),
+        (64, false),
         (128, false),
         (256, false),
         (512, false),
@@ -1106,6 +1108,9 @@ fn stage675_batched_hash_io_matches_independent_per_block_reference() -> Result<
         (1024 * 1024, false),
         (2 * 1024 * 1024, false),
         (4 * 1024 * 1024, false),
+        (8 * 1024 * 1024, false),
+        (16 * 1024 * 1024, false),
+        (64 * 1024 * 1024, false),
     ] {
         let count = bytes.len().div_ceil(block);
         let at = aligned((count * 32) as u64, SECTOR)?;

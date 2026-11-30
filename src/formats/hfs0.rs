@@ -430,10 +430,11 @@ where
         let end = out.stream_position()?;
         let size = end.checked_sub(start).context("HFS0 기록 위치 역행")?;
         let read_size = size.min(0x200) as usize;
-        if sector_hash {
-            ensure!(size > 0, "Empty XCI payload has no hash sector");
-        }
-        let hash_size = if sector_hash { 0x200 } else { read_size };
+        let hash_size = if sector_hash && size != 0 {
+            0x200
+        } else {
+            read_size
+        };
         let mut head = [0u8; 0x200];
         out.seek(SeekFrom::Start(start))?;
         out.read_exact(&mut head[..read_size])?;

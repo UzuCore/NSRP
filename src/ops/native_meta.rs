@@ -628,6 +628,13 @@ pub(crate) fn partitionfs_integrity_required(fs: &[u8], header_hash: &[u8]) -> R
     Ok(true)
 }
 
+/// Independently read back with LibHac for plaintext and CTR storage.
+/// SHA-256 digest sized blocks are the minimum. Large blocks are streamed
+/// in at most 1 MiB windows, rather than allocating the declared block.
+pub(crate) fn supports_partitionfs_hash_block(block: u64) -> bool {
+    block.is_power_of_two() && (32..=64 * 1024 * 1024).contains(&block)
+}
+
 pub(crate) fn verify_partitionfs_hashes<R: Read + Seek>(
     reader: &mut R,
     fs: &[u8],
@@ -653,8 +660,7 @@ pub(crate) fn verify_partitionfs_hashes<R: Read + Seek>(
     let data_at = read64(0x40)?;
     let data_len = read64(0x48)?;
     ensure!(
-        block.is_power_of_two()
-            && (0x80..=0x400000).contains(&block)
+        supports_partitionfs_hash_block(block)
             && (32..=16 * 1024 * 1024).contains(&hash_len)
             && data_len >= 16
             && hash_at
@@ -937,7 +943,17 @@ mod tests {
         let data = (0..(5 * 1024 * 1024 + 33))
             .map(|i| (i % 251) as u8)
             .collect::<Vec<_>>();
-        for block in [128usize, 256, 2 * 1024 * 1024, 4 * 1024 * 1024] {
+        for block in [
+            32usize,
+            64,
+            128,
+            256,
+            2 * 1024 * 1024,
+            4 * 1024 * 1024,
+            8 * 1024 * 1024,
+            16 * 1024 * 1024,
+            64 * 1024 * 1024,
+        ] {
             let table = data
                 .chunks(block)
                 .flat_map(|b| Sha256::digest(b).to_vec())

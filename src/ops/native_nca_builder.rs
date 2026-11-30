@@ -211,7 +211,7 @@ fn hash_layer_batches(
             && if pad_final {
                 (0x200..=COPY_BUFFER).contains(&block)
             } else {
-                (0x80..=0x400000).contains(&block)
+                crate::ops::native_meta::supports_partitionfs_hash_block(block as u64)
             },
         "Unsupported hash layer block size"
     );
@@ -409,7 +409,7 @@ fn rebuild_exefs_section(
     );
     let block = u32::from_le_bytes(original[0x28..0x2c].try_into()?);
     ensure!(
-        block.is_power_of_two() && (0x80..=0x400000).contains(&block),
+        crate::ops::native_meta::supports_partitionfs_hash_block(u64::from(block)),
         "unsupported ExeFS hash block"
     );
     let mut header = original.to_vec();
@@ -418,6 +418,10 @@ fn rebuild_exefs_section(
         .div_ceil(u64::from(block))
         .checked_mul(32)
         .context("ExeFS hash table overflow")?;
+    ensure!(
+        hash_length <= 16 * 1024 * 1024,
+        "ExeFS hash table exceeds native readback limit"
+    );
     let pfs_start = aligned(hash_length, SECTOR)?;
     let total = aligned(
         pfs_start

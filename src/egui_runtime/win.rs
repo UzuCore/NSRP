@@ -517,7 +517,18 @@ mod tests {
             "Shell object lacks CF_HDROP"
         );
         let files = read_data(&data).ok_or_else(|| anyhow::anyhow!("Shell HDROP read failed"))?;
-        assert_eq!(files, vec![a.clone(), b.clone()]);
+        // Shell may return a long spelling for a TEMP path that uses
+        // an 8.3 alias (e.g. RUNNER~1 on GitHub-hosted Windows). Verify the
+        // ordered, resolved paths, not the input spelling.
+        let expected = [&a, &b]
+            .into_iter()
+            .map(std::fs::canonicalize)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let resolved = files
+            .iter()
+            .map(std::fs::canonicalize)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(resolved, expected);
         let point = |x, y| {
             let mut p = POINT { x, y };
             assert!(unsafe { ClientToScreen(window.0, &raw mut p) }.as_bool());
@@ -537,7 +548,12 @@ mod tests {
         assert!(!rejected);
         assert_eq!(payloads.len(), 1);
         assert_eq!((payloads[0].x, payloads[0].y), (410, 140));
-        assert_eq!(payloads[0].paths, vec![a, b]);
+        let resolved = payloads[0]
+            .paths
+            .iter()
+            .map(std::fs::canonicalize)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(resolved, expected);
         effect = DROPEFFECT_COPY;
         unsafe {
             target.DragEnter(&data, keys, point(100, 100), &raw mut effect)?;
