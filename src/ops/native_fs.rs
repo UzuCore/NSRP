@@ -26,7 +26,7 @@ use crate::{
             supports_xts_partition, supports_xts_romfs, verify_partitionfs_hashes,
         },
         native_repack::{verify_ivfc_reader, verify_ivfc_reader_parallel},
-        native_sparse::{supports_sparse, validate_region_for_read},
+        native_sparse::{header_after_sparse, supports_sparse, validate_region_for_read},
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -278,7 +278,8 @@ fn unpack_nca_region_selected(
                 || skip_hash_romfs_prefix(fs_header, section).is_some(),
             "NCA filesystem encryption requires legacy fallback"
         );
-        let mut reader = if supports_sparse(fs_header, section, &info, nca_size) {
+        let sparse = supports_sparse(fs_header, section, &info, nca_size);
+        let mut reader = if sparse {
             SectionReader::new_sparse(
                 &mut file,
                 nca_base,
@@ -312,9 +313,12 @@ fn unpack_nca_region_selected(
         } else {
             None
         };
+        let mapped = (sparse && fs_header[0x178..0x1a0].iter().any(|b| *b != 0))
+            .then(|| header_after_sparse(fs_header));
+        let logical_fs = mapped.as_ref().map_or(fs_header, |h| h.as_slice());
         extract_section(
             &mut reader,
-            fs_header,
+            logical_fs,
             section.size,
             output,
             partition_name.as_deref(),
@@ -1383,7 +1387,7 @@ fn extract_section<R: Read + Seek>(
             }
             if fs_header[0x178..0x1a0].iter().any(|b| *b != 0) {
                 // Hash the compressed physical data and index before opening
-                // any logical PartitionFS bytes. No XTS/sparse compound route.
+                // any logical PartitionFS bytes, including remapped Meta.
                 let mut compressed =
                     CompressedBktrReader::open_standalone(reader, fs_header, logical_size)?;
                 let size = compressed.logical_size();

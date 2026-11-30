@@ -22,7 +22,7 @@ use crate::{
             MAX_CNMT_SIZE, SectionReader, read_cnmt_from_nca_bytes_with_cancel,
             supports_xts_partition, validate_partitionfs_extents, verify_partitionfs_hashes,
         },
-        native_sparse::{supports_sparse_rebuild, validate_region_for_read},
+        native_sparse::{header_after_sparse, supports_sparse_rebuild, validate_region_for_read},
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -210,8 +210,12 @@ fn try_repack_mapped_cnmt(
     let hash_at = 0x280 + section.index * 32;
     let mut fs_header = info.decrypted_header[at..at + 0x200].to_vec();
     let sparse = supports_sparse_rebuild(&fs_header, section, &info, stamp.length);
+    let mapped = sparse.then(|| header_after_sparse(&fs_header));
+    let compression_fs = mapped
+        .as_ref()
+        .map_or(fs_header.as_slice(), |h| h.as_slice());
     let compressed = fs_header[0x178..0x1a0].iter().any(|b| *b != 0)
-        && validate_standalone_compressed_layout(&fs_header, section.size).is_ok();
+        && validate_standalone_compressed_layout(compression_fs, section.size).is_ok();
     if (fs_header[2], fs_header[3]) != (1, 2)
         || !matches!(section.encryption_type, 1..=3)
         || fs_header[4] != section.encryption_type
@@ -264,7 +268,7 @@ fn try_repack_mapped_cnmt(
             verify_partitionfs_hashes(&mut r, &fs_header, section.size, Some(cancel))?;
             r
         };
-        if sparse {
+        if !compressed {
             let extent = range(&fs_header, 0x40, usize::try_from(section.size)?)?;
             if !(16..=MAX_META_BYTES as usize).contains(&extent.len()) {
                 return Ok(false);
@@ -278,7 +282,7 @@ fn try_repack_mapped_cnmt(
             bytes
         } else {
             let mut decoded =
-                CompressedBktrReader::open_standalone(&mut reader, &fs_header, section.size)?;
+                CompressedBktrReader::open_standalone(&mut reader, compression_fs, section.size)?;
             let len = usize::try_from(decoded.logical_size())?;
             if !(16..=MAX_META_BYTES as usize).contains(&len) {
                 return Ok(false);

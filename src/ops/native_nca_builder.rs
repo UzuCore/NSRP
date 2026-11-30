@@ -706,21 +706,28 @@ fn repack_nca_impl(
             );
         }
     }
-    // Qualified two-PFS Program layout: flatten mapped primary and companion
-    // only after all logical data and the slot-0 identity are authenticated.
+    // Independently qualified Program layouts: slot 0 ExeFS, optional
+    // slot 1 RomFS, and slot 2 companion PFS. A mapped section can live
+    // at a different physical offset. Authenticate every partition before
+    // any edited result is written, including untouched RomFS data.
+    let slots = sections.iter().map(|s| s.index).collect::<HashSet<_>>();
     let sparse_program = info.content_type == 0
-        && modified_exefs.is_some()
-        && modified_romfs.is_none()
         && indexed_root.is_none()
-        && sections.len() == 2
-        && sections.iter().map(|s| s.index).collect::<HashSet<_>>() == HashSet::from([0, 2])
+        && ((slots == HashSet::from([0, 2]) && modified_romfs.is_none())
+            || slots == HashSet::from([0, 1, 2]))
         && sections.iter().all(|s| {
             let at = 0x400 + s.index * 0x200;
-            info.decrypted_header[at + 2..at + 4] == [1, 2]
+            let fs = &info.decrypted_header[at..at + 0x200];
+            let integrity = if s.index == 1 {
+                fs[2..4] == [0, 3] && fs[0xc8..0xe8].iter().any(|&b| b != 0)
+            } else {
+                fs[2..4] == [1, 2]
+            };
+            integrity
                 && matches!(s.encryption_type, 1 | 3)
-                && info.decrypted_header[at + 0x178..at + 0x200]
-                    .iter()
-                    .all(|&b| b == 0)
+                && fs[5] == 0
+                && fs[0x100..0x140].iter().all(|&b| b == 0)
+                && fs[0x178..0x200].iter().all(|&b| b == 0)
         })
         && sections.iter().any(|s| {
             let at = 0x400 + s.index * 0x200;
@@ -832,7 +839,7 @@ fn repack_nca_impl(
             let mut reader =
                 SectionReader::new_skip_hash_romfs(&mut input, 0, section, &info, keys)?;
             verify_ivfc_reader(&mut reader, fs, section.size, cancel)?;
-        } else if sparse_control {
+        } else if sparse_control || (mapped && fs[2] == 0) {
             let mut reader = SectionReader::new_sparse(
                 &mut input,
                 0,
@@ -843,7 +850,8 @@ fn repack_nca_impl(
                 Some(cancel),
             )?;
             verify_ivfc_reader(&mut reader, fs, section.size, cancel)?;
-        } else if compressed_control || (xts_normal && fs[2] == 0) {
+        } else if compressed_control || (xts_normal && fs[2] == 0) || (sparse_program && fs[2] == 0)
+        {
             let mut reader = if section.encryption_type == 2 {
                 SectionReader::new_xts_romfs(&mut input, 0, section, &info, keys)?
             } else {
@@ -1123,37 +1131,6 @@ fn repack_nca_impl(
                 image: dest,
                 fs_header: header,
             });
-        } else if sparse_program
-            && sparse_physical_extent(fs_header, section, &info, nca_size).is_some()
-        {
-            // The untouched companion keeps its complete logical bytes and
-            // hashes. Only the physical sparse mapping is normalized.
-            ensure!(
-                section.size <= MAX_OUTPUT,
-                "Sparse companion exceeds output limit"
-            );
-            let dest = scratch
-                .path()
-                .join(format!("section_{}.bin", section.index));
-            let mut reader = SectionReader::new_sparse(
-                &mut input,
-                0,
-                nca_size,
-                section,
-                &info,
-                keys,
-                Some(cancel),
-            )?;
-            let mut logical = File::create_new(&dest)?;
-            stream_copy(&mut reader, &mut logical, section.size, cancel)?;
-            logical.flush()?;
-            let mut header = fs_header.to_vec();
-            header[0x148..0x178].fill(0);
-            images.push(RebuiltSection {
-                index: section.index,
-                image: dest,
-                fs_header: header,
-            });
         }
     }
     ensure!(
@@ -1211,6 +1188,57 @@ fn repack_nca_impl(
             let hash_at = 0x280 + section.index * 0x20;
             new_header[hash_at..hash_at + 32].copy_from_slice(&Sha256::digest(&rebuilt.fs_header));
             size
+        } else if sparse_program
+            && sparse_physical_extent(
+                &info.decrypted_header
+                    [0x400 + section.index * 0x200..0x600 + section.index * 0x200],
+                section,
+                &info,
+                nca_size,
+            )
+            .is_some()
+        {
+            // The unchanged logical partition was fully authenticated above.
+            // Normalize directly into the private final file instead of
+            // materializing another complete plaintext section on disk.
+            ensure!(
+                start
+                    .checked_add(section.size)
+                    .is_some_and(|end| end <= MAX_OUTPUT),
+                "Sparse Program output exceeds safety limit"
+            );
+            let mut reader = SectionReader::new_sparse(
+                &mut input,
+                0,
+                nca_size,
+                section,
+                &info,
+                keys,
+                Some(cancel),
+            )?;
+            let mut buffer = vec![0u8; section.size.min(COPY_BUFFER as u64) as usize];
+            let mut copied = 0u64;
+            while copied < section.size {
+                check(cancel)?;
+                let n = (section.size - copied).min(buffer.len() as u64) as usize;
+                reader.read_exact(&mut buffer[..n])?;
+                if section.encryption_type == 3 {
+                    nca_ctr_xcrypt_range(
+                        &mut buffer[..n],
+                        &section_key.context("NCA crypto key missing")?,
+                        &section.counter,
+                        start + copied,
+                    )?;
+                }
+                out.write_all(&buffer[..n])?;
+                copied += n as u64;
+            }
+            let fs_start = 0x400 + section.index * 0x200;
+            new_header[fs_start + 0x148..fs_start + 0x178].fill(0);
+            let hash_at = 0x280 + section.index * 0x20;
+            let digest = Sha256::digest(&new_header[fs_start..fs_start + 0x200]);
+            new_header[hash_at..hash_at + 32].copy_from_slice(&digest);
+            section.size
         } else {
             ensure!(
                 bktr_logical_sizes[section.index].is_none()

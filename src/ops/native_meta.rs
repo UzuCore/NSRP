@@ -16,7 +16,9 @@ use crate::{
     keys::KeySet,
     ops::{
         native_compressed::CompressedBktrReader,
-        native_sparse::{SparseMap, supports_sparse, validate_region_for_read},
+        native_sparse::{
+            SparseMap, header_after_sparse, supports_sparse, validate_region_for_read,
+        },
     },
 };
 use aes::{Aes128, cipher::KeyInit};
@@ -132,12 +134,12 @@ pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
         let header_hash = &info.decrypted_header[hash_at..hash_at + 32];
         // CompressionStorage follows the authenticated physical PFS0 hash
         // layer. Never parse compressed bytes directly as a logical PFS0.
+        let sparse = supports_sparse(fs, section, &info, nca_size);
         let compressed = (fs[2], fs[3]) == (1, 2)
             && matches!(section.encryption_type, 1..=3)
             && fs[0x178..0x1a0].iter().any(|b| *b != 0)
-            && fs[0x148..0x178].iter().all(|b| *b == 0)
+            && (sparse || fs[0x148..0x178].iter().all(|b| *b == 0))
             && fs[0x1a0..0x200].iter().all(|b| *b == 0);
-        let sparse = supports_sparse(fs, section, &info, nca_size);
         if !sparse
             && (fs[5] != 0
                 || fs[0x100..0x140].iter().any(|b| *b != 0)
@@ -191,7 +193,10 @@ pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
                 authenticated,
                 "Compressed PartitionFS requires a complete verified hash tree"
             );
-            let mut reader = CompressedBktrReader::open_standalone(plaintext, fs, section.size)?;
+            let mapped = sparse.then(|| header_after_sparse(fs));
+            let compression_fs = mapped.as_ref().map_or(fs, |h| h.as_slice());
+            let mut reader =
+                CompressedBktrReader::open_standalone(plaintext, compression_fs, section.size)?;
             let size = reader.logical_size();
             if let Some(payload) = read_cnmt_payload_region(&mut reader, 0, size, true, cancel)? {
                 crate::integrity::require_match(
@@ -326,6 +331,7 @@ pub(crate) struct SectionReader<'a, R: Read + Seek> {
 pub(crate) struct XtsSectionState {
     cipher: Xts128<Aes128>,
     cached_sector: Option<u64>,
+    file_at: Option<u64>,
     sector: [u8; 0x200],
 }
 impl XtsSectionState {
@@ -336,6 +342,7 @@ impl XtsSectionState {
                 Aes128::new_from_slice(&key[16..])?,
             ),
             cached_sector: None,
+            file_at: None,
             sector: [0; 0x200],
         })
     }
@@ -359,8 +366,11 @@ impl XtsSectionState {
             let left = buf.len() - done;
             let bytes = if intra == 0 && left >= 0x200 {
                 let bytes = left & !0x1ff;
-                file.seek(SeekFrom::Start(absolute))?;
+                if self.file_at.take() != Some(absolute) {
+                    file.seek(SeekFrom::Start(absolute))?;
+                }
                 file.read_exact(&mut buf[done..done + bytes])?;
+                self.file_at = absolute.checked_add(bytes as u64);
                 self.cipher.decrypt_area(
                     &mut buf[done..done + bytes],
                     0x200,
@@ -371,8 +381,11 @@ impl XtsSectionState {
             } else {
                 if self.cached_sector != Some(sector) {
                     self.cached_sector = None;
-                    file.seek(SeekFrom::Start(absolute))?;
+                    if self.file_at.take() != Some(absolute) {
+                        file.seek(SeekFrom::Start(absolute))?;
+                    }
                     file.read_exact(&mut self.sector)?;
+                    self.file_at = absolute.checked_add(0x200);
                     self.cipher.decrypt_area(
                         &mut self.sector,
                         0x200,
@@ -1074,6 +1087,58 @@ mod tests {
                     .unwrap_err();
             assert!(crate::integrity::is_mismatch(&error));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn stage2130_xts_reader_reuses_physical_cursor_and_recovers() -> Result<()> {
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let data = (0..65536).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let mut encrypted = data.clone();
+        nca_xts_transform(&mut encrypted, &key, true)?;
+        let base = 37u64;
+        let mut storage = vec![0; base as usize];
+        storage.extend_from_slice(&encrypted);
+        struct Counted {
+            cursor: Cursor<Vec<u8>>,
+            seeks: usize,
+        }
+        impl Read for Counted {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                self.cursor.read(b)
+            }
+        }
+        impl Seek for Counted {
+            fn seek(&mut self, p: SeekFrom) -> std::io::Result<u64> {
+                self.seeks += 1;
+                self.cursor.seek(p)
+            }
+        }
+        let mut file = Counted {
+            cursor: Cursor::new(storage),
+            seeks: 0,
+        };
+        let mut reader = XtsSectionState::new(&key)?;
+        let mut block = [0u8; 512];
+        for (i, expected) in data.as_chunks::<512>().0.iter().enumerate() {
+            reader.read_at(&mut file, base, (i * 512) as u64, &mut block)?;
+            assert_eq!(&block, expected);
+        }
+        assert_eq!(file.seeks, 1);
+        println!(
+            "STAGE2130_XTS sectors={} physical_seeks={} legacy_seeks={}",
+            data.len() / 512,
+            file.seeks,
+            data.len() / 512
+        );
+        for at in [13, 499, 512, 800, 65000, 7, 32761] {
+            let mut b = [0u8; 127];
+            reader.read_at(&mut file, base, at, &mut b)?;
+            assert_eq!(&b, &data[at as usize..at as usize + b.len()]);
+        }
+        assert!(reader.read_at(&mut file, base, 65536, &mut block).is_err());
+        reader.read_at(&mut file, base, 0, &mut block)?;
+        assert_eq!(&block, &data[..512]);
         Ok(())
     }
 

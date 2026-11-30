@@ -62,17 +62,40 @@ struct SparseLayout {
 fn layout(fs: &[u8], section: &NcaSection, info: &NcaInfo, nca_size: u64) -> Option<SparseLayout> {
     if fs.len() != 0x200
         || &info.decrypted_header[0x200..0x204] != b"NCA3"
-        || info.rights_id.iter().any(|&x| x != 0)
+        // Independently verified title-rights sparse Meta/Control: one
+        // authenticated slot-0 section. Its map and CTR data use the
+        // resolved title key, including plaintext data with an encrypted map.
+        || (info.rights_id.iter().any(|&x| x != 0)
+            && !(matches!(info.content_type, 1 | 2)
+                && info.sections.len() == 1
+                && section.index == 0))
         || fs[5] != 0
         || !matches!(fs[4], 1 | 3)
         || fs[4] != section.encryption_type
         || fs[0x100..0x140].iter().any(|&x| x != 0)
-        || fs[0x172..0x200].iter().any(|&x| x != 0)
+        || fs[0x172..0x178].iter().any(|&x| x != 0)
+        || fs[0x1a0..0x200].iter().any(|&x| x != 0)
         || &fs[0x158..0x15c] != b"BKTR"
         || u32_at(fs, 0x15c) != 1
         || u32_at(fs, 0x164) != 0
     {
         return None;
+    }
+    // Compression may follow SparseStorage only for the independently
+    // verified, rights-free, single-section Meta PartitionFS layouts.
+    // Its physical storage is the remapped section, not the original file.
+    if fs[0x178..0x1a0].iter().any(|&x| x != 0) {
+        if info.content_type != 1
+            || info.sections.len() != 1
+            || section.index != 0
+            || info.rights_id.iter().any(|&x| x != 0)
+            || (fs[2], fs[3]) != (1, 2)
+        {
+            return None;
+        }
+        let mapped = header_after_sparse(fs);
+        crate::ops::native_compressed::validate_standalone_compressed_layout(&mapped, section.size)
+            .ok()?;
     }
     // Only fully authenticated, independently exercised logical images.
     let integrity = match (fs[2], fs[3]) {
@@ -130,6 +153,14 @@ fn layout(fs: &[u8], section: &NcaSection, info: &NcaInfo, nca_size: u64) -> Opt
         generation,
         physical_base,
     })
+}
+
+/// The next storage layer sees only the already remapped section. Never
+/// use this descriptor to select a raw physical reader or verify its hash.
+pub(crate) fn header_after_sparse(fs: &[u8]) -> [u8; 0x200] {
+    let mut mapped: [u8; 0x200] = fs.try_into().expect("bounded filesystem header");
+    mapped[0x148..0x178].fill(0);
+    mapped
 }
 
 pub(crate) fn supports_sparse(
@@ -475,6 +506,343 @@ mod tests {
         assert!(!expected.is_empty());
         assert_eq!(tree(out)?, expected);
         Ok(expected.len())
+    }
+
+    #[test]
+    #[ignore = "Stage2200 independent compound sparse and title-rights fixtures"]
+    fn stage2040_sparse_program_and_rights_managed_matrix() -> Result<()> {
+        use crate::ops::{
+            native_cnmt_edit::try_repack_standard_cnmt, native_fs::unpack_nca,
+            native_nca_builder::repack_nca,
+        };
+        let qa = std::env::current_dir()?.join("_qa");
+        let root = qa.join("stage2200");
+        let program = root.join("sparse_program");
+        let keys = KeySet::load(&program.join("synthetic.keys"), None)?;
+        let cancel = AtomicBool::new(false);
+        let tmp = tempfile::tempdir()?;
+        let save = |path: &Path, name: &str| -> Result<()> {
+            if let Some(dir) = std::env::var_os("NSRP_STAGE2040_OUTPUT") {
+                let dst = std::path::PathBuf::from(dir).join(format!("{name}.nca"));
+                ensure!(!dst.exists(), "Test export already exists");
+                fs::copy(path, dst)?;
+            }
+            Ok(())
+        };
+        let mut outputs = 0;
+        for name in [
+            "rom-mapped",
+            "primary-mapped",
+            "companion-mapped",
+            "all-mapped",
+            "relocated",
+            "mixed",
+        ] {
+            let source = program.join(format!("{name}.nca"));
+            let original = fs::read(&source)?;
+            let reference = program.join(name);
+            let generic = tmp.path().join(format!("{name}-generic"));
+            assert_eq!(unpack_nca(&source, &generic, &keys, &cancel)?.total(), 9);
+            for part in ["section0", "romfs", "section2"] {
+                compare_tree(&generic.join(part), &reference.join(part))?;
+            }
+            for (mode, rom, exe) in [
+                ("rom", true, false),
+                ("exe", false, true),
+                ("both", true, true),
+            ] {
+                let selected = tmp.path().join(format!("{name}-{mode}-selected"));
+                assert_eq!(
+                    unpack_nca_selected(&source, &selected, &keys, &cancel, true, true)?.total(),
+                    7
+                );
+                compare_tree(&selected.join("exefs"), &reference.join("section0"))?;
+                compare_tree(&selected.join("romfs"), &reference.join("romfs"))?;
+                if rom {
+                    fs::write(selected.join("romfs/a.txt"), b"Stage2200 modified RomFS")?;
+                }
+                if exe {
+                    fs::write(selected.join("exefs/main"), b"Stage2200 modified ExeFS")?;
+                }
+                let edited = tmp.path().join(format!("{name}-{mode}.nca"));
+                repack_nca(
+                    &source,
+                    rom.then(|| selected.join("romfs")).as_deref(),
+                    exe.then(|| selected.join("exefs")).as_deref(),
+                    &edited,
+                    &keys,
+                    &cancel,
+                )?;
+                let verified = tmp.path().join(format!("{name}-{mode}-verified"));
+                assert_eq!(unpack_nca(&edited, &verified, &keys, &cancel)?.total(), 9);
+                compare_tree(&verified.join("romfs"), &selected.join("romfs"))?;
+                compare_tree(&verified.join("section0"), &selected.join("exefs"))?;
+                compare_tree(&verified.join("section2"), &reference.join("section2"))?;
+                let info = read_extraction_header(&fs::read(&edited)?, &keys)?;
+                assert!(info.sections.iter().all(|s| {
+                    info.decrypted_header[0x548 + s.index * 0x200..0x578 + s.index * 0x200]
+                        .iter()
+                        .all(|&b| b == 0)
+                }));
+                assert_eq!(fs::read(&source)?, original);
+                assert!(
+                    repack_nca(
+                        &source,
+                        None,
+                        Some(&selected.join("exefs")),
+                        &edited,
+                        &keys,
+                        &cancel
+                    )
+                    .is_err()
+                );
+                save(&edited, &format!("{name}-{mode}"))?;
+                outputs += 1;
+            }
+            let info = read_extraction_header(&original, &keys)?;
+            for section in &info.sections {
+                let at = 0x400 + section.index * 0x200;
+                let header = &info.decrypted_header[at..at + 0x200];
+                let mut bad = original.clone();
+                let offset = if let Some((physical, _)) =
+                    sparse_physical_extent(header, section, &info, original.len() as u64)
+                {
+                    physical + u64_at(header, 0x148)
+                } else {
+                    section.offset + u64_at(header, if section.index == 1 { 0x18 } else { 0x30 })
+                };
+                bad[offset as usize] ^= 1;
+                let badpath = tmp.path().join(format!("{name}-bad-{}.nca", section.index));
+                fs::write(&badpath, bad)?;
+                let dest = tmp
+                    .path()
+                    .join(format!("{name}-bad-edit-{}.nca", section.index));
+                assert!(
+                    repack_nca(
+                        &badpath,
+                        None,
+                        Some(&reference.join("section0")),
+                        &dest,
+                        &keys,
+                        &cancel
+                    )
+                    .is_err()
+                );
+                assert!(!dest.exists());
+            }
+            println!("STAGE2040_PROGRAM {name} edited_modes=3 corrupt_slots_rejected=3");
+        }
+        let amb = tmp.path().join("ambiguous.nca");
+        assert!(
+            repack_nca(
+                &program.join("ambiguous.nca"),
+                None,
+                Some(&program.join("ambiguous/section0")),
+                &amb,
+                &keys,
+                &cancel
+            )
+            .is_err()
+        );
+        assert!(!amb.exists());
+        let stopped = tmp.path().join("cancelled.nca");
+        assert!(
+            repack_nca(
+                &program.join("all-mapped.nca"),
+                None,
+                Some(&program.join("all-mapped/section0")),
+                &stopped,
+                &keys,
+                &AtomicBool::new(true)
+            )
+            .is_err()
+        );
+        assert!(!stopped.exists());
+        let rights = root.join("rights_sparse");
+        let inert = tmp.path().join("hactoolnet.exe");
+        fs::write(&inert, b"inert test helper - must never execute")?;
+        let keys = KeySet::load(
+            &rights.join("synthetic.keys"),
+            Some(&rights.join("title.keys")),
+        )?;
+        let mut wrong = keys.clone();
+        for key in wrong.title.values_mut() {
+            key.fill(0x99);
+        }
+        let missing = KeySet::load(&rights.join("synthetic.keys"), None)?;
+        for (name, part) in [
+            ("metadata_ctr-ctr", "section0"),
+            ("metadata_plain-plain", "section0"),
+            ("control_plain-ctr", "romfs"),
+            ("control_plain-plain", "romfs"),
+        ] {
+            let source = rights.join(format!("{name}.nca"));
+            let original = fs::read(&source)?;
+            let reference = rights.join(name);
+            let generic = tmp.path().join(format!("{name}-generic"));
+            unpack_nca(&source, &generic, &keys, &cancel)?;
+            compare_tree(&generic.join(part), &reference)?;
+            // Exercise the production compatibility entry points too. The
+            // intentionally non-executable helper proves the native route
+            // is sufficient even when optional compatibility is enabled.
+            let prod = rights.join("synthetic.keys");
+            let wrapper = tmp.path().join(format!("{name}-wrapper"));
+            if part == "section0" {
+                let info = crate::ops::cnmt::parse_cnmt_nca_file(
+                    &source,
+                    "fixture.cnmt.nca",
+                    &wrapper,
+                    &inert,
+                    &prod,
+                    &cancel,
+                )?;
+                assert_eq!(info.raw, read_cnmt_from_nca_bytes(&original, &keys)?);
+                assert!(!wrapper.exists());
+            } else {
+                crate::ops::cnmt::extract_control_romfs(&source, &wrapper, &inert, &prod, &cancel)?;
+                compare_tree(&wrapper, &reference)?;
+            }
+            for (label, keyset) in [("wrong", &wrong), ("missing", &missing)] {
+                let dest = tmp.path().join(format!("{name}-{label}"));
+                assert!(unpack_nca(&source, &dest, keyset, &cancel).is_err());
+                assert!(!dest.exists());
+            }
+            let edited = tmp.path().join(format!("{name}-edited.nca"));
+            if part == "section0" {
+                let cnmt = read_cnmt_from_nca_bytes(&original, &keys)?;
+                let requested =
+                    fs::read(qa.join("stage334_metadata_edit_reference/requested.cnmt"))?;
+                let expected = fs::read(qa.join("stage334_metadata_edit_reference/expected.cnmt"))?;
+                let unchanged = tmp.path().join(format!("{name}-unchanged.nca"));
+                assert!(try_repack_standard_cnmt(
+                    &source, &cnmt, &cnmt, &unchanged, &keys, &cancel
+                )?);
+                assert_eq!(fs::read(&unchanged)?, original);
+                assert!(try_repack_standard_cnmt(
+                    &source, &cnmt, &requested, &edited, &keys, &cancel
+                )?);
+                assert_eq!(
+                    read_cnmt_from_nca_bytes(&fs::read(&edited)?, &keys)?,
+                    expected
+                );
+            } else {
+                let input = generic.join("romfs");
+                fs::write(input.join("stage2200.txt"), b"Stage2200 Control edit")?;
+                repack_nca(&source, Some(&input), None, &edited, &keys, &cancel)?;
+                let out = tmp.path().join(format!("{name}-verified"));
+                unpack_nca(&edited, &out, &keys, &cancel)?;
+                compare_tree(&out.join("romfs"), &input)?;
+            }
+            let before = read_extraction_header(&original, &keys)?;
+            let after = read_extraction_header(&fs::read(&edited)?, &keys)?;
+            assert_eq!(before.rights_id, after.rights_id);
+            assert_eq!(fs::read(&source)?, original);
+            save(&edited, &format!("{name}-edited"))?;
+            outputs += 1;
+            println!(
+                "STAGE2040_RIGHTS {name} exact=true edited=true wrong_and_missing_keys_rejected=true"
+            );
+        }
+        assert_eq!(outputs, 22);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Stage2200 independently extracted compound Meta fixtures"]
+    fn stage2080_sparse_compressed_metadata_reference() -> Result<()> {
+        use crate::ops::{native_cnmt_edit::try_repack_standard_cnmt, native_fs::unpack_nca};
+        let qa = std::env::current_dir()?.join("_qa");
+        let root = qa.join("stage2200/compound_probe");
+        let keys_path = root.join("synthetic.keys");
+        let keys = KeySet::load(&keys_path, None)?;
+        let tmp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let inert = tmp.path().join("hactoolnet.exe");
+        fs::write(&inert, b"inert test helper - must never execute")?;
+        let requested = fs::read(qa.join("stage334_metadata_edit_reference/requested.cnmt"))?;
+        let expected = fs::read(qa.join("stage334_metadata_edit_reference/expected.cnmt"))?;
+        for name in ["compound-plain", "compound-ctr"] {
+            let source = root.join(format!("{name}.nca"));
+            let original = fs::read(&source)?;
+            let reference = root.join(name);
+            let cnmt = fs::read(reference.join("fixture.cnmt"))?;
+            let info = read_extraction_header(&original, &keys)?;
+            let section = &info.sections[0];
+            let fs_at = 0x400 + section.index * 0x200;
+            let header = &info.decrypted_header[fs_at..fs_at + 0x200];
+            assert!(supports_sparse_rebuild(
+                header,
+                section,
+                &info,
+                original.len() as u64
+            ));
+            assert!(
+                crate::ops::native_compressed::validate_standalone_compressed_layout(
+                    header,
+                    section.size
+                )
+                .is_err()
+            );
+            assert_eq!(read_cnmt_from_nca_bytes(&original, &keys)?, cnmt);
+            let wrapper = tmp.path().join(format!("{name}-wrapper"));
+            let parsed = crate::ops::cnmt::parse_cnmt_nca_file(
+                &source,
+                "fixture.cnmt.nca",
+                &wrapper,
+                &inert,
+                &keys_path,
+                &cancel,
+            )?;
+            assert_eq!(parsed.raw, cnmt);
+            assert!(!wrapper.exists());
+            let unpack = tmp.path().join(format!("{name}-unpack"));
+            assert_eq!(unpack_nca(&source, &unpack, &keys, &cancel)?.total(), 2);
+            compare_tree(&unpack.join("section0"), &reference)?;
+            let unchanged = tmp.path().join(format!("{name}-same.nca"));
+            assert!(try_repack_standard_cnmt(
+                &source, &cnmt, &cnmt, &unchanged, &keys, &cancel
+            )?);
+            assert_eq!(fs::read(&unchanged)?, original);
+            let edited = tmp.path().join(format!("{name}-edited.nca"));
+            assert!(try_repack_standard_cnmt(
+                &source, &cnmt, &requested, &edited, &keys, &cancel
+            )?);
+            assert_eq!(
+                read_cnmt_from_nca_bytes(&fs::read(&edited)?, &keys)?,
+                expected
+            );
+            let verified = tmp.path().join(format!("{name}-verified"));
+            unpack_nca(&edited, &verified, &keys, &cancel)?;
+            assert_eq!(fs::read(verified.join("section0/fixture.cnmt"))?, expected);
+            assert_eq!(
+                fs::read(verified.join("section0/payload.bin"))?,
+                fs::read(reference.join("payload.bin"))?
+            );
+            let map_at = u64_at(header, 0x168) + u64_at(header, 0x148);
+            for (label, offset) in [("map", map_at), ("data", u64_at(header, 0x168))] {
+                let mut damaged = original.clone();
+                damaged[offset as usize] ^= 0x80;
+                let bad = tmp.path().join(format!("{name}-{label}.nca"));
+                fs::write(&bad, &damaged)?;
+                assert!(read_cnmt_from_nca_bytes(&damaged, &keys).is_err());
+                let dest = tmp.path().join(format!("{name}-{label}-edited.nca"));
+                assert!(
+                    try_repack_standard_cnmt(&bad, &cnmt, &requested, &dest, &keys, &cancel)
+                        .is_err()
+                );
+                assert!(!dest.exists());
+            }
+            assert_eq!(fs::read(&source)?, original);
+            if let Some(dir) = std::env::var_os("NSRP_STAGE2080_OUTPUT") {
+                let dst = std::path::PathBuf::from(dir).join(format!("{name}.nca"));
+                ensure!(!dst.exists(), "Test export already exists");
+                fs::copy(&edited, dst)?;
+            }
+            println!(
+                "STAGE2080_COMPOUND {name} exact=true edited=true unchanged=true corrupt_map_and_data_rejected=true"
+            );
+        }
+        Ok(())
     }
 
     #[test]

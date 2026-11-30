@@ -88,12 +88,6 @@ pub(crate) fn reconstructed_nca_size<R: Read + Seek>(
 ) -> Result<u64> {
     let header = parse_region_header(reader, ncz_base, ncz_size)?;
     let body = validated_ncz_body_size(&header.sections)?;
-    if let Some(block) = header.block {
-        ensure!(
-            block.decompressed_size == body,
-            "NCZBLOCK size disagrees with reconstructed NCA sections"
-        );
-    }
     (NCZ_HEADER_SIZE as u64)
         .checked_add(body)
         .context("NCZ reconstructed NCA size overflow")
@@ -116,51 +110,20 @@ where
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
     let header = parse_region_header(reader, ncz_base, ncz_size)?;
     let body_expected = validated_ncz_body_size(&header.sections)?;
-    if let Some(block) = &header.block {
-        ensure!(
-            block.decompressed_size == body_expected,
-            "NCZBLOCK decompressed size disagrees with the NCA section table"
-        );
-    }
-    // Reject malformed metadata and cancellation before publishing any
-    // reconstructed NCA header to the caller.
+    // parse_region_header validates the complete block geometry and
+    // compressed extent before we expose even the reconstructed header.
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        "NCZ reconstruction cancelled"
+    );
     out.write_all(&header.original)?;
 
     let mut processed = 0u64;
     if let Some(block) = &header.block {
         reader.seek(SeekFrom::Start(ncz_base + header.compressed_offset))?;
-        ensure!(
-            (14..=24).contains(&block.block_size_exponent),
-            "NCZBLOCK 블록 지수가 안전 범위를 벗어났습니다"
-        );
-        let block_size = 1usize
-            .checked_shl(block.block_size_exponent as u32)
-            .context("NCZBLOCK 크기 오류")?;
+        let block_size = 1usize << block.block_size_exponent;
         let count = block.compressed_sizes.len();
         let full_blocks = (count - 1) as u64 * block_size as u64;
-        ensure!(
-            block.decompressed_size > full_blocks
-                && block.decompressed_size <= full_blocks + block_size as u64,
-            "NCZBLOCK 블록 수와 원본 크기가 일치하지 않습니다"
-        );
-        let max_encoded = zstd::zstd_safe::compress_bound(block_size);
-        let mut encoded_bytes = 0u64;
-        for &size in &block.compressed_sizes {
-            ensure!(
-                size > 0 && size as usize <= max_encoded,
-                "NCZBLOCK 블록의 압축 크기가 비정상입니다"
-            );
-            encoded_bytes = encoded_bytes
-                .checked_add(u64::from(size))
-                .context("NCZBLOCK 압축 크기 오버플로")?;
-        }
-        ensure!(
-            header
-                .compressed_offset
-                .checked_add(encoded_bytes)
-                .is_some_and(|end| end <= ncz_size),
-            "NCZBLOCK 데이터가 원본 엔트리를 벗어납니다"
-        );
 
         // Independent blocks can be decoded and encrypted concurrently,
         // while the shared input and output remain strictly ordered.
@@ -360,7 +323,7 @@ fn parse_region_header<R: Read + Seek>(
         });
     }
 
-    validated_ncz_body_size(&sections)?;
+    let body_size = validated_ncz_body_size(&sections)?;
     let after_sections = reader.stream_position()?;
     if after_sections < base || after_sections - base + 8 > size {
         bail!("NCZ section table이 엔트리 범위를 벗어납니다");
@@ -393,22 +356,26 @@ fn parse_region_header<R: Read + Seek>(
                 .is_some_and(|end| end < size),
             "NCZBLOCK size table exceeds the current archive entry"
         );
-        let mut compressed_sizes = Vec::with_capacity(block_count as usize);
-        for _ in 0..block_count {
-            compressed_sizes.push(reader.read_u32::<LittleEndian>()?);
+        // Byteorder reads directly into the final u32 allocation. Avoid
+        // millions of tiny reads, with a bounded 64 KiB read per chunk.
+        let mut compressed_sizes = vec![0u32; block_count as usize];
+        for window in compressed_sizes.chunks_mut(16 * 1024) {
+            reader.read_u32_into::<LittleEndian>(window)?;
         }
         let compressed_offset = reader.stream_position()? - base;
         if compressed_offset >= size {
             bail!("NCZBLOCK 데이터가 없습니다");
         }
+        let block = NczBlockHeader {
+            block_size_exponent: exponent,
+            decompressed_size: decompressed_size as u64,
+            compressed_sizes,
+        };
+        validate_block_layout(&block, body_size, compressed_offset, size)?;
         Ok(RegionHeader {
             original,
             sections,
-            block: Some(NczBlockHeader {
-                block_size_exponent: exponent,
-                decompressed_size: decompressed_size as u64,
-                compressed_sizes,
-            }),
+            block: Some(block),
             compressed_offset,
         })
     } else {
@@ -420,6 +387,47 @@ fn parse_region_header<R: Read + Seek>(
             compressed_offset: after_sections - base,
         })
     }
+}
+
+/// The same preflight is used by size prediction, decode and recovery.
+fn validate_block_layout(
+    block: &NczBlockHeader,
+    body_size: u64,
+    compressed_offset: u64,
+    entry_size: u64,
+) -> Result<()> {
+    ensure!(
+        (14..=24).contains(&block.block_size_exponent),
+        "Unsafe NCZBLOCK exponent"
+    );
+    ensure!(
+        block.decompressed_size == body_size,
+        "NCZBLOCK body and section lengths differ"
+    );
+    let block_size = 1u64 << block.block_size_exponent;
+    ensure!(
+        !block.compressed_sizes.is_empty()
+            && body_size.div_ceil(block_size) == block.compressed_sizes.len() as u64,
+        "NCZBLOCK count and body length differ"
+    );
+    let max_encoded = zstd::zstd_safe::compress_bound(block_size as usize);
+    let mut bytes = 0u64;
+    for &size in &block.compressed_sizes {
+        ensure!(
+            size > 0 && size as usize <= max_encoded,
+            "Invalid NCZBLOCK compressed length"
+        );
+        bytes = bytes
+            .checked_add(u64::from(size))
+            .context("NCZBLOCK compressed length overflow")?;
+    }
+    ensure!(
+        compressed_offset
+            .checked_add(bytes)
+            .is_some_and(|end| end <= entry_size),
+        "NCZBLOCK data exceeds source entry"
+    );
+    Ok(())
 }
 
 fn crypt_sections_in_place(
@@ -994,6 +1002,107 @@ mod stage14_tests {
             .is_err(),
             "truncated NCZBLOCK accepted"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stage2120_ncz_block_table_batched_preflight_and_no_partial_header() -> Result<()> {
+        const COUNT: usize = 65536;
+        const EXP: u8 = 14;
+        let block = vec![0u8; 1 << EXP];
+        let encoded = zstd::bulk::compress(&block, 1)?;
+        let body = (COUNT * block.len()) as u64;
+        let mut bytes = vec![0; NCZ_HEADER_SIZE];
+        write_section_table(
+            &mut bytes,
+            &[NczSection {
+                offset: NCZ_HEADER_SIZE as u64,
+                size: body,
+                crypto_type: ENC_NONE,
+                crypto_key: [0; 16],
+                crypto_counter: [0; 16],
+            }],
+        )?;
+        let block_header = bytes.len();
+        bytes.extend_from_slice(BLOCK_MAGIC);
+        bytes.extend_from_slice(&[2, 2, 0, EXP]);
+        bytes.write_i32::<LittleEndian>(COUNT as i32)?;
+        bytes.write_i64::<LittleEndian>(body as i64)?;
+        let table = bytes.len();
+        for _ in 0..COUNT {
+            bytes.write_u32::<LittleEndian>(encoded.len() as u32)?;
+        }
+        for _ in 0..COUNT {
+            bytes.extend_from_slice(&encoded);
+        }
+        struct Counted<'a> {
+            inner: Cursor<&'a [u8]>,
+            reads: usize,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                self.inner.read(buf)
+            }
+        }
+        impl Seek for Counted<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        let mut counted = Counted {
+            inner: Cursor::new(&bytes),
+            reads: 0,
+        };
+        assert_eq!(
+            reconstructed_nca_size(&mut counted, 0, bytes.len() as u64)?,
+            body + NCZ_HEADER_SIZE as u64
+        );
+        assert!(
+            counted.reads < 100,
+            "block table read amplification: {}",
+            counted.reads
+        );
+        println!(
+            "STAGE2120_NCZ_TABLE entries={COUNT} reader_calls={} legacy_table_only_calls={COUNT}",
+            counted.reads
+        );
+        let mut malformed = Vec::new();
+        let mut bad = bytes.clone();
+        bad[block_header + 11] = 31;
+        malformed.push(bad);
+        let mut bad = bytes.clone();
+        bad[table..table + 4].fill(0);
+        malformed.push(bad);
+        let mut bad = bytes.clone();
+        bad[table..table + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        malformed.push(bad);
+        let mut bad = bytes.clone();
+        bad[block_header + 12..block_header + 16]
+            .copy_from_slice(&((COUNT - 1) as i32).to_le_bytes());
+        malformed.push(bad);
+        let mut bad = bytes.clone();
+        bad[block_header + 16..block_header + 24].copy_from_slice(&(body + 1).to_le_bytes());
+        malformed.push(bad);
+        let mut bad = bytes.clone();
+        bad.pop();
+        malformed.push(bad);
+        for bad in malformed {
+            assert!(reconstructed_nca_size(&mut Cursor::new(&bad), 0, bad.len() as u64).is_err());
+            let mut output = b"unchanged".to_vec();
+            assert!(
+                decompress_ncz_region_to_nca(
+                    &mut Cursor::new(&bad),
+                    0,
+                    bad.len() as u64,
+                    &mut output,
+                    &AtomicBool::new(false),
+                    |_, _| {}
+                )
+                .is_err()
+            );
+            assert_eq!(output, b"unchanged");
+        }
         Ok(())
     }
 
