@@ -1,12 +1,20 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(feature = "egui-ui")]
+mod egui_runtime;
+#[cfg(not(feature = "egui-ui"))]
+use ::slint;
+#[cfg(feature = "egui-ui")]
+use egui_runtime as slint;
+#[cfg(feature = "egui-ui")]
+use egui_runtime::{AppWindow, ContentRow, FirmwareChoice, LogRow, TreeRow};
 mod drop_runtime;
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "egui-ui")))]
 mod native_drop_win;
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "egui-ui")))]
 use native_drop_win::{schedule_native_file_drop_subclass, start_native_file_drop_bridge};
 mod drop_support;
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "egui-ui")))]
 mod gui_scale;
 mod popup_ui;
 mod recovery_ui;
@@ -14,9 +22,9 @@ mod update_ui;
 mod updater;
 
 use anyhow::{Context, Result, bail};
-use drop_support::{
-    DropDestination, bounded_client_physical_to_logical, classify_drop, sort_package_paths,
-};
+#[cfg(all(windows, not(feature = "egui-ui")))]
+use drop_support::bounded_client_physical_to_logical;
+use drop_support::{DropDestination, classify_drop, sort_package_paths};
 use nsrp::{
     config::AppConfig,
     keys::{KeySet, merge_ticket_keys_from_nsp_file},
@@ -51,9 +59,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(not(feature = "egui-ui"))]
 slint::include_modules!();
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "egui-ui")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NativeDropSource {
     Shell,
@@ -69,14 +78,15 @@ struct NativeDropPayload {
     // UI operations and tab switches invalidate old arrivals, but accepting
     // one file drop does not invalidate other drops from the same gesture.
     context_generation: u64,
+    #[cfg(not(feature = "egui-ui"))]
     source: NativeDropSource,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "egui-ui")))]
 static DROP_SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<NativeDropPayload>> =
     std::sync::OnceLock::new();
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "egui-ui")))]
 static NATIVE_DROP_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
 static INPUT_SCAN_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -250,7 +260,7 @@ fn main() -> Result<()> {
     };
     // Make the legacy fixed-width UI visible on high-DPI small screens.
     // This does not change any Windows system display preferences.
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "egui-ui")))]
     gui_scale::configure_initial_scale();
     let paths = AppPaths::discover()?;
     let config = Arc::new(Mutex::new(AppConfig::load(&paths.config_path)));
@@ -453,20 +463,22 @@ fn main() -> Result<()> {
         });
     }
 
+    #[cfg(not(feature = "egui-ui"))]
     let _drop_timer = start_native_file_drop_bridge(&window);
     window.show()?;
+    #[cfg(not(feature = "egui-ui"))]
     slint::Timer::single_shot(Duration::from_millis(100), force_light_title_bar);
     // Retry only on the owned Slint event loop until the native HWND is
     // realized. A single hard-coded 250ms attempt can fail on slow systems,
     // permanently disabling legacy Shell drop handling and the DPI guard.
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "egui-ui")))]
     schedule_native_file_drop_subclass(window.as_weak(), 40);
     slint::run_event_loop()?;
     window.hide()?;
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "egui-ui")))]
 fn force_light_title_bar() {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
@@ -540,10 +552,10 @@ fn force_light_title_bar() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(feature = "egui-ui")))]
 fn force_light_title_bar() {}
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(feature = "egui-ui")))]
 fn start_native_file_drop_bridge(_window: &AppWindow) -> slint::Timer {
     slint::Timer::default()
 }
@@ -2822,7 +2834,7 @@ mod stage73_batch_outcome_tests {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, windows, not(feature = "egui-ui")))]
 mod about_ui_tests {
     use super::*;
     use std::cell::Cell;

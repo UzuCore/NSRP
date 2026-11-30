@@ -2,17 +2,25 @@
 name = "nsrp"
 version = "1.1.2"
 edition = "2024"
-rust-version = "1.93"
+rust-version = "1.95"
 build = "build.rs"
 
 [features]
 # Stage 350: hactool is retired. Standard XCI capacity selection and
 # layout are native; opt in to hacbuild only for unqualified custom presets
 # or historical layouts. LibHac remains the sole default NCA fallback.
-default = ["legacy-hactoolnet"]
+default = ["legacy-hactoolnet", "slint-ui"]
+gui = []
+slint-ui = ["gui", "dep:slint", "dep:slint-build"]
+egui-ui = ["gui", "dep:eframe"]
 legacy-nca-tools = ["legacy-hactoolnet"]
 legacy-hactoolnet = []
 legacy-xci-builder = []
+
+[[bin]]
+name = "nsrp"
+path = "src/main.rs"
+required-features = ["gui"]
 
 [profile.release]
 opt-level = "z"
@@ -42,6 +50,7 @@ aes = "0.9.2"
 byteorder = "1"
 cipher = "0.5.2"
 ctr = "0.10.1"
+eframe = { version = "=0.37.0", optional = true, default-features = false, features = ["glow", "default_fonts", "clipboard", "accesskit", "system_fonts"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 getrandom = "0.4"
 hex = "0.4"
@@ -54,7 +63,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sevenz-rust2 = { version = "=0.25.0", default-features = false, features = ["aes256", "bzip2", "deflate", "ppmd", "util"] }
 sha2 = "0.10"
-slint = { version = "1.17.1", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "compat-1-2", "unstable-winit-030"] }
+slint = { version = "1.17.1", optional = true, default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "compat-1-2", "unstable-winit-030"] }
 tempfile = "3"
 walkdir = "2"
 xts-mode = "0.6"
@@ -62,7 +71,7 @@ zstd = { version = "0.13", features = ["zstdmt"] }
 zip = { version = "8.3", default-features = false, features = ["aes-crypto", "deflate-flate2-zlib-rs"] }
 
 [build-dependencies]
-slint-build = "1.17.1"
+slint-build = { version = "1.17.1", optional = true }
 winresource = "0.1"
 
 [dev-dependencies]

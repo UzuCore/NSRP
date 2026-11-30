@@ -60,3 +60,7 @@ licenses and conditions; check them before wider public release.
 
 NSRP and bundled tools do not supply or derive private Switch console keys.
 Users must supply their own legitimately obtained key material when needed.
+
+### Unpublished egui migration profile
+
+The optional `egui-ui` profile uses egui and eframe 0.37.0 under MIT OR Apache-2.0, as declared by the packages. Their OpenGL (glow) renderer replaces Slint/FemtoVG in that profile. The existing Slint notice remains applicable to the default Slint build. A complete dependency-license and notice review is required before distributing the egui candidate. Upstream: https://github.com/emilk/egui.

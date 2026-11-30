@@ -4,7 +4,7 @@
 //! their native Windows implementation; this queue replaces message boxes,
 //! including confirmations whose answer controls destructive operations.
 use crate::AppWindow;
-use slint::ComponentHandle;
+use crate::slint::ComponentHandle;
 use std::{cell::RefCell, collections::VecDeque};
 
 type Answer = Box<dyn FnOnce(bool)>;

@@ -1,12 +1,12 @@
 //! Stage53 GUI presentation of read-only Program publication journals.
 //! No repair, deletion, rename, or reading game/key data occurs here.
 
+use crate::slint::{self, ComponentHandle, ModelRc, SharedString, VecModel};
 use anyhow::{Result, ensure};
 use nsrp::ops::program_recovery::{
     PROGRAM_RECOVERY_JOURNAL, recovery_has_ambiguous_mutation, recovery_manual_review_hint_ko,
     scan_patch_workspace_recovery, scan_program_recovery,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -359,6 +359,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(feature = "egui-ui"))]
     #[test]
     fn stage54_stage55_slint_callback_pointer_and_dpi_paths() -> Result<()> {
         // Construct but do not show a second NSRP window.
@@ -419,6 +420,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(feature = "egui-ui"))]
     fn stage54_click(window: &crate::AppWindow, x: f32, y: f32) {
         use slint::platform::{PointerEventButton, WindowEvent};
         let position = slint::LogicalPosition::new(x, y);

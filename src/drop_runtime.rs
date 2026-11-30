@@ -222,6 +222,7 @@ mod stage60_tests {
             x: 400,
             y: 620,
             context_generation: generation,
+            #[cfg(not(feature = "egui-ui"))]
             source: NativeDropSource::Shell,
         };
 

@@ -104,6 +104,17 @@ Program NCA 패치와 Control NCA의 제목·아이콘 변경은 지원하는 IV
 
 본 도구는 **사용 권한을 가진 콘텐츠**를 처리하기 위한 소프트웨어입니다. 실제 `prod.keys`, `title.keys`, 개인 티켓이나 ROM 샘플을 저장소·이슈에 게시하지 마세요. 실기 설치를 위한 서명·권한 검사를 우회하지 않으며, 합성 파일·에뮬레이터 GUI 테스트가 실기 호환성을 입증하지는 않습니다.
 
+### egui migration preview (local evaluation)
+
+The standard release still selects Slint and the legacy NCA fallback. The explicit egui/eframe 0.37 native profile is a separate, unpublished migration candidate. It requires Rust 1.95 or newer (the pinned toolchain satisfies this).
+
+```powershell
+cargo build --release --locked --no-default-features --features egui-ui
+cargo test --release --locked --no-default-features --features egui-ui --bin nsrp -- --test-threads=1
+```
+
+To keep the former fallback enabled while evaluating the new GUI, add `legacy-hactoolnet` to the explicit features. To select the native Slint reference, use `--no-default-features --features slint-ui`. The `gui` marker alone is not a supported backend. Do not publish the egui preview until the full UI, OS integration, licensing and release gates are complete.
+
 ## 라이선스
 
 NSRP 자체 소스는 [MIT 라이선스](LICENSE)를 사용하고, 외부 도구와 UI 구성 요소에는 각각 별도의 라이선스가 적용됩니다.
