@@ -40,17 +40,66 @@ foreach($package in $inventory.packages){
     if($expected.ContainsKey($key) -or @($package.notice_sha256).Count -eq 0){throw "Incomplete or duplicate package: $key"}
     $expected[$key]=$package.license
 }
+# cargo tree is a display format, not a license metadata API. In particular
+# license spelling and repeated-node annotations can differ across runners. Resolve the target's normal edge identities, then compare the
+# authoritative manifest license field from Cargo's structured metadata.
+# Do not use all metadata nodes: that would incorrectly include dev/build
+# feature unification (including image codecs not in the released graph).
 Push-Location $root
 try {
-    $tree=@(& cargo tree --locked --target x86_64-pc-windows-msvc -e normal --prefix none --format '{p}|{l}')
-    if($LASTEXITCODE -ne 0){throw 'Cannot verify active runtime license graph'}
+    $tree=@(& cargo tree --locked --color never --target x86_64-pc-windows-msvc -e normal --prefix none --format '{p}')
+    if($LASTEXITCODE -ne 0){throw 'Cannot verify active runtime dependency identities'}
+    $metadataJson=(& cargo metadata --locked --color never --format-version 1 --filter-platform x86_64-pc-windows-msvc | Out-String)
+    if($LASTEXITCODE -ne 0){throw 'Cannot verify structured package metadata'}
+    $metadata=$metadataJson | ConvertFrom-Json
 } finally {Pop-Location}
-$actual=@{}
-foreach($line in $tree){
-    if($line -match '^([^ ]+ v[^ |]+)\|(.+?)(?: \(\*\))?$'){$actual[$Matches[1]]=$Matches[2]}
+$rootPackage=@($metadata.packages | Where-Object {$_.id -ceq $metadata.resolve.root})
+if($rootPackage.Count -ne 1 -or $rootPackage[0].name -cne 'nsrp' -or $null -ne $rootPackage[0].source){
+    throw 'Unexpected Cargo workspace root'
 }
-if($actual.Count -ne $expected.Count){throw 'Runtime dependency count changed; re-review notices'}
-foreach($key in $actual.Keys){if(!$expected.ContainsKey($key) -or $actual[$key] -cne $expected[$key]){throw "Runtime license graph changed: $key"}}
+$rootIdentity="$($rootPackage[0].name) v$($rootPackage[0].version)"
+$byIdentity=@{}
+foreach($package in $metadata.packages){
+    $key="$($package.name) v$($package.version)"
+    if(!$byIdentity.ContainsKey($key)){$byIdentity[$key]=@()}
+    $byIdentity[$key]+=$package
+}
+$actual=@{}
+$rootSeen=0
+foreach($rawLine in $tree){
+    $line=$rawLine.Trim()
+    if($line.StartsWith("$rootIdentity (") -and $line.EndsWith(')')){
+        $rootSeen++
+        continue
+    }
+    if($line -notmatch '^([a-zA-Z0-9_-]+ v[^ ()]+)(?: +\(proc-macro\))?(?: +\(\*\))?$'){
+        throw "Unrecognized Cargo runtime dependency identity: $line"
+    }
+    $key=$Matches[1]
+    if(!$byIdentity.ContainsKey($key) -or @($byIdentity[$key]).Count -ne 1){
+        throw "Missing or ambiguous Cargo metadata identity: $key"
+    }
+    $package=$byIdentity[$key][0]
+    if($package.source -cne 'registry+https://github.com/rust-lang/crates.io-index'){
+        throw "Unreviewed runtime dependency source: $key ($($package.source))"
+    }
+    if([string]::IsNullOrWhiteSpace($package.license)){
+        throw "Missing structured license field: $key"
+    }
+    $actual[$key]=[string]$package.license
+}
+if($rootSeen -ne 1){throw 'Unexpected number of runtime workspace roots'}
+$unexpected=@($actual.Keys | Where-Object {!$expected.ContainsKey($_)})
+$missing=@($expected.Keys | Where-Object {!$actual.ContainsKey($_)})
+if($unexpected.Count -or $missing.Count -or $actual.Count -ne $expected.Count){
+    throw "Runtime dependency graph changed: unexpected=[$($unexpected -join ', ')]; missing=[$($missing -join ', ')]"
+}
+foreach($key in $actual.Keys){
+    if($actual[$key] -cne $expected[$key]){
+        throw "Runtime license graph changed: $key expected=[$($expected[$key])] actual=[$($actual[$key])]"
+    }
+}
+Write-Output '[OK] Structured Cargo package licenses and exact runtime graph verified'
 $noticeText = [IO.File]::ReadAllText($notice)
 foreach ($marker in @('egui / eframe 0.37.0',
     'licenses/hactool-ISC.txt','licenses/hacbuild-MIT.txt',

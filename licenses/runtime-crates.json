@@ -164,6 +164,17 @@
       "upstream_refs": []
     },
     {
+      "name": "bytemuck_derive",
+      "version": "1.12.0",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "notice_sha256": [
+        "84b34dd7608f7fb9b17bd588a6bf392bf7de504e2716f024a77d89f1b145a151",
+        "9df9ba60a11af705f2e451b53762686e615d86f76b169cf075c3237730dbd7e2",
+        "e3ba223bb1423f0aad8c3dfce0fe3148db48926d41e6fbc3afbbf5ff9e1c89cb"
+      ],
+      "upstream_refs": []
+    },
+    {
       "name": "byteorder",
       "version": "1.5.0",
       "license": "Unlicense OR MIT",
@@ -412,6 +423,16 @@
       "notice_sha256": [
         "a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5",
         "af59cea35d7f5e2777a713b8d155d65efa2c339eb43f3c14e868c6ac8506edad"
+      ],
+      "upstream_refs": []
+    },
+    {
+      "name": "document-features",
+      "version": "0.2.12",
+      "license": "MIT OR Apache-2.0",
+      "notice_sha256": [
+        "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+        "aa893340d14b9844625be6a50ac644169a01b52f0211cbf81b09e1874c8cd81d"
       ],
       "upstream_refs": []
     },
@@ -1243,6 +1264,16 @@
       "upstream_refs": []
     },
     {
+      "name": "serde_derive",
+      "version": "1.0.229",
+      "license": "MIT OR Apache-2.0",
+      "notice_sha256": [
+        "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+      ],
+      "upstream_refs": []
+    },
+    {
       "name": "serde_json",
       "version": "1.0.151",
       "license": "MIT OR Apache-2.0",
@@ -1382,6 +1413,16 @@
     },
     {
       "name": "thiserror",
+      "version": "2.0.20",
+      "license": "MIT OR Apache-2.0",
+      "notice_sha256": [
+        "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+      ],
+      "upstream_refs": []
+    },
+    {
+      "name": "thiserror-impl",
       "version": "2.0.20",
       "license": "MIT OR Apache-2.0",
       "notice_sha256": [
@@ -1615,6 +1656,26 @@
     {
       "name": "windows-future",
       "version": "0.3.2",
+      "license": "MIT OR Apache-2.0",
+      "notice_sha256": [
+        "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b",
+        "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+      ],
+      "upstream_refs": []
+    },
+    {
+      "name": "windows-implement",
+      "version": "0.60.2",
+      "license": "MIT OR Apache-2.0",
+      "notice_sha256": [
+        "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b",
+        "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+      ],
+      "upstream_refs": []
+    },
+    {
+      "name": "windows-interface",
+      "version": "0.59.3",
       "license": "MIT OR Apache-2.0",
       "notice_sha256": [
         "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b",
@@ -1895,11 +1956,12 @@
       "upstream_refs": []
     }
   ],
-  "notice_count": 147,
-  "notice_sha256": "dbe942b5ecc1e4e25ecb33ba33792d9de391a93b448e7b32bf1dd968bef63761",
+  "notice_count": 149,
+  "notice_sha256": "42a86ac1d447959f11bfb992679d098c5b5ecdaaa2be04fced8d12a8fe1ef3dd",
   "missing": [],
   "egui_exact_revision_verified": false,
   "egui_release_tag_verified": true,
   "egui_release_tag_commit": "418687fa18fdac8a9b1b6c8f4a2eb1afd2df4c47",
-  "eframe_exact_revision_verified": true
+  "eframe_exact_revision_verified": true,
+  "graph_scope": "normal edges, including proc-macro identities"
 }
