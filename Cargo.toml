@@ -12,6 +12,7 @@ default = ["egui-ui"]
 egui-ui = ["dep:eframe", "dep:egui_system_font_provider", "dep:skrifa", "dep:raw-window-handle", "dep:memmap2", "image/bmp", "image/ico"]
 legacy-nca-tools = ["legacy-hactoolnet"]
 legacy-hactoolnet = []
+# Historical Windows INI syntax only. No external XCI builder is embedded or executed.
 legacy-xci-builder = []
 
 [[bin]]

@@ -1,25 +1,25 @@
 # Third-party tools and attribution
 
-NSRP is built from its own Rust sources. Some legacy compatibility paths
-invoke separate external executables, embedded as byte-identical data in the
-Windows binary and extracted to a private per-user runtime directory. The
-default build embeds no external ROM processing executables; the explicit all-features build
-also includes hacbuild for historical compatibility. The native-only
-profile embeds none. hactool was retired from current source build inputs
-and runtime execution; its historical license notices remain for prior
-distributions and independent reference tests. These
-tools are **not** original Rust implementations by NSRP's authors.
+NSRP is built from its own Rust sources. The optional NCA compatibility
+profile embeds hactoolnet as byte-identical data and extracts it to a private
+per-user runtime directory. The default build embeds no external ROM
+processing executables. hactool and hacbuild have been retired from current
+source build inputs and runtime execution. Historical XCI INI compatibility
+uses the native writer with the Windows profile API, based on the documented
+upstream MIT-licensed IniFile.cs and XCIManager.cs behavior. License notices
+remain for prior distributions, derived behavior and independent reference
+tests. The historical external tools are not original NSRP implementations.
 
 | Component | Source reference | License notice |
 | --- | --- | --- |
 | hactool | <https://github.com/SciresM/hactool> | `licenses/hactool-ISC.txt` (ISC) |
 | Mbed TLS (bundled cryptography used by hactool) | <https://github.com/SciresM/hactool/tree/master/mbedtls> | `licenses/mbedtls-Apache-2.0.txt` (Apache-2.0; selected over GPL) |
-| hactoolnet / LibHac | <https://gitlab.com/ryujinx-classic/LibHac> (recorded source commit `fefa38ff`) | `licenses/LibHac-MIT.txt` in ZIP (`bin/LibHac_LICENSE.txt` in source, MIT) |
+| hactoolnet / LibHac | <https://archive.softwareheritage.org/browse/revision/fefa38ff2204de978efdf9df1ff193d85d4d83e5/> (recorded LibHac source commit) | `licenses/LibHac-MIT.txt` in ZIP (`bin/LibHac_LICENSE.txt` in source, MIT) |
 | hacbuild | <https://github.com/LucaCorigliano/hacbuild> (archived upstream) | `licenses/hacbuild-MIT.txt` (MIT, Copyright (c) 2018 Luca Corigliano) |
 | egui / eframe 0.37.0 (UI framework) | <https://github.com/emilk/egui> | MIT OR Apache-2.0; see the appended license texts |
 | sevenz-rust2 0.25.0 (7z decoding and AES-256, native Rust) | <https://github.com/hasenbanck/sevenz-rust2> | `licenses/sevenz-rust2-Apache-2.0.txt` (Apache-2.0) |
 
-The build source includes the two remaining optional helper binaries, a fixed-size gamecard
+The build source includes the one remaining optional helper binary, a fixed-size gamecard
 preset and an icon for *byte-identical* local reproduction. Every input is
 protected by `scripts/embedded_files.sha256`. No console keys, copyrighted
 game images, game content or user configuration are part of these inputs.
@@ -34,7 +34,7 @@ silently calling the removed external builder.
 
 **Remaining binary provenance:** hactool's upstream license is ISC and hacbuild's
 upstream is MIT. `hactoolnet.exe` records a LibHac source revision in
-`bin/hactoolnet_BUILD_INFO.txt`. The embedded EXEs are SHA-256 pinned, and
+`bin/hactoolnet_BUILD_INFO.txt`. The remaining embedded EXE is SHA-256 pinned, and
 their copyright/license notices are included. The exact corresponding
 upstream release/build artifacts for the historical helper binaries have **not**
 all been independently matched by checksum or fully reproduced from source.

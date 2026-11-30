@@ -53,7 +53,7 @@ NSRP/
 
 로컬 개발 환경에는 개인 키, 테스트 게임, 출력물, QA 로그가 별도로 존재할 수 있지만 **공개 Git 저장소에는 등록하지 않습니다**. 공개 소스만으로 빌드할 수 있으며 상위 폴더의 `bin` 또는 `assets`를 요구하지 않습니다.
 
-일반 Program/Control 추출, CNMT 검사·편집, XCI 스트리밍 생성은 Rust 네이티브 경로를 우선 사용합니다. hactool은 실행 및 내장 입력에서 제거했습니다. 기본 빌드는 특수 NCA 구조에 대한 hactoolnet 호환 경로만 유지하며, 사용자 지정 XCI 프리셋 및 미검증 레이아웃은 명시적 호환 빌드에서 hacbuild를 사용할 수 있습니다. Program/Control NCA 재패키징은 기존 GPL 패커 없이 처리합니다. 각 구성 요소의 라이선스는 [외부 라이선스 고지](THIRD_PARTY_NOTICES.md)를 참고하세요.
+일반 Program/Control 추출, CNMT 검사·편집, XCI 스트리밍 생성은 Rust 네이티브 경로를 우선 사용합니다. hactool과 hacbuild는 실행 및 내장 입력에서 제거했습니다. 기본 빌드는 외부 ROM 처리 실행 파일을 사용하지 않으며 특수 NCA 구조에 대한 hactoolnet은 명시적 호환 빌드에서만 사용할 수 있습니다. XCI는 Rust 네이티브 생성기를 사용하고, 명시적 역사적 INI 호환 옵션은 Windows 프로필 API로 처리합니다. 검증 범위 밖의 레이아웃은 기존 출력을 보존한 채 거부합니다. Program/Control NCA 재패키징은 기존 GPL 패커 없이 처리합니다. 각 구성 요소의 라이선스는 [외부 라이선스 고지](THIRD_PARTY_NOTICES.md)를 참고하세요.
 
 ## 소스에서 빌드
 
@@ -109,7 +109,7 @@ cargo build --release --locked --no-default-features --features egui-ui
 cargo test --release --locked --no-default-features --features egui-ui --bin nsrp -- --test-threads=1
 ```
 
-For an explicit NCA compatibility build, use `cargo build --release --locked --features legacy-hactoolnet`. For historical XCI compatibility, add `legacy-xci-builder`. These are not the normal release. The earlier GUI is preserved in Git history. Rust 1.95 or newer is required. Use the pinned toolchain. The migration branch must pass the release gates before publication.
+For an explicit NCA compatibility build, use `cargo build --release --locked --features legacy-hactoolnet`. For historical Windows INI syntax compatibility, add `legacy-xci-builder`; this retained option uses the native XCI writer and does not embed or execute hacbuild. Neither option is enabled in the normal release. The earlier GUI is preserved in Git history. Rust 1.95 or newer is required. Use the pinned toolchain. The migration branch must pass the release gates before publication.
 
 
 ## 라이선스

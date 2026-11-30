@@ -1,12 +1,10 @@
-//! Verified transaction boundary around the optional external XCI builder.
+//! Verified transaction boundary around the native XCI builder.
 //!
 //! An unsuccessful builder must never delete or truncate an existing user
 //! output. Generate the XCI in a private sibling directory, validate its
 //! HFS0 content index, and only then atomically replace the destination.
 //! Both NSP->XCI conversion and multi-title XCI merge share this one path.
 
-#[cfg(feature = "legacy-xci-builder")]
-use crate::process::run_tool;
 use crate::{
     disk_space::ensure_disk_space,
     formats::{
@@ -21,8 +19,6 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
-#[cfg(feature = "legacy-xci-builder")]
-use std::ffi::OsString;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -174,13 +170,11 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum XciBuilder {
     NativeRust,
-    #[cfg(feature = "legacy-xci-builder")]
-    HacbuildFallback,
 }
 
 /// Attempt a direct-source XCI build without materializing intermediate NCA
 /// files. An unsupported layout returns false without touching the output,
-/// allowing the caller to enter the existing hacbuild fallback path.
+/// allowing the caller to report an unsupported layout without publication.
 pub(crate) fn build_xci_native_sources_verified(
     output: &Path,
     expected_ncas: &[(String, u64)],
@@ -193,7 +187,8 @@ pub(crate) fn build_xci_native_sources_verified(
         "XCI package has no expected NCAs"
     );
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    let Some(plan) = native_xci::prepare_direct_xci(sources, game_info)? else {
+    let normalized = native_xci::normalize_build_preset(game_info)?;
+    let Some(plan) = native_xci::prepare_direct_xci(sources, &normalized)? else {
         return Ok(false);
     };
     let expected_bytes = plan.size();
@@ -228,7 +223,8 @@ where
     F: FnMut(usize, &mut File, &Path) -> Result<()>,
 {
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    let Some(plan) = native_xci::prepare_virtual_xci(sources, game_info)? else {
+    let normalized = native_xci::normalize_build_preset(game_info)?;
+    let Some(plan) = native_xci::prepare_virtual_xci(sources, &normalized)? else {
         return Ok(false);
     };
     let estimated = plan.size();
@@ -248,16 +244,16 @@ where
     Ok(true)
 }
 
-/// Shared builder: native for the verified default XCI layout, fallback for
-/// unverified presets or geometries. A native error never triggers fallback.
+/// Shared native builder for qualified XCI layouts and public presets.
+/// Historical INI compatibility is handled in-process; invalid layouts fail closed.
 /// The staging/validation boundary always protects existing user output.
 pub(crate) fn build_xci_auto_verified(
     output: &Path,
     expected_ncas: &[(String, u64)],
     work_root: &Path,
-    scratch_root: &Path,
-    resource_dir: &Path,
-    prod_keys: &Path,
+    _scratch_root: &Path,
+    _resource_dir: &Path,
+    _prod_keys: &Path,
     game_info: &[u8],
     cancel: &AtomicBool,
 ) -> Result<XciBuilder> {
@@ -272,6 +268,8 @@ pub(crate) fn build_xci_auto_verified(
     // Both the default and qualified custom presets use the verified public
     // placeholder of the historical binary. Never load private key files for
     // this unsigned card header, even if a key file happens to be configured.
+    let normalized = native_xci::normalize_build_preset(game_info)?;
+    let game_info = normalized.as_ref();
     if let Some(expected_bytes) = native_xci::planned_partitioned_layout_size(work_root, game_info)?
     {
         let parent = output.parent().context("XCI destination has no parent")?;
@@ -287,42 +285,7 @@ pub(crate) fn build_xci_auto_verified(
         })?;
         return Ok(XciBuilder::NativeRust);
     }
-    #[cfg(not(feature = "legacy-xci-builder"))]
-    {
-        let _ = (scratch_root, resource_dir, prod_keys);
-        bail!(
-            "지원하지 않는 XCI 프리셋 또는 카드 용량입니다. 네이티브 검증 범위 밖의 출력은 생성하지 않습니다."
-        );
-    }
-    #[cfg(feature = "legacy-xci-builder")]
-    {
-        // Unverified layouts retain the explicitly enabled compatibility builder.
-        fs::write(work_root.join("game_info.ini"), game_info)?;
-
-        let tool_dir = scratch_root.join("tools");
-        fs::create_dir_all(&tool_dir)?;
-        let hacbuild = tool_dir.join("hacbuild.exe");
-        fs::copy(resource_dir.join("bin").join("hacbuild.exe"), &hacbuild)
-            .context("hacbuild.exe 복사 실패")?;
-        fs::write(tool_dir.join("game_info_preset.ini"), game_info)?;
-        // The independently tested bundled xci_auto never loads keys.txt.
-        // Avoid copying the production key set into an external tool folder.
-        let _ = prod_keys;
-
-        build_xci_verified(output, expected_ncas, cancel, |staged| {
-            let args = vec![
-                OsString::from("xci_auto"),
-                work_root.as_os_str().to_owned(),
-                staged.as_os_str().to_owned(),
-            ];
-            let tool = run_tool(&hacbuild, args, Some(&tool_dir), cancel)?;
-            if !tool.success() || !staged.is_file() {
-                bail!("XCI 빌드 실패: {}", tool.combined());
-            }
-            Ok(())
-        })?;
-        Ok(XciBuilder::HacbuildFallback)
-    }
+    bail!("지원하지 않는 XCI 프리셋 또는 카드 용량입니다. 기존 출력은 유지됩니다.")
 }
 
 /// Verify at least one identical physical NCA for every source NCA.

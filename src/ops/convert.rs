@@ -11,8 +11,7 @@ use crate::{
         nsz_xci::try_native_nsz_to_xci,
         nsz_xci_stream::try_streamed_nsz_to_xci,
         xci_output::{
-            XciBuilder, build_xci_auto_verified, build_xci_native_sources_verified,
-            publish_decoded_xci, publish_verified_xci,
+            build_xci_native_sources_verified, publish_decoded_xci, publish_verified_xci,
         },
         xcz::{XczOptions, compress_xci, decompress_xcz_repaired},
     },
@@ -20,7 +19,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use std::{
     fs::{self, File},
-    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -49,7 +48,7 @@ pub(crate) fn game_info_preset_data(resource_dir: &Path) -> Result<Vec<u8>> {
         if crate::ops::native_xci::is_default_game_info(&bytes) {
             return Ok(DEFAULT_GAME_INFO_INI.as_bytes().to_vec());
         }
-        return Ok(bytes);
+        return Ok(crate::ops::native_xci::normalize_build_preset(&bytes)?.into_owned());
     }
     Ok(DEFAULT_GAME_INFO_INI.as_bytes().to_vec())
 }
@@ -466,7 +465,7 @@ pub fn build_xci_from_nsp(
     nsp: &Path,
     output: &Path,
     resource_dir: &Path,
-    prod_keys: &Path,
+    _prod_keys: &Path,
     cancel: &AtomicBool,
     log: &mut dyn FnMut(String),
 ) -> Result<()> {
@@ -510,69 +509,7 @@ pub fn build_xci_from_nsp(
         log(format!("XCI 생성 완료: {}", output.display()));
         return Ok(());
     }
-    if !cfg!(feature = "legacy-xci-builder") {
-        bail!("지원하지 않는 XCI 프리셋 또는 카드 용량입니다. 기존 출력은 유지됩니다.");
-    }
-    // Unsupported card layouts retain Stage32's byte-verified hacbuild
-    // fallback and are materialized only after the native gate rejects them.
-    let temp = crate::workspace::temp_workspace("nsrp_hacbuild_")?;
-    let work_root = temp.path().join("work");
-    let secure = work_root.join("secure");
-    fs::create_dir_all(&secure)?;
-    fs::create_dir_all(work_root.join("normal"))?;
-    fs::create_dir_all(work_root.join("update"))?;
-    let mut source = BufReader::with_capacity(8 * 1024 * 1024, File::open(nsp)?);
-    for entry in ncas {
-        copy_region(
-            &mut source,
-            index.data_start + entry.offset,
-            entry.size,
-            &secure.join(&entry.name),
-            cancel,
-        )?;
-    }
-
-    let engine = build_xci_auto_verified(
-        output,
-        &expected_ncas,
-        &work_root,
-        temp.path(),
-        resource_dir,
-        prod_keys,
-        &preset_data,
-        cancel,
-    )?;
-    log(match engine {
-        XciBuilder::NativeRust => "XCI: Rust 네이티브 빌더 사용".to_owned(),
-        #[cfg(feature = "legacy-xci-builder")]
-        XciBuilder::HacbuildFallback => "XCI: 미검증 레이아웃, hacbuild 폴백".to_owned(),
-    });
-    log(format!("XCI 생성 완료: {}", output.display()));
-    Ok(())
-}
-
-fn copy_region<R: Read + Seek>(
-    reader: &mut R,
-    offset: u64,
-    size: u64,
-    output: &Path,
-    cancel: &AtomicBool,
-) -> Result<()> {
-    reader.seek(SeekFrom::Start(offset))?;
-    let mut out = BufWriter::with_capacity(8 * 1024 * 1024, File::create(output)?);
-    let mut left = size;
-    let mut buf = vec![0u8; 8 * 1024 * 1024];
-    while left > 0 {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("작업이 중단되었습니다");
-        }
-        let take = left.min(buf.len() as u64) as usize;
-        reader.read_exact(&mut buf[..take])?;
-        out.write_all(&buf[..take])?;
-        left -= take as u64;
-    }
-    out.flush()?;
-    Ok(())
+    bail!("지원하지 않는 XCI 프리셋 또는 카드 용량입니다. 기존 출력은 유지됩니다.")
 }
 
 fn replace_extension(name: &str, ext: &str) -> String {

@@ -7,8 +7,6 @@ use std::{
 
 #[cfg(feature = "legacy-hactoolnet")]
 const HACTOOLNET_EXE: &[u8] = include_bytes!("../bin/hactoolnet.exe");
-#[cfg(feature = "legacy-xci-builder")]
-const HACBUILD_EXE: &[u8] = include_bytes!("../bin/hacbuild.exe");
 const GAME_INFO_PRESET: &[u8] = include_bytes!("../bin/game_info_preset.ini");
 const LIBHAC_LICENSE: &[u8] = include_bytes!("../bin/LibHac_LICENSE.txt");
 const HACTOOLNET_BUILD_INFO: &[u8] = include_bytes!("../bin/hactoolnet_BUILD_INFO.txt");
@@ -138,11 +136,10 @@ fn prepare_embedded_runtime(workspace_root: &Path) -> Result<PathBuf> {
     // Separate profiles so a cached legacy binary cannot accidentally
     // become a dependency of a native-only build.
     let root = workspace_root.join(format!(
-        "runtime-{}-ht{}-hn{}-xci{}",
+        "runtime-{}-ht{}-hn{}-native-xci",
         env!("CARGO_PKG_VERSION"),
         0u8,
         u8::from(cfg!(feature = "legacy-hactoolnet")),
-        u8::from(cfg!(feature = "legacy-xci-builder")),
     ));
     let bin = root.join("bin");
     let assets = root.join("assets");
@@ -153,8 +150,6 @@ fn prepare_embedded_runtime(workspace_root: &Path) -> Result<PathBuf> {
 
     #[cfg(feature = "legacy-hactoolnet")]
     ensure_embedded_file(&bin.join("hactoolnet.exe"), HACTOOLNET_EXE)?;
-    #[cfg(feature = "legacy-xci-builder")]
-    ensure_embedded_file(&bin.join("hacbuild.exe"), HACBUILD_EXE)?;
     ensure_embedded_file(&bin.join("game_info_preset.ini"), GAME_INFO_PRESET)?;
     ensure_embedded_file(&bin.join("LibHac_LICENSE.txt"), LIBHAC_LICENSE)?;
     ensure_embedded_file(
@@ -265,7 +260,7 @@ mod tests {
             })
             .collect::<BTreeSet<_>>();
         let expected = [
-            ("hacbuild.exe", cfg!(feature = "legacy-xci-builder")),
+            ("hacbuild.exe", false),
             ("hactool.exe", false),
             ("hactoolnet.exe", cfg!(feature = "legacy-hactoolnet")),
         ]
@@ -296,10 +291,7 @@ mod tests {
             fs::read(old.join("bin/hacbuild.exe"))?,
             b"old cached fixture"
         );
-        assert_eq!(
-            runtime.join("bin/hacbuild.exe").is_file(),
-            cfg!(feature = "legacy-xci-builder")
-        );
+        assert!(!runtime.join("bin/hacbuild.exe").is_file());
         Ok(())
     }
 }

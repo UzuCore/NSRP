@@ -19,8 +19,8 @@ use crate::{
         ncz_integrity::{ExpectedNca, verify_decoded_ncz},
         split::sanitize_filename,
         xci_output::{
-            XciBuilder, build_xci_auto_verified, build_xci_native_sources_verified,
-            build_xci_virtual_verified, compress_xci_verified, publish_verified_xci,
+            build_xci_auto_verified, build_xci_native_sources_verified, build_xci_virtual_verified,
+            compress_xci_verified, publish_verified_xci,
         },
         xcz::{XczOptions, decompress_xcz, decompress_xcz_repaired},
     },
@@ -1031,24 +1031,23 @@ fn build_merged_xci(
             log(format!("XCI 생성 완료: {}", output.display()));
             return Ok(());
         }
-    }
-    if !cfg!(feature = "legacy-xci-builder") {
         bail!("지원하지 않는 XCI 프리셋 또는 카드 용량입니다. 기존 출력은 유지됩니다.");
     }
-    // Preserve Stage32's hacbuild fallback for unknown partition layouts.
-    // The copy/hardlink workspace is only built when it is actually needed.
+    // Multi-partition cards also use the native staged writer in every
+    // profile. The historical external builder is no longer required.
     let temp = crate::workspace::temp_workspace("nsrp_merge_xci_")?;
     let work_root = temp.path().join("work");
     for partition in ["secure", "update", "normal"] {
         fs::create_dir_all(work_root.join(partition))?;
     }
     for (partition, name, source) in &planned {
+        ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
         let target = work_root.join(partition).join(name);
         if fs::hard_link(source, &target).is_err() {
             fs::copy(source, &target)?;
         }
     }
-    let engine = build_xci_auto_verified(
+    build_xci_auto_verified(
         output,
         &expected_ncas,
         &work_root,
@@ -1058,11 +1057,7 @@ fn build_merged_xci(
         &preset_data,
         cancel,
     )?;
-    log(match engine {
-        XciBuilder::NativeRust => "XCI 병합: Rust 네이티브 빌더 사용".to_owned(),
-        #[cfg(feature = "legacy-xci-builder")]
-        XciBuilder::HacbuildFallback => "XCI 병합: hacbuild 폴백".to_owned(),
-    });
+    log("XCI 병합: Rust 네이티브 빌더 사용".to_owned());
     log(format!("XCI 생성 완료: {}", output.display()));
     Ok(())
 }

@@ -9,7 +9,7 @@
 //! InitialDataHash overrides preserve the bundled encrypted GameCard_Info.
 //! Full bounded public INI presets also reproduce the historical unsigned
 //! placeholder-encrypted GameCard_Info. Unqualified capacity/layout gaps
-//! retain the explicitly enabled compatibility fallback.
+//! are rejected instead of producing malformed or unverified output.
 //!
 //! Just like hacbuild, this creates a *non-retail-signed* card header. It
 //! does not forge a valid Nintendo RSA signature.
@@ -21,6 +21,7 @@ use crate::formats::{
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
@@ -392,6 +393,145 @@ fn verified_header_preset(bytes: &[u8]) -> Option<VerifiedHeaderPreset> {
         .or_else(|| keyed_header_preset(bytes, &HACBUILD_PUBLIC_PLACEHOLDER, GAMECARD_DEFAULT_INFO))
 }
 
+/// Keep the strict, portable parser for the normal profile. The explicit
+/// historical XCI profile now resolves the same public INI fields using
+/// Windows' profile API, exactly as hacbuild IniFile.cs (MIT) did.
+/// There is no executable, .NET runtime, or external builder involved.
+pub(crate) fn normalize_build_preset(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
+    #[cfg(all(windows, feature = "legacy-xci-builder"))]
+    if verified_header_preset(bytes).is_none() {
+        return Ok(Cow::Owned(read_legacy_profile_preset(bytes)?));
+    }
+    Ok(Cow::Borrowed(bytes))
+}
+
+#[cfg(all(windows, feature = "legacy-xci-builder"))]
+fn read_legacy_profile_preset(bytes: &[u8]) -> Result<Vec<u8>> {
+    use std::os::windows::ffi::OsStrExt;
+    // hacbuild IniFile.Read/ReadBytes call the Unicode variant with
+    // StringBuilder(255); use the same API and bound. A private filename
+    // prevents registry INI mapping or concurrent callers from sharing it.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetPrivateProfileStringW(
+            section: *const u16,
+            key: *const u16,
+            default: *const u16,
+            output: *mut u16,
+            size: u32,
+            filename: *const u16,
+        ) -> u32;
+    }
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= 16 * 1024,
+        "Historical XCI preset size is invalid"
+    );
+    if let Some(wide) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        let (words, tail) = wide.as_chunks::<2>();
+        ensure!(tail.is_empty(), "Truncated UTF-16 XCI preset");
+        let units: Vec<u16> = words.iter().map(|b| u16::from_le_bytes(*b)).collect();
+        ensure!(
+            !units.contains(&0) && String::from_utf16(&units).is_ok(),
+            "Invalid UTF-16 XCI preset"
+        );
+    } else {
+        ensure!(!bytes.contains(&0), "NUL in XCI preset");
+    }
+    let directory = tempfile::Builder::new()
+        .prefix("nsrp_xci_profile_")
+        .tempdir()?;
+    let path = directory.path().join(format!(
+        "nsrp-{}.ini",
+        directory
+            .path()
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+    ));
+    fs::write(&path, bytes)?;
+    let absolute = fs::canonicalize(&path)?;
+    let filename: Vec<u16> = absolute.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut canonical = String::new();
+    for (section, keys) in [
+        (
+            "XCI_Header",
+            &["PackageID", "GamecardIV", "KEKIndex", "InitialDataHash"][..],
+        ),
+        (
+            "GameCard_Info",
+            &[
+                "Version",
+                "AccessControlFlags",
+                "ReadWaitTime",
+                "ReadWaitTime2",
+                "WriteWriteTime",
+                "WriteWriteTime2",
+                "FirmwareMode",
+                "CUPVersion",
+                "CUPID",
+            ][..],
+        ),
+    ] {
+        let section_wide: Vec<u16> = section.encode_utf16().chain(Some(0)).collect();
+        canonical.push_str(&format!("[{section}]\r\n"));
+        for key in keys {
+            let key_wide: Vec<u16> = key.encode_utf16().chain(Some(0)).collect();
+            let mut buffer = [0u16; 255];
+            let count = unsafe {
+                GetPrivateProfileStringW(
+                    section_wide.as_ptr(),
+                    key_wide.as_ptr(),
+                    [0u16].as_ptr(),
+                    buffer.as_mut_ptr(),
+                    buffer.len() as u32,
+                    filename.as_ptr(),
+                )
+            } as usize;
+            ensure!(
+                (1..254).contains(&count),
+                "Missing or truncated XCI preset field: {section}.{key}"
+            );
+            let value = String::from_utf16(&buffer[..count])?;
+            let value = if matches!(*key, "GamecardIV" | "InitialDataHash") {
+                let compact = value.replace('-', "");
+                let expected = if *key == "GamecardIV" { 32 } else { 64 };
+                ensure!(
+                    compact.len() == expected && compact.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "Invalid XCI preset bytes: {key}"
+                );
+                compact
+            } else {
+                // UInt32/64.Parse accepts surrounding whitespace, a positive
+                // sign, and negative zero. Width is checked by our native
+                // header serializer after canonicalization.
+                let trimmed = value.trim();
+                let parsed = if let Some(negative) = trimmed.strip_prefix('-') {
+                    ensure!(
+                        !negative.is_empty() && negative.bytes().all(|b| b == b'0'),
+                        "Negative XCI preset value: {key}"
+                    );
+                    0
+                } else {
+                    let digits = trimmed.strip_prefix('+').unwrap_or(trimmed);
+                    ensure!(
+                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()),
+                        "Invalid XCI preset number: {key}"
+                    );
+                    digits.parse::<u64>()?
+                };
+                parsed.to_string()
+            };
+            canonical.push_str(&format!("{key}={value}\r\n"));
+        }
+    }
+    let bytes = canonical.into_bytes();
+    ensure!(
+        verified_header_preset(&bytes).is_some(),
+        "Historical XCI preset is outside validated field bounds"
+    );
+    Ok(bytes)
+}
+
 #[cfg(test)]
 fn supports_preset(bytes: &[u8]) -> bool {
     verified_header_preset(bytes).is_some()
@@ -619,7 +759,7 @@ fn inspect_supported_layout(
 }
 
 /// Check whether native output is proven for this exact format. Call this
-/// before attempting to publish; unsupported inputs use hacbuild unchanged.
+/// before attempting to publish; unsupported layouts are rejected.
 #[cfg(test)]
 pub(crate) fn supports_layout(work_root: &Path, game_info: &[u8]) -> Result<bool> {
     Ok(inspect_supported_layout(work_root, game_info)?.is_some())
@@ -1465,6 +1605,157 @@ mod tests {
             }
             println!("STAGE2640_XCI {name} exact_paths=3 helper_required=false");
         }
+        Ok(())
+    }
+
+    // Independently generated with the preserved upstream hacbuild v1.1
+    // executable on the same synthetic aligned payload. The original
+    // unsigned random signature is intentionally excluded from comparison.
+    #[cfg(all(windows, feature = "legacy-xci-builder"))]
+    #[test]
+    fn stage4210_historical_profile_syntax_matches_hacbuild_three_native_paths() -> Result<()> {
+        use crate::ops::xci_output::{
+            XciBuilder, build_xci_auto_verified, build_xci_native_sources_verified,
+            build_xci_virtual_verified,
+        };
+        let default = std::str::from_utf8(GAME_INFO_PRESET)?.replace("\r\n", "\n");
+        let base_digest = "ca2860741fbd317de783e1f152fa819d4962823bad3b8f3e0205e8c2c17cf758";
+        let kek7_digest = "a68d6563f8a12b7e92db6d3f14e755ded5222fb3e9392618d6a2a4f369b70a7d";
+        let cases = [
+            ("baseline", default.clone(), base_digest),
+            (
+                "duplicate_first",
+                default.replace("KEKIndex=0", "KEKIndex=7\nKEKIndex=3"),
+                kek7_digest,
+            ),
+            (
+                "repeated_section",
+                format!("{default}\n[XCI_Header]\nKEKIndex=7\n"),
+                base_digest,
+            ),
+            (
+                "bare_line",
+                default.replace("KEKIndex=0", "unparsed metadata\nKEKIndex=0"),
+                base_digest,
+            ),
+            (
+                "section_comment",
+                default.replace("[XCI_Header]", "[XCI_Header] ; historical profile comment"),
+                base_digest,
+            ),
+            (
+                "quoted_spaced",
+                default.replace("KEKIndex=0", "KEKIndex=\" 7 \""),
+                kek7_digest,
+            ),
+            (
+                "negative_zero",
+                default.replace("KEKIndex=0", "KEKIndex=-0"),
+                base_digest,
+            ),
+            (
+                "leading_key_note",
+                format!("outside_section=ignored\n{default}"),
+                base_digest,
+            ),
+            (
+                "wide_unknown",
+                format!("{default}\n[metadata]\nDescription=historical unicode text\n"),
+                base_digest,
+            ),
+        ];
+        let temp = tempfile::tempdir()?;
+        let work = temp.path().join("work");
+        for part in ["secure", "normal", "update"] {
+            fs::create_dir_all(work.join(part))?;
+        }
+        let data = (0..1024).map(|i| (i % 256) as u8).collect::<Vec<_>>();
+        let source = work.join("secure/fixture.nca");
+        fs::write(&source, &data)?;
+        let entries = vec![("fixture.nca".to_owned(), data.len() as u64)];
+        let sources = vec![XciSource {
+            name: entries[0].0.clone(),
+            path: source.clone(),
+            offset: 0,
+            length: data.len() as u64,
+        }];
+        let cancel = AtomicBool::new(false);
+        let missing = temp.path().join("no-helpers-or-keys");
+        for (name, ini, digest) in cases {
+            let text = ini.replace('\n', "\r\n");
+            let raw = if name == "wide_unknown" {
+                let mut raw = vec![0xff, 0xfe];
+                raw.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+                raw
+            } else {
+                text.into_bytes()
+            };
+            let staged = temp.path().join(format!("{name}-staged.xci"));
+            let direct = temp.path().join(format!("{name}-direct.xci"));
+            let virtual_path = temp.path().join(format!("{name}-virtual.xci"));
+            assert_eq!(
+                build_xci_auto_verified(
+                    &staged,
+                    &entries,
+                    &work,
+                    temp.path(),
+                    &missing,
+                    &missing,
+                    &raw,
+                    &cancel
+                )?,
+                XciBuilder::NativeRust
+            );
+            assert!(build_xci_native_sources_verified(
+                &direct, &entries, &sources, &raw, &cancel
+            )?);
+            assert!(build_xci_virtual_verified(
+                &virtual_path,
+                &entries,
+                &entries,
+                &raw,
+                &cancel,
+                |_, file, _| {
+                    file.write_all(&data)?;
+                    Ok(())
+                }
+            )?);
+            for path in [&staged, &direct, &virtual_path] {
+                let bytes = fs::read(path)?;
+                assert_eq!(bytes.len(), 64512, "{name}");
+                assert_eq!(
+                    hex::encode(Sha256::digest(&bytes[256..])),
+                    digest,
+                    "{name}: {path:?}"
+                );
+            }
+            println!("STAGE4210_XCI {name} exact_native_paths=3");
+        }
+        let previous = temp.path().join("previous.xci");
+        fs::write(&previous, b"protected previous output")?;
+        for bad in [
+            default.replace("KEKIndex=0", "KEKIndex=256"),
+            default.replace("KEKIndex=0", "KEKIndex=0 ; note"),
+            default.replace("KEKIndex=0\n", ""),
+        ] {
+            assert!(
+                build_xci_auto_verified(
+                    &previous,
+                    &entries,
+                    &work,
+                    temp.path(),
+                    &missing,
+                    &missing,
+                    bad.as_bytes(),
+                    &cancel
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read(&previous)?, b"protected previous output");
+        }
+        assert_eq!(fs::read(&source)?, data);
+        assert!(!temp.path().join("tools").exists());
+        assert!(!work.join("game_info.ini").exists());
         Ok(())
     }
 

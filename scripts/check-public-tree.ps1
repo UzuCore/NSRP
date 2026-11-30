@@ -21,7 +21,7 @@ foreach($item in $required){
     }
 }
 $publicBinaries=@(
-    'bin/hacbuild.exe','bin/hactoolnet.exe'
+    'bin/hactoolnet.exe'
 )
 $blockedRegex='(?i)(^|/)(?:prod\.keys|title\.keys|keys\.dat|nsrp_config\.json|config\.json|\.env[^/]*|[^/]+\.(?:keys|pem|pfx|p12|kdbx|nsp|nsz|xci|xcz|nca|ncz|chd|gdi|hdi|iso|db|sqlite|zip|7z|rar|log))$'
 $errors=[Collections.Generic.List[string]]::new()

@@ -25,5 +25,5 @@ foreach ($line in [IO.File]::ReadAllLines($manifest)) {
     }
     $count += 1
 }
-if ($count -ne 6) { throw "Expected six compile-time inputs, got $count" }
+if ($count -ne 5) { throw "Expected five compile-time inputs, got $count" }
 Write-Output "[OK] Verified $count compile-time embedded inputs"
