@@ -299,7 +299,7 @@ fn try_repack_mapped_cnmt(
     let mut entries = index
         .entries
         .iter()
-        .filter(|e| e.name.to_ascii_lowercase().ends_with(".cnmt"));
+        .filter(|e| crate::formats::name::ends_with_ascii_case(e.name.as_ref(), ".cnmt"));
     let entry = entries.next().context("Compressed metadata has no CNMT")?;
     ensure!(
         entries.next().is_none() && entry.size == old_cnmt.len() as u64,
@@ -565,10 +565,9 @@ fn try_repack_ordinary_cnmt(
         // A canonical empty companion is valid and must survive metadata edits.
         let index =
             Pfs0Index::parse_verified_partition(&mut reader, pfs.start as u64, pfs.len() as u64)?;
-        let mut candidates = index
-            .entries
-            .iter()
-            .filter(|entry| entry.name.to_ascii_lowercase().ends_with(".cnmt"));
+        let mut candidates = index.entries.iter().filter(|entry| {
+            crate::formats::name::ends_with_ascii_case(entry.name.as_ref(), ".cnmt")
+        });
         if let Some(entry) = candidates.next() {
             ensure!(
                 candidates.next().is_none() && selected.is_none(),
@@ -690,7 +689,7 @@ fn try_repack_ordinary_cnmt(
     let mut matches = index
         .entries
         .iter()
-        .filter(|entry| entry.name.to_ascii_lowercase().ends_with(".cnmt"));
+        .filter(|entry| crate::formats::name::ends_with_ascii_case(entry.name.as_ref(), ".cnmt"));
     let entry = matches.next().context("Metadata CNMT payload is absent")?;
     ensure!(
         matches.next().is_none(),

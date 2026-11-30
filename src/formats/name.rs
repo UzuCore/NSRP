@@ -2,11 +2,32 @@
 //! filesystem path. In particular, NTFS ':' denotes an alternate data stream.
 
 use anyhow::{Context, Result, bail};
+use std::borrow::Cow;
 
 const MAX_FILENAME_UTF16_UNITS: usize = 255;
 // A valid UTF-8 character uses at most three bytes per UTF-16 code unit.
 // Bound even malformed unterminated string-table entries before decoding.
 const MAX_FILENAME_UTF8_BYTES: usize = MAX_FILENAME_UTF16_UNITS * 3;
+
+/// ASCII-only case folding, matching the container extension rules without
+/// allocating or scanning the rest of a possibly long Unicode filename.
+pub(crate) fn ends_with_ascii_case(name: &str, suffix: &str) -> bool {
+    let name = name.as_bytes();
+    let suffix = suffix.as_bytes();
+    name.len()
+        .checked_sub(suffix.len())
+        .is_some_and(|start| name[start..].eq_ignore_ascii_case(suffix))
+}
+
+/// Most content identifiers and archive entry names are already lowercase.
+/// Borrow them during lookups and allocate only for actual ASCII capitals.
+pub(crate) fn ascii_lowercase_cow(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
 
 pub(crate) fn parse_container_filename(strings: &[u8], offset: usize) -> Result<&str> {
     let remaining = strings
@@ -60,6 +81,45 @@ pub(crate) fn validate_container_filename(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage4207_ascii_suffix_matches_previous_semantics_without_full_name_copy() {
+        for name in [
+            "",
+            ".CNMT.NCZ",
+            "a.CnMt.NcA",
+            "目录/한글.NCZ",
+            "é",
+            "İ.nCa",
+            "abc.nca.bak",
+            "㌀",
+        ] {
+            for suffix in [
+                "",
+                ".cnmt.ncz",
+                ".cnmt.nca",
+                ".ncz",
+                ".nca",
+                ".cnmt",
+                "é",
+                "a",
+                "㌀",
+            ] {
+                assert_eq!(
+                    ends_with_ascii_case(name, suffix),
+                    name.to_ascii_lowercase()
+                        .ends_with(&suffix.to_ascii_lowercase()),
+                    "{name:?} / {suffix:?}"
+                );
+            }
+            let lower = ascii_lowercase_cow(name);
+            assert_eq!(lower, name.to_ascii_lowercase());
+            assert_eq!(
+                matches!(lower, Cow::Borrowed(_)),
+                !name.bytes().any(|b| b.is_ascii_uppercase())
+            );
+        }
+    }
 
     #[test]
     fn stage4201_bounded_filename_parser_preserves_utf16_limits() -> Result<()> {

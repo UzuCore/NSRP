@@ -69,7 +69,7 @@ pub fn classify_egui_drop(tab: i32, path: &Path, x: i32, y: i32) -> DropDestinat
         path,
         tab != 3 && (32..=821).contains(&x) && (603..=638).contains(&y),
         ((32..=207).contains(&x) || (285..=460).contains(&x)) && (275..=450).contains(&y),
-        (32..=737).contains(&x) && (263..=399).contains(&y),
+        (32..=719).contains(&x) && (263..=399).contains(&y),
     )
 }
 fn classify_drop_regions(
@@ -138,6 +138,24 @@ pub fn sort_package_paths(paths: &mut [std::path::PathBuf]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage4209_egui_patch_drop_boundary_tracks_wider_buttons() {
+        let qa = tempfile::tempdir().unwrap();
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let hit = |x: i32| {
+                let (x, y) = client_physical_to_logical(
+                    (x as f32 * scale).round() as i32,
+                    (310. * scale).round() as i32,
+                    scale,
+                );
+                classify_egui_drop(0, qa.path(), x, y)
+            };
+            assert_eq!(hit(719), DropDestination::Patch);
+            assert_eq!(hit(720), DropDestination::InputDirectory);
+            assert_eq!(hit(735), DropDestination::InputDirectory);
+        }
+    }
 
     #[test]
     fn windows_drop_routes_file_folder_patch_and_output() {

@@ -8,7 +8,6 @@ use egui::{
 const BLUE: Color32 = Color32::from_rgb(31, 111, 235);
 const BG: Color32 = Color32::from_gray(240);
 const PANEL: Color32 = Color32::from_gray(249);
-const HEADER: Color32 = Color32::from_gray(245);
 const BORDER: Color32 = Color32::from_gray(205);
 const CONTROL_BORDER: Color32 = Color32::from_rgb(208, 212, 217);
 const FIELD_DISABLED: Color32 = Color32::from_gray(237);
@@ -35,6 +34,27 @@ const TAB_WIDTHS: [f32; 9] = [48., 60., 48., 48., 48., 48., 76., 48., 48.];
 const FORM_WIDTH: f32 = 850.;
 const SPLIT_MIN_WIDTH: f32 = 1130.;
 const DESIGN_HEIGHT: f32 = 760.;
+const TAB_X: f32 = 10.;
+const TAB_Y: f32 = 32.;
+const TAB_HEIGHT: f32 = 24.;
+const TAB_BOTTOM: f32 = TAB_Y + TAB_HEIGHT;
+const PANEL_BOTTOM: f32 = 729.;
+const MENU_INSET: f32 = 10.;
+const FILE_FORM_RIGHT: f32 = 809.;
+const FILE_BUTTON_GAP: f32 = 6.;
+const MULTI_FILE_BUTTON_WIDTH: f32 = 96.;
+const SINGLE_FILE_BUTTON_WIDTH: f32 = 80.;
+
+fn file_row_geometry(single: bool) -> (f32, f32, f32) {
+    let button_width = if single {
+        SINGLE_FILE_BUTTON_WIDTH
+    } else {
+        MULTI_FILE_BUTTON_WIDTH
+    };
+    let button_x = FILE_FORM_RIGHT - button_width;
+    let list_width = button_x - FILE_BUTTON_GAP - 20.;
+    (list_width, button_x, button_width)
+}
 
 fn fit_zoom(native_size: egui::Vec2) -> f32 {
     let height_fit = (native_size.y / DESIGN_HEIGHT).clamp(0.5, 1.);
@@ -58,7 +78,7 @@ impl View {
         super::fonts::install(ctx);
         let mut style = (*ctx.global_style()).clone();
         style.spacing.item_spacing = vec2(5., 4.);
-        style.spacing.button_padding = vec2(6., 3.);
+        style.spacing.button_padding = vec2(8., 2.);
         style.spacing.interact_size = vec2(40., 22.);
         style.spacing.icon_width = 13.;
         style.spacing.icon_width_inner = 9.;
@@ -166,20 +186,27 @@ impl View {
         }
         let tab = app.get_selected_tab().clamp(0, 8);
         let locked = app.get_busy() || crate::ui_has_background_analysis(&app);
-        let main = rect(o, 10., 32., 835., 697.);
-        panel(&background, main, PANEL);
-        let mut x = 10.;
+        // The area after the last tab belongs to the window background,
+        // not the tab page. Draw the page from the bottom of the strip.
+        let main = rect(o, TAB_X, TAB_BOTTOM, 835., PANEL_BOTTOM - TAB_BOTTOM);
+        tab_page_frame(&background, main, tab_rect(o, tab as usize));
         for (index, name) in TAB_NAMES.iter().enumerate() {
-            let w = TAB_WIDTHS[index];
-            let r = rect(o, x, 32., w, 24.);
+            let r = pixel_rect(&background, tab_rect(o, index));
             let mut tab_ui = child(&mut background, r, ("tab", index));
             if locked {
                 tab_ui.disable();
             }
-            if tab_button(&mut tab_ui, r, name, index as i32 == tab).clicked() {
+            if tab_button(
+                &mut tab_ui,
+                r,
+                name,
+                index as i32 == tab,
+                index + 1 == TAB_NAMES.len(),
+            )
+            .clicked()
+            {
                 app.invoke_select_tab(index as i32);
             }
-            x += w;
         }
         let tab = app.get_selected_tab().clamp(0, 8);
         let locked = app.get_busy() || crate::ui_has_background_analysis(&app);
@@ -219,7 +246,7 @@ impl View {
     }
     fn menu(&self, ui: &mut Ui, o: egui::Pos2, width: f32) {
         let app = &self.app;
-        let r = rect(o, 0., 0., width - 120., 26.);
+        let r = rect(o, MENU_INSET, 0., width - 120. - MENU_INSET, 26.);
         let mut menu = child(ui, r, "menu");
         egui::MenuBar::new().ui(&mut menu, |ui| {
             ui.menu_button("파일", |ui| {
@@ -249,13 +276,11 @@ impl View {
         };
         text(ui, b, 20., 10., 789., label, false);
         let single = (1..=3).contains(&tab);
-        let w = if single { 717. } else { 705. };
+        let (w, x, bw) = file_row_geometry(single);
         let r = rect(b, 20., 32., w, h);
         let mut selected = app.get_input_current();
         path_list(ui, r, "input-list", &app.get_input_items(), &mut selected);
         app.set_input_current(selected);
-        let x = if single { 743. } else { 731. };
-        let bw = if single { 66. } else { 78. };
         if btn(
             ui,
             b,
@@ -293,22 +318,23 @@ impl View {
             egui::FontId::proportional(12.),
             FOREGROUND,
         );
+        let (w, x, bw) = file_row_geometry(false);
         let mut selected = app.get_patch_current();
         path_list(
             ui,
-            rect(b, 20., 206., 705., 136.),
+            rect(b, 20., 206., w, 136.),
             "patch-list",
             &app.get_patch_items(),
             &mut selected,
         );
         app.set_patch_current(selected);
-        if btn(ui, b, 731., 206., 78., 30., "+ 파일 추가") {
+        if btn(ui, b, x, 206., bw, 30., "+ 파일 추가") {
             app.invoke_choose_patches();
         }
-        if btn(ui, b, 731., 242., 78., 30., "+ 폴더 추가") {
+        if btn(ui, b, x, 242., bw, 30., "+ 폴더 추가") {
             app.invoke_choose_patch_folder();
         }
-        if btn(ui, b, 731., 278., 78., 30., "- 선택 삭제") {
+        if btn(ui, b, x, 278., bw, 30., "- 선택 삭제") {
             app.invoke_remove_patch(app.get_patch_current());
         }
         text(ui, b, 20., 358., 789., "NCA 감지", true);
@@ -460,7 +486,6 @@ impl View {
     }
     fn analyze(&mut self, ui: &mut Ui, b: egui::Pos2, app: &AppWindow) {
         self.input(ui, b, app, 3, 35.);
-        panel(ui, rect(b, 20., 85., 789., 493.), PANEL);
         let ready = app.get_analyze_result_ready();
         let counts = if ready {
             [
@@ -484,14 +509,21 @@ impl View {
         let labels = ["기본 정보", "파일 목록", "Base", "Update", dlc.as_str()];
         let widths = [72., 72., 52., 66., if counts[4] >= 2 { 68. } else { 48. }];
         let inner = app.get_analyze_inner_tab().clamp(0, 4);
+        let inner_tab = inner as usize;
+        let selected_x = 20. + widths[..inner_tab].iter().sum::<f32>();
+        tab_page_frame(
+            ui,
+            rect(b, 20., 109., 789., 469.),
+            rect(b, selected_x, 85., widths[inner_tab], 24.),
+        );
         let mut x = 20.;
         for i in 0..5 {
-            let r = rect(b, x, 85., widths[i], 24.);
+            let r = pixel_rect(ui, rect(b, x, 85., widths[i], 24.));
             let mut c = child(ui, r, ("analyze-tab", i));
             if counts[i] == 0 {
                 c.disable();
             }
-            if tab_button(&mut c, r, labels[i], inner == i as i32).clicked() {
+            if tab_button(&mut c, r, labels[i], inner == i as i32, i == 4).clicked() {
                 app.set_analyze_inner_tab(i as i32);
             }
             x += widths[i];
@@ -855,24 +887,31 @@ impl View {
         }
     }
     fn logs(&self, ui: &mut Ui, o: egui::Pos2, app: &AppWindow, x: f32, width: f32) {
-        let p = rect(o, x, 32., width, 697.);
-        panel(ui, p, PANEL);
+        let header = log_header(o, x, width);
+        let p = rect(o, x, TAB_BOTTOM, width, PANEL_BOTTOM - TAB_BOTTOM);
+        pixel_frame(ui, p, PANEL);
         ui.painter()
-            .rect_filled(rect(o, x + 1., 33., width - 2., 24.), 0., HEADER);
+            .rect_filled(pixel_rect(ui, header.title), 0., PANEL);
         colored_text(
             ui,
-            rect(o, x + 10., 34., (width - 188.).max(40.), 22.),
+            header.title.shrink2(vec2(8., 1.)),
             "작업 로그",
             true,
             FOREGROUND,
         );
-        if btn(ui, o, x + width - 174., 33., 80., 23., "로그 복사") {
+        if button_in_rect(ui, header.copy, "log-copy", "로그 복사").clicked() {
             ui.ctx().copy_text(crate::log_snapshot());
         }
-        if btn(ui, o, x + width - 90., 33., 80., 23., "로그 지우기") {
+        if button_in_rect(ui, header.clear, "log-clear", "로그 지우기").clicked() {
             app.invoke_clear_log();
         }
-        let r = rect(o, x + 2., 57., width - 6., 668.);
+        let r = rect(
+            o,
+            x + 3.,
+            TAB_BOTTOM + 3.,
+            width - 6.,
+            PANEL_BOTTOM - TAB_BOTTOM - 6.,
+        );
         panel(ui, r, Color32::WHITE);
         let mut c = child(ui, r.shrink(5.), "logs");
         c.spacing_mut().item_spacing.y = 0.;
@@ -1110,22 +1149,114 @@ fn dialog_width(ctx: &egui::Context, preferred: f32) -> f32 {
 }
 
 fn dialog_title(ui: &mut Ui, title: &str) -> bool {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
-    let close_rect = Rect::from_min_size(pos2(r.right() - 30., r.top()), vec2(30., 30.));
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::hover());
+    let close_rect = dialog_close_rect(r);
     let label_rect = Rect::from_min_max(r.min, pos2(close_rect.left() - 8., r.bottom()));
     let mut label = child(ui, label_rect, "dialog-heading");
     label.with_layout(Layout::left_to_right(Align::Center), |ui| {
         ui.add(Label::new(RichText::new(title).heading()).truncate())
             .on_hover_text(title);
     });
-    let mut close = child(ui, close_rect, "dialog-close");
-    close
-        .put(
-            close_rect,
-            Button::new(RichText::new("×").size(20.)).min_size(close_rect.size()),
-        )
-        .on_hover_text("닫기")
-        .clicked()
+    // The close mark must not depend on a fallback font's baseline.
+    let response = ui.interact(
+        close_rect,
+        ui.make_persistent_id("dialog-close"),
+        Sense::click(),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "닫기"));
+    let visuals = ui.style().interact(&response);
+    ui.painter()
+        .rect_filled(close_rect, 3., visuals.weak_bg_fill);
+    ui.painter()
+        .rect_stroke(close_rect, 3., visuals.bg_stroke, StrokeKind::Inside);
+    let center = close_rect.center();
+    let stroke = Stroke::new(1.5, visuals.fg_stroke.color);
+    let arm = 4.5;
+    for (a, b) in [
+        (vec2(-arm, -arm), vec2(arm, arm)),
+        (vec2(-arm, arm), vec2(arm, -arm)),
+    ] {
+        ui.painter().line_segment([center + a, center + b], stroke);
+    }
+    response.on_hover_text("닫기").clicked()
+}
+
+fn dialog_close_rect(r: Rect) -> Rect {
+    Rect::from_center_size(pos2(r.right() - 16., r.center().y), vec2(26., 26.))
+}
+
+fn tab_rect(o: egui::Pos2, index: usize) -> Rect {
+    rect(
+        o,
+        TAB_X + TAB_WIDTHS[..index].iter().sum::<f32>(),
+        TAB_Y,
+        TAB_WIDTHS[index],
+        TAB_HEIGHT,
+    )
+}
+
+fn pixel_rect(ui: &Ui, r: Rect) -> Rect {
+    snap_rect_to_pixels(r, ui.ctx().pixels_per_point())
+}
+
+fn snap_rect_to_pixels(r: Rect, scale: f32) -> Rect {
+    let snap = |value: f32| (value * scale).round() / scale;
+    Rect::from_min_max(
+        pos2(snap(r.left()), snap(r.top())),
+        pos2(snap(r.right()), snap(r.bottom())),
+    )
+}
+
+// Filled, pixel-snapped bands avoid two adjacent centered strokes becoming
+// a thicker divider at shared edges or fractional DPI.
+fn pixel_frame(ui: &Ui, r: Rect, fill: Color32) -> Rect {
+    let r = pixel_rect(ui, r);
+    let px = 1. / ui.ctx().pixels_per_point();
+    let p = ui.painter();
+    p.rect_filled(r, 0., fill);
+    for band in [
+        rect(r.min, 0., 0., r.width(), px),
+        rect(r.min, 0., r.height() - px, r.width(), px),
+        rect(r.min, 0., 0., px, r.height()),
+        rect(r.min, r.width() - px, 0., px, r.height()),
+    ] {
+        p.rect_filled(band, 0., BORDER);
+    }
+    r
+}
+
+fn tab_page_frame(ui: &Ui, body: Rect, selected_tab: Rect) {
+    let body = pixel_frame(ui, body, PANEL);
+    let selected = pixel_rect(ui, selected_tab);
+    let px = 1. / ui.ctx().pixels_per_point();
+    ui.painter().rect_filled(
+        Rect::from_min_max(
+            pos2(selected.left() + px, body.top()),
+            pos2(selected.right() - px, body.top() + px),
+        ),
+        0.,
+        PANEL,
+    );
+}
+
+struct LogHeader {
+    title: Rect,
+    copy: Rect,
+    clear: Rect,
+}
+
+fn log_header(o: egui::Pos2, x: f32, width: f32) -> LogHeader {
+    const RIGHT_INSET: f32 = 6.;
+    const GAP: f32 = 6.;
+    const COPY_WIDTH: f32 = 84.;
+    const CLEAR_WIDTH: f32 = 92.;
+    let clear_x = x + width - RIGHT_INSET - CLEAR_WIDTH;
+    let copy_x = clear_x - GAP - COPY_WIDTH;
+    LogHeader {
+        title: rect(o, x, TAB_Y, (copy_x - x - GAP).min(84.), TAB_HEIGHT),
+        copy: rect(o, copy_x, TAB_Y + 2., COPY_WIDTH, TAB_HEIGHT - 4.),
+        clear: rect(o, clear_x, TAB_Y + 2., CLEAR_WIDTH, TAB_HEIGHT - 4.),
+    }
 }
 
 fn rect(o: egui::Pos2, x: f32, y: f32, w: f32, h: f32) -> Rect {
@@ -1170,11 +1301,23 @@ fn text(ui: &mut Ui, o: egui::Pos2, x: f32, y: f32, w: f32, s: &str, strong: boo
 }
 fn btn(ui: &mut Ui, o: egui::Pos2, x: f32, y: f32, w: f32, h: f32, s: &str) -> bool {
     let r = rect(o, x, y, w, h);
-    let mut c = child(ui, r, ("button", x.to_bits(), y.to_bits()));
-    c.spacing_mut().button_padding.x = 5.;
+    button_in_rect(ui, r, ("button", x.to_bits(), y.to_bits()), s).clicked()
+}
+fn button_in_rect(
+    ui: &mut Ui,
+    r: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    s: &str,
+) -> egui::Response {
+    let mut c = child(ui, r, id);
+    let spacing = c.spacing_mut();
+    spacing.button_padding = vec2(
+        if r.width() < 70. { 6. } else { 8. },
+        if r.height() < 22. { 1. } else { 2. },
+    );
+    spacing.interact_size = spacing.interact_size.min(r.size());
     c.put(r, Button::new(s).truncate().min_size(r.size()))
         .on_hover_text(s)
-        .clicked()
 }
 fn colored_text(ui: &mut Ui, r: Rect, s: &str, bold: bool, color: Color32) {
     let mut c = child(
@@ -1253,7 +1396,8 @@ fn radio(ui: &mut Ui, r: Rect, label: &str, selected: bool) -> bool {
     )
     .clicked()
 }
-fn tab_button(ui: &mut Ui, r: Rect, label: &str, selected: bool) -> egui::Response {
+fn tab_button(ui: &mut Ui, r: Rect, label: &str, selected: bool, last: bool) -> egui::Response {
+    ui.spacing_mut().button_padding = vec2(5., 2.);
     let response = ui.put(
         r,
         Button::new(RichText::new(label).color(FOREGROUND))
@@ -1262,19 +1406,17 @@ fn tab_button(ui: &mut Ui, r: Rect, label: &str, selected: bool) -> egui::Respon
             } else {
                 Color32::from_gray(238)
             })
-            .stroke(Stroke::new(1., BORDER))
+            .stroke(Stroke::NONE)
             .corner_radius(0)
             .truncate()
             .min_size(r.size()),
     );
-    if selected {
-        ui.painter().line_segment(
-            [
-                pos2(r.left() + 1., r.bottom() - 1.),
-                pos2(r.right() - 1., r.bottom() - 1.),
-            ],
-            Stroke::new(2., PANEL),
-        );
+    let px = 1. / ui.ctx().pixels_per_point();
+    let p = ui.painter();
+    p.rect_filled(rect(r.min, 0., 0., r.width(), px), 0., BORDER);
+    p.rect_filled(rect(r.min, 0., 0., px, r.height()), 0., BORDER);
+    if last {
+        p.rect_filled(rect(r.min, r.width() - px, 0., px, r.height()), 0., BORDER);
     }
     response
 }
@@ -1884,6 +2026,137 @@ mod tests {
             }],
         );
     }
+    #[test]
+    fn stage4205_chrome_geometry_at_fractional_scale() {
+        let o = pos2(0., 0.);
+        for scale in [0.65, 0.8, 1., 1.25, 1.5, 2.] {
+            let tabs: Vec<_> = (0..TAB_NAMES.len())
+                .map(|i| snap_rect_to_pixels(tab_rect(o, i), scale))
+                .collect();
+            for pair in tabs.windows(2) {
+                assert_eq!(pair[0].right(), pair[1].left(), "shared edge");
+            }
+            for tab in &tabs {
+                assert!((tab.left() * scale - (tab.left() * scale).round()).abs() < 0.001);
+                assert!((tab.right() * scale - (tab.right() * scale).round()).abs() < 0.001);
+                let band = rect(tab.min, 0., 0., 1. / scale, tab.height());
+                assert!((band.width() * scale - 1.).abs() < 0.001);
+                assert!(tab.contains_rect(band));
+            }
+            assert!(tabs.last().unwrap().right() < 835.);
+        }
+        for (x, width) in [(850., 270.), (850., 540.), (10., 830.), (10., 930.)] {
+            let header = log_header(o, x, width);
+            assert!(header.title.right() + 5.9 <= header.copy.left());
+            assert!(header.copy.right() + 5.9 <= header.clear.left());
+            assert_eq!(x + width - header.clear.right(), 6.);
+            assert_eq!(header.copy.top() - TAB_Y, 2.);
+            assert_eq!(TAB_BOTTOM - header.clear.bottom(), 2.);
+            assert!(header.title.width() >= 64.);
+            assert!(header.copy.width() >= 84.);
+            assert!(header.clear.width() >= 92.);
+        }
+        for single in [false, true] {
+            let (list, button_x, width) = file_row_geometry(single);
+            assert_eq!(20. + list + FILE_BUTTON_GAP, button_x);
+            assert_eq!(button_x + width, FILE_FORM_RIGHT);
+        }
+        let title = rect(o, 40., 40., 400., 32.);
+        let close = dialog_close_rect(title);
+        assert!(title.contains_rect(close.expand(2.)));
+        assert_eq!(title.center().y, close.center().y);
+        assert!(close.contains_rect(Rect::from_center_size(close.center(), vec2(11., 11.))));
+    }
+
+    #[test]
+    fn stage4209_file_button_labels_fit_with_horizontal_padding() -> anyhow::Result<()> {
+        let ctx = egui::Context::default();
+        let app = AppWindow::new()?;
+        let _view = View::new(AppWindow(app.0.clone()), &ctx);
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(800., 600.))),
+                ..Default::default()
+            },
+            |ui| {
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                for (label, width) in [
+                    ("+ 파일 추가", MULTI_FILE_BUTTON_WIDTH),
+                    ("+ 폴더 추가", MULTI_FILE_BUTTON_WIDTH),
+                    ("- 선택 삭제", MULTI_FILE_BUTTON_WIDTH),
+                    ("- 모두 삭제", MULTI_FILE_BUTTON_WIDTH),
+                    ("파일 찾기", SINGLE_FILE_BUTTON_WIDTH),
+                    ("로그 복사", 84.),
+                    ("로그 지우기", 92.),
+                ] {
+                    let galley =
+                        ui.painter()
+                            .layout_no_wrap(label.to_owned(), font.clone(), FOREGROUND);
+                    assert!(
+                        galley.size().x + 16. <= width,
+                        "{label}: {} > {width}",
+                        galley.size().x + 16.
+                    );
+                }
+            },
+        );
+        output.textures_delta.clear();
+        Ok(())
+    }
+
+    #[test]
+    fn stage4206_log_buttons_and_close_have_bounded_hit_targets() -> anyhow::Result<()> {
+        let ctx = egui::Context::default();
+        let app = AppWindow::new()?;
+        let _view = View::new(AppWindow(app.0.clone()), &ctx);
+        let count = Cell::new(0);
+        let button_rect = rect(pos2(0., 0.), 20., 20., 84., 20.);
+        let title_rect = rect(pos2(0., 0.), 40., 60., 400., 32.);
+        let press = |events: Vec<Event>| {
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(800., 600.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let b = button_in_rect(ui, button_rect, "test-log", "로그 복사");
+                    assert!(
+                        button_rect.expand(0.1).contains_rect(b.rect),
+                        "{:?}",
+                        b.rect
+                    );
+                    if b.clicked() {
+                        count.set(count.get() + 1);
+                    }
+                    let mut dialog = child(ui, title_rect, "test-dialog");
+                    if dialog_title(&mut dialog, "NSRP 정보") {
+                        count.set(count.get() + 10);
+                    }
+                },
+            );
+            output.textures_delta.clear();
+        };
+        press(vec![]);
+        for (pos, expected) in [
+            (button_rect.center(), 1),
+            (dialog_close_rect(title_rect).center(), 11),
+        ] {
+            press(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                press(vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+            assert_eq!(count.get(), expected);
+        }
+        assert!(!app.0.hidden.get());
+        Ok(())
+    }
+
     #[test]
     fn egui_render_and_pointer_regression_matrix() -> anyhow::Result<()> {
         let app = AppWindow::new()?;

@@ -287,7 +287,7 @@ fn read_cnmt_payload_region<R: Read + Seek>(
     let mut candidates = pfs
         .entries
         .iter()
-        .filter(|entry| entry.name.to_ascii_lowercase().ends_with(".cnmt"));
+        .filter(|entry| crate::formats::name::ends_with_ascii_case(entry.name.as_ref(), ".cnmt"));
     let Some(entry) = candidates.next() else {
         return Ok(None);
     };
@@ -673,6 +673,16 @@ pub(crate) fn validate_partitionfs_extents(
     )
 }
 
+fn partitionfs_data_capacity(block: usize, data_len: u64) -> usize {
+    const DATA_WINDOW: usize = 1024 * 1024;
+    if block > DATA_WINDOW {
+        data_len.min(DATA_WINDOW as u64) as usize
+    } else {
+        let blocks = data_len.div_ceil(block as u64);
+        ((DATA_WINDOW / block) as u64).min(blocks) as usize * block
+    }
+}
+
 pub(crate) fn verify_partitionfs_hashes<R: Read + Seek>(
     reader: &mut R,
     fs: &[u8],
@@ -717,11 +727,7 @@ pub(crate) fn verify_partitionfs_hashes<R: Read + Seek>(
     let blocks = data_len.div_ceil(block as u64);
     let mut hashes = vec![0u8; HASH_WINDOW.min(hash_len as usize)];
     const DATA_WINDOW: usize = 1024 * 1024;
-    let capacity = if block > DATA_WINDOW {
-        DATA_WINDOW
-    } else {
-        ((DATA_WINDOW / block) as u64).min(blocks) as usize * block
-    };
+    let capacity = partitionfs_data_capacity(block, data_len);
     let mut data = vec![0u8; capacity];
     let mut master = Sha256::new();
     let mut index = 0u64;
@@ -1027,6 +1033,37 @@ mod tests {
             "STAGE704 hash_table_bytes={} max_read={} corruption_rejected=4",
             table.len(),
             reader.max_read
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage4208_small_metadata_with_large_hash_block_uses_payload_sized_scratch() -> Result<()> {
+        for block in [2 * 1024 * 1024usize, 8 * 1024 * 1024, 64 * 1024 * 1024] {
+            for size in [16usize, 127, 4096, 128 * 1024] {
+                assert_eq!(partitionfs_data_capacity(block, size as u64), size);
+                let data = (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+                let table = Sha256::digest(&data);
+                let mut fs = [0u8; 0x200];
+                fs[8..40].copy_from_slice(&Sha256::digest(table));
+                fs[0x28..0x2c].copy_from_slice(&(block as u32).to_le_bytes());
+                fs[0x38..0x40].copy_from_slice(&32u64.to_le_bytes());
+                fs[0x40..0x48].copy_from_slice(&32u64.to_le_bytes());
+                fs[0x48..0x50].copy_from_slice(&(size as u64).to_le_bytes());
+                let mut raw = table.to_vec();
+                raw.extend_from_slice(&data);
+                verify_partitionfs_hashes(&mut Cursor::new(&raw), &fs, raw.len() as u64, None)?;
+                raw[32] ^= 1;
+                assert!(crate::integrity::is_mismatch(
+                    &verify_partitionfs_hashes(&mut Cursor::new(&raw), &fs, raw.len() as u64, None)
+                        .unwrap_err()
+                ));
+            }
+        }
+        assert_eq!(partitionfs_data_capacity(64, 16), 64);
+        assert_eq!(
+            partitionfs_data_capacity(2 * 1024 * 1024, 4 * 1024 * 1024),
+            1024 * 1024
         );
         Ok(())
     }

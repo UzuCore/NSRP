@@ -34,15 +34,15 @@ const MAX_CNMT_PAYLOAD: u64 = 16 * 1024 * 1024;
 pub(crate) mod compressed_tests;
 
 pub(crate) fn is_cnmt_container_entry(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.ends_with(".cnmt.nca") || name.ends_with(".cnmt.ncz")
+    crate::formats::name::ends_with_ascii_case(name, ".cnmt.nca")
+        || crate::formats::name::ends_with_ascii_case(name, ".cnmt.ncz")
 }
 
 /// The exposed CNMT NCA name is always the decompressed .nca name, even
 /// when the archive contains a compressed ".cnmt.ncz" entry.
 fn canonical_cnmt_nca_name(name: &str) -> Result<String> {
     ensure!(is_cnmt_container_entry(name), "Not a CNMT NCA/NCZ: {name}");
-    if name.to_ascii_lowercase().ends_with(".ncz") {
+    if crate::formats::name::ends_with_ascii_case(name, ".ncz") {
         Ok(format!("{}.nca", &name[..name.len() - 4]))
     } else {
         Ok(name.to_owned())
@@ -69,7 +69,7 @@ pub(crate) fn read_cnmt_from_container_entry(
         "CNMT entry is outside the package bounds: {}",
         entry.name
     );
-    let raw = if entry.name.to_ascii_lowercase().ends_with(".ncz") {
+    let raw = if crate::formats::name::ends_with_ascii_case(entry.name.as_ref(), ".ncz") {
         let mut source = crate::atomic_file::open_stable_input(container)?;
         let stamp = crate::atomic_file::SourceStamp::capture(&source)?;
         ensure!(
@@ -283,10 +283,11 @@ pub fn select_entries_for_cnmts(
     let mut names = HashSet::new();
     let mut title_prefixes = HashSet::new();
     for cnmt in cnmts {
-        names.insert(cnmt.cnmt_nca_name.to_ascii_lowercase());
-        if let Some(stem) = cnmt.cnmt_nca_name.to_ascii_lowercase().strip_suffix(".nca") {
+        let canonical = cnmt.cnmt_nca_name.to_ascii_lowercase();
+        if let Some(stem) = canonical.strip_suffix(".nca") {
             names.insert(format!("{stem}.ncz"));
         }
+        names.insert(canonical);
         title_prefixes.insert(cnmt.title_id.to_ascii_lowercase());
         for content in &cnmt.contents {
             let stem = content.nca_id.to_ascii_lowercase();
@@ -297,8 +298,8 @@ pub fn select_entries_for_cnmts(
     entries
         .iter()
         .filter(|entry| {
-            let lower = entry.name.to_ascii_lowercase();
-            names.contains(&lower)
+            let lower = crate::formats::name::ascii_lowercase_cow(&entry.name);
+            names.contains(lower.as_ref())
                 || ((lower.ends_with(".tik") || lower.ends_with(".cert"))
                     && title_prefixes
                         .iter()
@@ -493,7 +494,8 @@ pub fn extract_and_parse_cnmts(
         // missing key, invalid header or I/O failure. NCZ may still benefit
         // from its bounded disk-backed reconstruction.
         if !cfg!(feature = "legacy-hactoolnet")
-            && (!entry.name.to_ascii_lowercase().ends_with(".ncz") || native_keys.is_err())
+            && (!crate::formats::name::ends_with_ascii_case(entry.name.as_ref(), ".ncz")
+                || native_keys.is_err())
         {
             return Err(
                 native_error.context(format!("Native metadata read failed: {}", entry.name))
@@ -557,7 +559,8 @@ pub(crate) fn extract_and_parse_cnmts_best_effort(
             Err(error) => anyhow::anyhow!("Native metadata keys unavailable: {error:#}"),
         };
         if !cfg!(feature = "legacy-hactoolnet")
-            && (!entry.name.to_ascii_lowercase().ends_with(".ncz") || native_keys.is_err())
+            && (!crate::formats::name::ends_with_ascii_case(entry.name.as_ref(), ".ncz")
+                || native_keys.is_err())
         {
             ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
             report_failure(
@@ -597,7 +600,7 @@ fn extract_metadata_nca(
     output: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    if entry.name.to_ascii_lowercase().ends_with(".ncz") {
+    if crate::formats::name::ends_with_ascii_case(entry.name.as_ref(), ".ncz") {
         let mut source = crate::atomic_file::open_stable_input(container)?;
         let stamp = crate::atomic_file::SourceStamp::capture(&source)?;
         ensure!(

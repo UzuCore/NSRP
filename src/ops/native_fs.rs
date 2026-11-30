@@ -1150,8 +1150,8 @@ pub fn unpack_patched_manual_from_package(
     let mut matched_tree: Option<(tempfile::TempDir, NativeFsStats)> = None;
     let mut mixed_candidates = 0usize;
     for entry in entries.iter().filter(|entry| {
-        let name = entry.name.to_ascii_lowercase();
-        (name.ends_with(".nca") || name.ends_with(".ncz"))
+        (crate::formats::name::ends_with_ascii_case(&entry.name, ".nca")
+            || crate::formats::name::ends_with_ascii_case(&entry.name, ".ncz"))
             && (NCA_XTS_HEADER_SIZE as u64..=MAX_MANUAL_COMPRESSED_ENTRY).contains(&entry.size)
     }) {
         ensure_not_cancelled(cancel)?;
@@ -1175,7 +1175,7 @@ pub fn unpack_patched_manual_from_package(
             continue;
         }
         let base_section = &info.sections[0];
-        let compressed = entry.name.to_ascii_lowercase().ends_with(".ncz");
+        let compressed = crate::formats::name::ends_with_ascii_case(entry.name.as_ref(), ".ncz");
         let declared_size = u64::from_le_bytes(info.decrypted_header[0x208..0x210].try_into()?);
         let base_fs = &info.decrypted_header
             [0x400 + base_section.index * 0x200..0x600 + base_section.index * 0x200];
