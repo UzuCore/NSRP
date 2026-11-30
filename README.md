@@ -55,6 +55,8 @@ NSRP/
 
 일반 Program/Control 추출, CNMT 검사·편집, XCI 스트리밍 생성은 Rust 네이티브 경로를 우선 사용합니다. hactool과 hacbuild는 실행 및 내장 입력에서 제거했습니다. 기본 빌드는 외부 ROM 처리 실행 파일을 사용하지 않으며 특수 NCA 구조에 대한 hactoolnet은 명시적 호환 빌드에서만 사용할 수 있습니다. XCI는 Rust 네이티브 생성기를 사용하고, 명시적 역사적 INI 호환 옵션은 Windows 프로필 API로 처리합니다. 검증 범위 밖의 레이아웃은 기존 출력을 보존한 채 거부합니다. Program/Control NCA 재패키징은 기존 GPL 패커 없이 처리합니다. 각 구성 요소의 라이선스는 [외부 라이선스 고지](THIRD_PARTY_NOTICES.md)를 참고하세요.
 
+구형 NCA0의 일반 키 영역 및 본문 XTS, 평문 NCA0/NCA2/NCA3의 인증된 PartitionFS·RomFS와 압축 저장소는 읽기 전용으로 처리합니다. 원래 헤더의 암호화 표시를 유지하는 평문 아카이브도 복호화를 중복 수행하지 않습니다. 베타 고정 키·RSA-OAEP 키 영역 및 아직 검증되지 않은 결합 저장소는 이 호환 범위에 포함하지 않습니다.
+
 ## 소스에서 빌드
 
 **Windows** 환경에서 Rust/Cargo와 PowerShell이 필요합니다. 소스 루트에서 실행하면 됩니다.

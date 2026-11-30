@@ -1,6 +1,7 @@
 use crate::{
     crypto::{
         aes_ecb_decrypt_block, aes_ecb_encrypt_block, nca_ctr_xcrypt_range, nca_xts_transform,
+        nca_xts_transform_range,
     },
     formats::{
         bktr::{aes_ctr_ex_counter, collect_from_reader},
@@ -113,19 +114,26 @@ fn decode_header_bytes(encrypted_header: &[u8], keys: &KeySet) -> Result<Vec<u8>
 /// has a matching nonzero digest and the declared extents are bounded.
 pub(crate) fn read_extraction_header(data: &[u8], keys: &KeySet) -> Result<NcaInfo> {
     if data.get(0x200..0x204) != Some(b"NCA3") {
-        let mut header = decode_header_bytes(data, keys)?;
-        // NCA2 stores each FS header as an independent XTS sector with
-        // its own sector-zero tweak. NCA3 uses continuous sector numbers.
-        // Only the read-only entry point admits this historical layout;
-        // no normalization or archive writer behavior changes.
-        if &header[0x200..0x204] == b"NCA2" {
-            let header_key = keys
-                .prod_key("header_key")
-                .context("header_key unavailable")?;
-            for at in (0x400..NCA_XTS_HEADER_SIZE).step_by(0x200) {
-                header[at..at + 0x200].copy_from_slice(&data[at..at + 0x200]);
-                nca_xts_transform(&mut header[at..at + 0x200], header_key, false)?;
+        ensure!(data.len() >= NCA_XTS_HEADER_SIZE, "NCA header is too short");
+        let header_key = keys
+            .prod_key("header_key")
+            .context("header_key unavailable")?;
+        let mut header = data[..NCA_XTS_HEADER_SIZE].to_vec();
+        // LibHac NcaHeader.DecryptHeader: decrypt the common header
+        // once, then select the correct FS-header tweak rule. NCA0
+        // stores these descriptors inside its separately encrypted body.
+        nca_xts_transform(&mut header[..0x400], header_key, false)?;
+        match &header[0x200..0x204] {
+            b"NCA2" => {
+                for sector in header[0x400..].as_chunks_mut::<0x200>().0 {
+                    nca_xts_transform(sector, header_key, false)?;
+                }
             }
+            b"NCA0" => header[0x400..].fill(0),
+            b"NCA1" | b"NCA3" => {
+                nca_xts_transform_range(&mut header[0x400..], header_key, 0x400, false)?
+            }
+            _ => bail!("NCA magic mismatch"),
         }
         let info = parse_decrypted_header(header, true)?;
         validate_extraction_fs_hashes(&info)?;
@@ -187,7 +195,11 @@ pub(crate) fn validate_extraction_fs_hashes(info: &NcaInfo) -> Result<()> {
     Ok(())
 }
 
-fn parse_decrypted_header(header: Vec<u8>, read_only_sparse: bool) -> Result<NcaInfo> {
+pub(crate) fn parse_decrypted_header(header: Vec<u8>, read_only_sparse: bool) -> Result<NcaInfo> {
+    ensure!(
+        header.len() == NCA_XTS_HEADER_SIZE,
+        "NCA header view has invalid size"
+    );
     let content_type = header[0x205];
     let key_area_index = header[0x207];
     let key_generation = header[0x206].max(header[0x220]);

@@ -9,16 +9,15 @@ use crate::{
     formats::{
         nca::{
             NCA_XTS_HEADER_SIZE, NcaInfo, NcaSection, derive_section_key,
-            derive_xts_section_key_for_read, read_extraction_header,
+            derive_xts_section_key_for_read,
         },
         pfs0::Pfs0Index,
     },
     keys::KeySet,
     ops::{
         native_compressed::CompressedBktrReader,
-        native_sparse::{
-            SparseMap, header_after_sparse, supports_sparse, validate_region_for_read,
-        },
+        native_legacy::{StandaloneStorage, read_standalone_info},
+        native_sparse::{SparseMap, header_after_sparse, supports_sparse},
     },
 };
 use aes::{Aes128, cipher::KeyInit};
@@ -117,8 +116,7 @@ pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
     file.seek(SeekFrom::Start(nca_offset))?;
     let mut header = [0u8; NCA_XTS_HEADER_SIZE];
     file.read_exact(&mut header)?;
-    let info = read_extraction_header(&header, keys)?;
-    validate_region_for_read(&info, nca_size)?;
+    let (info, storage) = read_standalone_info(file, nca_offset, nca_size, &header, keys, cancel)?;
     let mut found = None;
     let mut authenticated_partitions = 0usize;
     let mut unqualified_partition = false;
@@ -155,37 +153,24 @@ pub(crate) fn read_cnmt_from_nca_reader<R: Read + Seek>(
             continue;
         }
         let authenticated = partitionfs_integrity_required(fs, header_hash)?;
-        let mut plaintext = if sparse {
-            SectionReader::new_sparse(
-                &mut *file, nca_offset, nca_size, section, &info, keys, cancel,
-            )?
-        } else {
-            match section.encryption_type {
-                1 => SectionReader::new(&mut *file, nca_offset, section, None),
-                3 => SectionReader::new(
-                    &mut *file,
-                    nca_offset,
-                    section,
-                    Some(derive_section_key(&info, keys)?),
-                ),
-                2 if supports_xts_partition(fs, section) => {
-                    SectionReader::new_verified_xts_partition(
-                        &mut *file, nca_offset, section, &info, keys, cancel,
-                    )?
-                }
-                _ => {
-                    unqualified_partition = true;
-                    unreadable_partition = true;
-                    continue;
-                }
-            }
-        };
+        if !storage.is_legacy()
+            && !sparse
+            && !matches!(section.encryption_type, 1 | 3)
+            && !supports_xts_partition(fs, section)
+        {
+            unqualified_partition = true;
+            unreadable_partition = true;
+            continue;
+        }
+        let mut plaintext = SectionReader::open_standalone(
+            &mut *file, nca_offset, nca_size, section, &info, keys, cancel, storage,
+        )?;
         if authenticated {
             authenticated_partitions += 1;
         } else {
             unqualified_partition = true;
         }
-        if authenticated && section.encryption_type != 2 {
+        if authenticated && (storage.is_legacy() || section.encryption_type != 2) {
             verify_partitionfs_hashes(&mut plaintext, fs, section.size, cancel)?;
         }
         if compressed {
@@ -325,6 +310,7 @@ pub(crate) struct SectionReader<'a, R: Read + Seek> {
     plain_prefix: u64,
     sparse: Option<Box<SparseMap>>,
     xts: Option<Box<XtsSectionState>>,
+    xts_body_origin: Option<u64>,
     position: u64,
 }
 
@@ -507,8 +493,75 @@ impl<'a, R: Read + Seek> SectionReader<'a, R> {
             plain_prefix: 0,
             sparse: None,
             xts: None,
+            xts_body_origin: None,
             position: 0,
         }
+    }
+
+    /// Resolve the qualified standalone storage stack exactly once for
+    /// CNMT, normal extraction, and Program companion selection.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_standalone(
+        file: &'a mut R,
+        nca_base: u64,
+        nca_size: u64,
+        section: &'a NcaSection,
+        info: &NcaInfo,
+        keys: &KeySet,
+        cancel: Option<&AtomicBool>,
+        storage: StandaloneStorage,
+    ) -> Result<Self> {
+        if storage.is_legacy() {
+            return Self::new_legacy(file, nca_base, section, storage);
+        }
+        let at = 0x400 + section.index * 0x200;
+        let fs = &info.decrypted_header[at..at + 0x200];
+        if supports_sparse(fs, section, info, nca_size) {
+            return Self::new_sparse(file, nca_base, nca_size, section, info, keys, cancel);
+        }
+        match section.encryption_type {
+            1 => Ok(Self::new(file, nca_base, section, None)),
+            3 => Ok(Self::new(
+                file,
+                nca_base,
+                section,
+                Some(derive_section_key(info, keys)?),
+            )),
+            2 if supports_xts_partition(fs, section) => {
+                Self::new_verified_xts_partition(file, nca_base, section, info, keys, cancel)
+            }
+            2 if supports_xts_romfs(fs, section) => {
+                Self::new_xts_romfs(file, nca_base, section, info, keys)
+            }
+            5 if skip_hash_romfs_prefix(fs, section).is_some() => {
+                Self::new_skip_hash_romfs(file, nca_base, section, info, keys)
+            }
+            _ => bail!("Unsupported standalone NCA encryption/storage layout"),
+        }
+    }
+
+    pub(crate) fn new_legacy(
+        file: &'a mut R,
+        nca_base: u64,
+        section: &'a NcaSection,
+        storage: StandaloneStorage,
+    ) -> Result<Self> {
+        let mut reader = Self::new(file, nca_base, section, None);
+        match storage {
+            StandaloneStorage::Plain => {}
+            StandaloneStorage::Nca0BodyXts(key) => {
+                ensure!(
+                    section.offset >= 0x400 && section.offset.is_multiple_of(0x200),
+                    "NCA0 XTS extent invalid"
+                );
+                reader.xts = Some(Box::new(XtsSectionState::new(&key)?));
+                reader.xts_body_origin = Some(0x400);
+            }
+            StandaloneStorage::Native => {
+                bail!("Native storage must use its declared crypto reader")
+            }
+        }
+        Ok(reader)
     }
 
     pub(crate) fn new_sparse(
@@ -819,11 +872,18 @@ impl<R: Read + Seek> Read for SectionReader<'_, R> {
         }
         let count = (self.section.size - self.position).min(buf.len() as u64) as usize;
         if let Some(xts) = self.xts.as_mut() {
+            let origin = self.xts_body_origin.unwrap_or(self.section.offset);
             let base = self
                 .nca_base
-                .checked_add(self.section.offset)
+                .checked_add(origin)
                 .ok_or_else(|| std::io::Error::other("XTS section offset overflow"))?;
-            xts.read_at(self.file, base, self.position, &mut buf[..count])?;
+            let position = self
+                .section
+                .offset
+                .checked_sub(origin)
+                .and_then(|o| o.checked_add(self.position))
+                .ok_or_else(|| std::io::Error::other("XTS relative offset overflow"))?;
+            xts.read_at(self.file, base, position, &mut buf[..count])?;
             self.position += count as u64;
             return Ok(count);
         }

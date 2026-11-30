@@ -1,0 +1,659 @@
+//! Read-only compatibility adapter for LibHac's historical NCA storage rules.
+//! Reference: LibHac fefa38ff, Tools/FsSystem/NcaUtils/Nca.cs and NcaHeader.cs (MIT).
+//! Keep the authenticated on-disk FS descriptors unchanged. The NCA0 logical
+//! section view deliberately never enters the general writer or BKTR planner.
+
+use crate::{
+    crypto::aes_ecb_decrypt_block,
+    formats::nca::{NCA_XTS_HEADER_SIZE, NcaInfo, parse_decrypted_header, read_extraction_header},
+    keys::KeySet,
+    ops::{
+        native_compressed::validate_standalone_compressed_layout,
+        native_meta::{XtsSectionState, partitionfs_integrity_required},
+        native_sparse::validate_region_for_read,
+    },
+};
+use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{Read, Seek, SeekFrom},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum StandaloneStorage {
+    Native,
+    Plain,
+    Nca0BodyXts([u8; 32]),
+}
+impl StandaloneStorage {
+    pub(crate) fn is_legacy(self) -> bool {
+        !matches!(self, Self::Native)
+    }
+}
+
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    ensure!(
+        !cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
+        "operation cancelled"
+    );
+    Ok(())
+}
+
+fn declared_extents(info: &NcaInfo, size: u64, min_offset: u64) -> Result<()> {
+    let h = &info.decrypted_header;
+    let declared = u64::from_le_bytes(h[0x208..0x210].try_into()?);
+    let mut extents = info
+        .sections
+        .iter()
+        .map(|s| (s.offset, s.offset + s.size))
+        .collect::<Vec<_>>();
+    extents.sort_unstable();
+    crate::integrity::require_match(
+        h[0x204] <= 1
+            && h[0x205] <= 5
+            && !extents.is_empty()
+            && declared >= min_offset
+            && declared <= size
+            && extents.first().is_some_and(|r| r.0 >= min_offset)
+            && extents.last().is_some_and(|r| r.1 <= declared)
+            && extents.windows(2).all(|w| w[0].1 <= w[1].0),
+        "Legacy NCA extent or content type invalid",
+    )?;
+    Ok(())
+}
+
+fn ordinary_extensions(fs: &[u8]) -> bool {
+    fs[5] == 0
+        && fs[0x100..0x140].iter().all(|&b| b == 0)
+        && fs[0x148..0x178].iter().all(|&b| b == 0)
+        && fs[0x1a0..0x200].iter().all(|&b| b == 0)
+}
+fn require_ordinary_authenticated_fs(fs: &[u8], digest: &[u8], size: u64) -> Result<()> {
+    ensure!(
+        digest.iter().any(|&b| b != 0),
+        "Legacy NCA has no qualified filesystem header digest"
+    );
+    crate::integrity::require_match(
+        digest == Sha256::digest(fs).as_slice(),
+        "Legacy NCA filesystem header digest mismatch",
+    )?;
+    ensure!(
+        u16::from_le_bytes(fs[..2].try_into()?) == 2
+            && matches!(fs[4], 1..=3)
+            && ordinary_extensions(fs),
+        "Unqualified legacy NCA storage layers"
+    );
+    if fs[0x178..0x1a0].iter().any(|&b| b != 0) {
+        validate_standalone_compressed_layout(fs, size)?;
+    }
+    match (fs[2], fs[3]) {
+        (1, 2) => ensure!(
+            partitionfs_integrity_required(fs, digest)?,
+            "Legacy PartitionFS must be authenticated"
+        ),
+        (0, 3) => ensure!(
+            &fs[8..12] == b"IVFC"
+                && fs[0x10..0x14] == 32u32.to_le_bytes()
+                && fs[0xc8..0xe8].iter().any(|&b| b != 0),
+            "Legacy RomFS must be authenticated"
+        ),
+        _ => bail!("Unsupported legacy NCA filesystem/hash pair"),
+    }
+    Ok(())
+}
+
+fn nca0_body_key(info: &NcaInfo, keys: &KeySet) -> Result<[u8; 32]> {
+    let h = &info.decrypted_header;
+    ensure!(
+        info.rights_id.iter().all(|&b| b == 0) && info.key_area_index <= 2,
+        "Unsupported NCA0 key-area layout"
+    );
+    // Original NcaHeader.DetectNcaVersion: the RSA-OAEP variant uses the
+    // tail of the key area. Do not guess a key or retry another transform.
+    ensure!(
+        h[0x380..0x390].iter().all(|&b| b == 0),
+        "NCA0 RSA-OAEP key area is not qualified"
+    );
+    const FIXED_BODY_KEY_HASH: [u8; 32] = [
+        0x9a, 0xbb, 0xd2, 0x11, 0x86, 0x00, 0x21, 0x9d, 0x7a, 0xdc, 0x5b, 0x43, 0x95, 0xf8, 0x4e,
+        0xfd, 0xff, 0x6b, 0x25, 0xef, 0x9f, 0x96, 0x85, 0x28, 0x18, 0x9e, 0x76, 0xb0, 0x92, 0xf0,
+        0x6a, 0xcb,
+    ];
+    // The beta fixed-key variant has no independent fixture yet.
+    ensure!(
+        Sha256::digest(&h[0x300..0x320]).as_slice() != FIXED_BODY_KEY_HASH,
+        "NCA0 fixed-key variant is not qualified"
+    );
+    let kind = ["application", "ocean", "system"][usize::from(info.key_area_index)];
+    let name = format!("key_area_key_{kind}_{:02x}", info.key_generation.max(1) - 1);
+    let kek = keys.prod_key(&name).context("NCA0 key-area key missing")?;
+    ensure!(kek.len() == 16, "Invalid NCA0 key-area key length");
+    let mut key = [0u8; 32];
+    for i in 0..2 {
+        let slot = &h[0x300 + i * 16..0x310 + i * 16];
+        ensure!(slot.iter().any(|&b| b != 0), "NCA0 XTS key slot empty");
+        key[i * 16..(i + 1) * 16].copy_from_slice(&aes_ecb_decrypt_block(slot, kek)?);
+    }
+    ensure!(key[..16] != key[16..], "NCA0 XTS key halves must differ");
+    Ok(key)
+}
+
+/// Read only an already bounded source region. Clear NCA2 and ordinary
+/// clear NCA3 data retain their original crypto flags but are NOT decrypted
+/// a second time (LibHac OpenRawStorage). NCA0 body XTS starts at 0x400,
+/// not at the section; IVFC offsets start after its local FS header.
+pub(crate) fn read_standalone_info<R: Read + Seek>(
+    file: &mut R,
+    base: u64,
+    size: u64,
+    header: &[u8; NCA_XTS_HEADER_SIZE],
+    keys: &KeySet,
+    cancel: Option<&AtomicBool>,
+) -> Result<(NcaInfo, StandaloneStorage)> {
+    check_cancel(cancel)?;
+    let clear_magic = &header[0x200..0x204];
+    let clear = matches!(clear_magic, b"NCA0" | b"NCA2" | b"NCA3");
+    let mut info = if matches!(clear_magic, b"NCA0" | b"NCA2") {
+        parse_decrypted_header(header.to_vec(), true)?
+    } else {
+        read_extraction_header(header, keys)?
+    };
+    let magic = &info.decrypted_header[0x200..0x204];
+    if magic == b"NCA0" {
+        declared_extents(&info, size, 0x400)?;
+        let storage = if clear {
+            StandaloneStorage::Plain
+        } else {
+            StandaloneStorage::Nca0BodyXts(nca0_body_key(&info, keys)?)
+        };
+        let mut xts = match storage {
+            StandaloneStorage::Nca0BodyXts(key) => Some(XtsSectionState::new(&key)?),
+            _ => None,
+        };
+        for section in &mut info.sections {
+            check_cancel(cancel)?;
+            ensure!(
+                section.size >= 0x400 && section.offset.is_multiple_of(0x200),
+                "Truncated NCA0 section"
+            );
+            let mut fs = [0u8; 0x200];
+            if let Some(state) = xts.as_mut() {
+                state.read_at(
+                    file,
+                    base.checked_add(0x400)
+                        .context("NCA0 body offset overflow")?,
+                    section.offset - 0x400,
+                    &mut fs,
+                )?;
+            } else {
+                file.seek(SeekFrom::Start(
+                    base.checked_add(section.offset)
+                        .context("NCA0 section offset overflow")?,
+                ))?;
+                file.read_exact(&mut fs)?;
+            }
+            let hash_at = 0x280 + section.index * 32;
+            require_ordinary_authenticated_fs(
+                &fs,
+                &info.decrypted_header[hash_at..hash_at + 32],
+                if fs[2] == 0 {
+                    section.size - 0x200
+                } else {
+                    section.size
+                },
+            )?;
+            let at = 0x400 + section.index * 0x200;
+            info.decrypted_header[at..at + 0x200].copy_from_slice(&fs);
+            section.encryption_type = fs[4];
+            if fs[2] == 0 {
+                section.offset += 0x200;
+                section.size -= 0x200;
+            } else {
+                // PartitionFS verification starts at the raw section. Its
+                // declared hash/data extents cannot include the FS header.
+                ensure!(
+                    u64::from_le_bytes(fs[0x30..0x38].try_into()?) >= 0x200
+                        && u64::from_le_bytes(fs[0x40..0x48].try_into()?) >= 0x200,
+                    "NCA0 PartitionFS aliases its filesystem header"
+                );
+            }
+        }
+        return Ok((info, storage));
+    }
+    // Old normal NCA3 clear descriptors with encryption None keep their
+    // existing behavior. This adapter covers authentic clear CTR/XTS data,
+    // and does not reinterpret sparse/indirect or hybrid encrypted bodies.
+    if clear
+        && (magic == b"NCA2"
+            || (magic == b"NCA3"
+                && info
+                    .sections
+                    .iter()
+                    .any(|s| matches!(s.encryption_type, 2 | 3))
+                && info.sections.iter().all(|s| {
+                    ordinary_extensions(
+                        &info.decrypted_header[0x400 + s.index * 0x200..0x600 + s.index * 0x200],
+                    )
+                })))
+    {
+        declared_extents(&info, size, NCA_XTS_HEADER_SIZE as u64)?;
+        for s in &info.sections {
+            let at = 0x400 + s.index * 0x200;
+            let hash = 0x280 + s.index * 32;
+            require_ordinary_authenticated_fs(
+                &info.decrypted_header[at..at + 0x200],
+                &info.decrypted_header[hash..hash + 32],
+                s.size,
+            )?;
+        }
+        return Ok((info, StandaloneStorage::Plain));
+    }
+    validate_region_for_read(&info, size)?;
+    Ok((info, StandaloneStorage::Native))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        crypto::{aes_ecb_encrypt_block, nca_xts_transform},
+        formats::pfs0::build_from_paths,
+        ops::{
+            native_fs::{unpack_nca_region, unpack_nca_selected},
+            native_meta::{read_cnmt_from_nca_bytes, read_cnmt_from_nca_reader},
+        },
+    };
+    use std::{fs, io::Cursor, path::Path};
+
+    fn put32(b: &mut [u8], at: usize, v: u32) {
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put64(b: &mut [u8], at: usize, v: u64) {
+        b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// Deterministic small archive generator, using only artificial keys.
+    /// Keep the independent LibHac fixture test below as the parity oracle.
+    fn sample(version: u8, enc: u8, encrypted: bool) -> Result<(Vec<u8>, KeySet, Vec<u8>)> {
+        let q = tempfile::tempdir()?;
+        let expected = vec![0x19; 0x70];
+        let cnmt = q.path().join("fixture.cnmt");
+        fs::write(&cnmt, &expected)?;
+        let pfs = q.path().join("pfs.bin");
+        build_from_paths(&[("fixture.cnmt".into(), cnmt)], &pfs)?;
+        let pfs = fs::read(pfs)?;
+        let table: Vec<u8> = pfs
+            .chunks(64)
+            .flat_map(|x| Sha256::digest(x).to_vec())
+            .collect();
+        let local = version == 0;
+        let hash_offset = if local { 0x200 } else { 0 };
+        let pfs_offset = hash_offset + 0x200;
+        let section_size = (pfs_offset + pfs.len()).div_ceil(0x200) * 0x200;
+        let start = if local { 0x800 } else { 0x4000 };
+        let total = (start + section_size).max(NCA_XTS_HEADER_SIZE);
+        let mut raw = vec![0u8; total];
+        raw[0x200..0x204].copy_from_slice(&[b'N', b'C', b'A', b'0' + version]);
+        raw[0x205] = 1;
+        put64(&mut raw, 0x208, total as u64);
+        put32(&mut raw, 0x240, (start / 512) as u32);
+        put32(&mut raw, 0x244, ((start + section_size) / 512) as u32);
+        let mut fs_header = [0u8; 512];
+        fs_header[..6].copy_from_slice(&[2, 0, 1, 2, enc, 0]);
+        fs_header[8..40].copy_from_slice(&Sha256::digest(&table));
+        put32(&mut fs_header, 0x28, 64);
+        put32(&mut fs_header, 0x2c, 2);
+        put64(&mut fs_header, 0x30, hash_offset as u64);
+        put64(&mut fs_header, 0x38, table.len() as u64);
+        put64(&mut fs_header, 0x40, pfs_offset as u64);
+        put64(&mut fs_header, 0x48, pfs.len() as u64);
+        raw[0x280..0x2a0].copy_from_slice(&Sha256::digest(fs_header));
+        let at = if local { start } else { 0x400 };
+        raw[at..at + 512].copy_from_slice(&fs_header);
+        raw[start + hash_offset..start + hash_offset + table.len()].copy_from_slice(&table);
+        raw[start + pfs_offset..start + pfs_offset + pfs.len()].copy_from_slice(&pfs);
+        let mut keys = KeySet::default();
+        if encrypted {
+            assert!(local);
+            let header_key: Vec<u8> = (1..33).collect();
+            let kek = [0x31; 16];
+            let body_key: Vec<u8> = (65..97).collect();
+            for i in 0..2 {
+                raw[0x300 + i * 16..0x310 + i * 16].copy_from_slice(&aes_ecb_encrypt_block(
+                    &body_key[i * 16..(i + 1) * 16],
+                    &kek,
+                )?);
+            }
+            nca_xts_transform(&mut raw[..0x400], &header_key, true)?;
+            nca_xts_transform(&mut raw[0x400..], &body_key, true)?;
+            keys.prod.insert("header_key".into(), header_key);
+            keys.prod
+                .insert("key_area_key_application_00".into(), kek.to_vec());
+        }
+        Ok((raw, keys, expected))
+    }
+
+    #[test]
+    fn stage4211_clear_nca2_nca3_never_decrypt_plaintext_twice() -> Result<()> {
+        for version in [2, 3] {
+            for enc in [1, 2, 3] {
+                let (raw, keys, expected) = sample(version, enc, false)?;
+                assert_eq!(read_cnmt_from_nca_bytes(&raw, &keys)?, expected);
+                // Container-relative position must not change the logical
+                // crypto origin or permit reads outside the bounded NCA.
+                let mut package = vec![0xA5; 0x2000];
+                package.extend_from_slice(&raw);
+                let total = package.len() as u64;
+                assert_eq!(
+                    read_cnmt_from_nca_reader(
+                        &mut Cursor::new(&package),
+                        total,
+                        0x2000,
+                        raw.len() as u64,
+                        &keys,
+                        None
+                    )?,
+                    expected
+                );
+                let mut corrupt = raw.clone();
+                corrupt[0x4200 + 17] ^= 1;
+                assert!(crate::integrity::is_mismatch(
+                    &read_cnmt_from_nca_bytes(&corrupt, &keys).unwrap_err()
+                ));
+                let mut bad_header = raw.clone();
+                bad_header[0x405] ^= 1;
+                assert!(crate::integrity::is_mismatch(
+                    &read_cnmt_from_nca_bytes(&bad_header, &keys).unwrap_err()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage4212_nca0_body_xts_nonzero_origin_and_corruption() -> Result<()> {
+        for encrypted in [false, true] {
+            let (raw, keys, expected) = sample(0, 2, encrypted)?;
+            assert_eq!(read_cnmt_from_nca_bytes(&raw, &keys)?, expected);
+            let q = tempfile::tempdir()?;
+            let mut embedded = vec![0x44; 0x600];
+            embedded.extend_from_slice(&raw);
+            let path = q.path().join("embedded.bin");
+            fs::write(&path, &embedded)?;
+            let cancel = AtomicBool::new(false);
+            let out = q.path().join("out");
+            let stat = unpack_nca_region(&path, 0x600, raw.len() as u64, &out, &keys, &cancel)?;
+            assert_eq!(stat.pfs0_files, 1);
+            assert_eq!(fs::read(out.join("section0/fixture.cnmt"))?, expected);
+            assert_eq!(fs::read(&path)?, embedded);
+            let mut corrupt = raw.clone();
+            corrupt[0xc00 + 17] ^= 1;
+            assert!(crate::integrity::is_mismatch(
+                &read_cnmt_from_nca_bytes(&corrupt, &keys).unwrap_err()
+            ));
+            let mut bad_header = raw.clone();
+            bad_header[0x800 + 17] ^= 1;
+            assert!(crate::integrity::is_mismatch(
+                &read_cnmt_from_nca_bytes(&bad_header, &keys).unwrap_err()
+            ));
+            cancel.store(true, Ordering::Relaxed);
+            assert!(
+                unpack_nca_region(
+                    &path,
+                    0x600,
+                    raw.len() as u64,
+                    &q.path().join("cancelled"),
+                    &keys,
+                    &cancel
+                )
+                .is_err()
+            );
+            assert!(!q.path().join("cancelled").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage4213_legacy_extent_overlap_and_wrong_key_rejected() -> Result<()> {
+        let (raw, _, _) = sample(0, 2, false)?;
+        let keys = KeySet::default();
+        let mut overlap = raw.clone();
+        let extent = overlap[0x240..0x248].to_vec();
+        overlap[0x250..0x258].copy_from_slice(&extent);
+        assert!(read_cnmt_from_nca_bytes(&overlap, &keys).is_err());
+        let mut aliased = raw.clone();
+        put32(&mut aliased, 0x240, 1);
+        assert!(read_cnmt_from_nca_bytes(&aliased, &keys).is_err());
+        let mut truncated = raw.clone();
+        truncated.pop();
+        assert!(read_cnmt_from_nca_bytes(&truncated, &keys).is_err());
+        let (encrypted, mut keys, _) = sample(0, 2, true)?;
+        keys.prod
+            .insert("key_area_key_application_00".into(), vec![0x77; 16]);
+        assert!(read_cnmt_from_nca_bytes(&encrypted, &keys).is_err());
+        Ok(())
+    }
+
+    fn hashes(root: &Path) -> Result<std::collections::BTreeMap<String, String>> {
+        let mut out = std::collections::BTreeMap::new();
+        for item in walkdir::WalkDir::new(root) {
+            let item = item?;
+            if item.file_type().is_file() {
+                let name = item
+                    .path()
+                    .strip_prefix(root)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(name, hex::encode(Sha256::digest(fs::read(item.path())?)));
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    #[ignore = "requires independent LibHac synthetic reference outputs"]
+    fn stage4214_libhac_legacy_native_reference_matrix() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage4211-libhac-native/fixtures");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(root.join("oracle_matrix.json"))?)?;
+        let temp = tempfile::tempdir()?;
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let no_keys = KeySet::default();
+        let cancel = AtomicBool::new(false);
+        let helper = temp.path().join("hactoolnet.exe");
+        fs::write(&helper, b"inert reference; never executable")?;
+        let mut count = 0;
+        let mut metadata_workflows = 0;
+        let mut control_workflows = 0;
+        for row in rows {
+            let case = row["case"].as_str().context("case missing")?;
+            assert_eq!(row["exit"], 0);
+            assert_eq!(row["exact"], true);
+            let folder = root.join(case);
+            let path = folder.join("input.nca");
+            let raw = fs::read(&path)?;
+            assert_eq!(
+                hex::encode(Sha256::digest(&raw)),
+                row["sha256"]
+                    .as_str()
+                    .context("missing oracle source hash")?
+            );
+            let use_keys = if case.starts_with("encrypted_") {
+                &keys
+            } else {
+                &no_keys
+            };
+            let out = temp.path().join(case);
+            let stat = unpack_nca_selected(&path, &out, use_keys, &cancel, true, true)?;
+            let name = if case.contains("meta") {
+                "section0"
+            } else {
+                "romfs"
+            };
+            let actual = hashes(&out.join(name))?;
+            let expected: std::collections::BTreeMap<String, String> =
+                serde_json::from_value(row["files"].clone())?;
+            assert_eq!(actual, expected, "{case}");
+            assert_eq!(stat.total(), expected.len());
+            if name == "section0" {
+                assert_eq!(
+                    read_cnmt_from_nca_bytes(&raw, use_keys)?,
+                    fs::read(folder.join("libhac/fixture.cnmt"))?
+                );
+            }
+            if name == "section0" {
+                let stage = temp.path().join(format!("{case}-meta-wrapper"));
+                let parsed = crate::ops::cnmt::parse_cnmt_nca_file(
+                    &path,
+                    "fixture.cnmt.nca",
+                    &stage,
+                    &helper,
+                    &root.join("synthetic.keys"),
+                    &cancel,
+                )?;
+                assert_eq!(parsed.raw, fs::read(folder.join("libhac/fixture.cnmt"))?);
+                assert!(
+                    !stage.exists(),
+                    "native CNMT must not create helper staging"
+                );
+                metadata_workflows += 1;
+            } else if expected.contains_key("control.nacp") {
+                let stage = temp.path().join(format!("{case}-control-wrapper"));
+                crate::ops::cnmt::extract_control_romfs(
+                    &path,
+                    &stage,
+                    &helper,
+                    &root.join("synthetic.keys"),
+                    &cancel,
+                )?;
+                assert_eq!(hashes(&stage)?, expected);
+                control_workflows += 1;
+            }
+            // Verify corruption is detected for every source family, not
+            // just when a parser happens to reject its magic.
+            let mut cursor = Cursor::new(&raw);
+            let h: &[u8; NCA_XTS_HEADER_SIZE] = raw[..NCA_XTS_HEADER_SIZE].try_into()?;
+            let (info, _) =
+                read_standalone_info(&mut cursor, 0, raw.len() as u64, h, use_keys, None)?;
+            let section = &info.sections[0];
+            let fs_header = &info.decrypted_header[0x400..0x600];
+            let data_at = if fs_header[2] == 1 {
+                u64::from_le_bytes(fs_header[0x40..0x48].try_into()?)
+            } else {
+                let n = u32::from_le_bytes(fs_header[0x14..0x18].try_into()?) as usize;
+                let at = 0x18 + (n - 2) * 0x18;
+                u64::from_le_bytes(fs_header[at..at + 8].try_into()?)
+            };
+            let mut damaged = raw.clone();
+            damaged[(section.offset + data_at + 17) as usize] ^= 1;
+            let bad = temp.path().join(format!("{case}-bad.nca"));
+            fs::write(&bad, &damaged)?;
+            let rejected = temp.path().join(format!("{case}-bad"));
+            let error =
+                unpack_nca_selected(&bad, &rejected, use_keys, &cancel, true, true).unwrap_err();
+            assert!(crate::integrity::is_mismatch(&error), "{case}: {error:#}");
+            assert!(!rejected.exists());
+            assert_eq!(fs::read(&path)?, raw);
+            count += expected.len();
+            println!(
+                "STAGE4214 {case} matched={} corruption_rejected=true",
+                expected.len()
+            );
+        }
+        assert_eq!(fs::read(&helper)?, b"inert reference; never executable");
+        println!(
+            "STAGE4214 total_files={count} metadata_wrappers={metadata_workflows} control_wrappers={control_workflows}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent LibHac multi-section Program references"]
+    fn stage4217_legacy_program_primary_companion_and_romfs_parity() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage4211-libhac-native/fixtures");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(root.join("program_matrix.json"))?)?;
+        assert_eq!(rows.len(), 4);
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let no_keys = KeySet::default();
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        for row in rows {
+            let case = row["case"].as_str().context("case missing")?;
+            assert_eq!(row["exit"], 0);
+            assert_eq!(row["exact"], true);
+            let path = root.join(case).join("input.nca");
+            let original = fs::read(&path)?;
+            assert_eq!(
+                hex::encode(Sha256::digest(&original)),
+                row["sha256"].as_str().context("hash missing")?
+            );
+            let use_keys = if case.starts_with("encrypted_") {
+                &keys
+            } else {
+                &no_keys
+            };
+            let generic = temp.path().join(format!("{case}-generic"));
+            let selected = temp.path().join(format!("{case}-selected"));
+            let expected: std::collections::BTreeMap<String, String> =
+                serde_json::from_value(row["files"].clone())?;
+            let stats = crate::ops::native_fs::unpack_nca(&path, &generic, use_keys, &cancel)?;
+            assert_eq!(stats.total(), expected.len());
+            let got = hashes(&generic)?;
+            let mapped = expected
+                .iter()
+                .map(|(name, hash)| (name.replacen("section1/", "romfs/", 1), hash.clone()))
+                .collect();
+            assert_eq!(got, mapped);
+            let stats = unpack_nca_selected(&path, &selected, use_keys, &cancel, true, true)?;
+            let wanted: std::collections::BTreeMap<_, _> = expected
+                .iter()
+                .filter_map(|(name, hash)| {
+                    if name.starts_with("section0/") {
+                        Some((name.replacen("section0/", "exefs/", 1), hash.clone()))
+                    } else if name.starts_with("section1/") {
+                        Some((name.replacen("section1/", "romfs/", 1), hash.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(stats.total(), wanted.len());
+            assert_eq!(hashes(&selected)?, wanted);
+            let mut cursor = Cursor::new(&original);
+            let header: &[u8; NCA_XTS_HEADER_SIZE] = original[..NCA_XTS_HEADER_SIZE].try_into()?;
+            let (info, _) = read_standalone_info(
+                &mut cursor,
+                0,
+                original.len() as u64,
+                header,
+                use_keys,
+                None,
+            )?;
+            let companion = info
+                .sections
+                .iter()
+                .find(|s| s.index == 2)
+                .context("missing companion")?;
+            let fs_header = &info.decrypted_header[0x800..0xa00];
+            let data_offset = u64::from_le_bytes(fs_header[0x40..0x48].try_into()?);
+            let mut corrupt = original.clone();
+            corrupt[(companion.offset + data_offset + 17) as usize] ^= 1;
+            let bad = temp.path().join(format!("{case}-bad.nca"));
+            fs::write(&bad, &corrupt)?;
+            let rejected = temp.path().join(format!("{case}-rejected"));
+            let error =
+                unpack_nca_selected(&bad, &rejected, use_keys, &cancel, true, true).unwrap_err();
+            assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+            assert!(!rejected.exists());
+            assert_eq!(fs::read(&path)?, original);
+            println!(
+                "STAGE4217 {case} generic={} selected={} unselected_companion_corruption_rejected=true",
+                expected.len(),
+                wanted.len()
+            );
+        }
+        Ok(())
+    }
+}

@@ -10,6 +10,7 @@ pub(crate) mod native_cnmt_edit;
 pub(crate) mod native_compressed;
 pub mod native_control_resize;
 pub mod native_fs;
+pub(crate) mod native_legacy;
 pub mod native_meta;
 pub mod native_nca_builder;
 pub mod native_repack;

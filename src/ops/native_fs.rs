@@ -21,6 +21,7 @@ use crate::{
         container::{self, ContainerEntry},
         native_bktr::BktrVirtualReader,
         native_compressed::{CompressedBktrReader, validate_standalone_compressed_layout},
+        native_legacy::{StandaloneStorage, read_standalone_info},
         native_meta::{
             SectionReader, partitionfs_integrity_required, skip_hash_romfs_prefix,
             supports_xts_partition, supports_xts_romfs, verify_partitionfs_hashes,
@@ -212,8 +213,8 @@ fn unpack_nca_region_selected(
     file.seek(SeekFrom::Start(nca_base))?;
     let mut header = [0u8; NCA_XTS_HEADER_SIZE];
     file.read_exact(&mut header)?;
-    let info = read_extraction_header(&header, keys)?;
-    validate_region_for_read(&info, nca_size)?;
+    let (info, storage) =
+        read_standalone_info(&mut file, nca_base, nca_size, &header, keys, Some(cancel))?;
     ensure!(!info.sections.is_empty(), "NCA has no filesystem sections");
     let multiple_pfs = info
         .sections
@@ -234,9 +235,10 @@ fn unpack_nca_region_selected(
             continue;
         }
         ensure!(
-            (matches!(fs[4], 1 | 3)
-                && fs[4] == section.encryption_type
-                && matches!((fs[2], fs[3]), (0, 3) | (1, 2)))
+            storage.is_legacy()
+                || (matches!(fs[4], 1 | 3)
+                    && fs[4] == section.encryption_type
+                    && matches!((fs[2], fs[3]), (0, 3) | (1, 2)))
                 || supports_xts_partition(fs, section)
                 || supports_xts_romfs(fs, section)
                 || skip_hash_romfs_prefix(fs, section).is_some(),
@@ -248,8 +250,8 @@ fn unpack_nca_region_selected(
         }
     }
     let selected_exefs = if want_exefs && multiple_pfs && !indexed_partitions {
-        Some(select_verified_program_exefs(
-            &mut file, nca_base, nca_size, &info, keys, cancel,
+        Some(select_verified_program_exefs_with_storage(
+            &mut file, nca_base, nca_size, &info, keys, cancel, storage,
         )?)
     } else {
         None
@@ -275,42 +277,24 @@ fn unpack_nca_region_selected(
         // Type 5 uses an explicitly validated clear-prefix CTR reader.
         // Type 6 and other BKTR variants remain outside standalone scope.
         ensure!(
-            (matches!(crypt_type, 1 | 3) && crypt_type == section.encryption_type)
+            storage.is_legacy()
+                || (matches!(crypt_type, 1 | 3) && crypt_type == section.encryption_type)
                 || supports_xts_partition(fs_header, section)
                 || supports_xts_romfs(fs_header, section)
                 || skip_hash_romfs_prefix(fs_header, section).is_some(),
             "NCA filesystem encryption requires legacy fallback"
         );
         let sparse = supports_sparse(fs_header, section, &info, nca_size);
-        let mut reader = if sparse {
-            SectionReader::new_sparse(
-                &mut file,
-                nca_base,
-                nca_size,
-                section,
-                &info,
-                keys,
-                Some(cancel),
-            )?
-        } else if crypt_type == 5 {
-            SectionReader::new_skip_hash_romfs(&mut file, nca_base, section, &info, keys)?
-        } else if crypt_type == 2 && supports_xts_romfs(fs_header, section) {
-            SectionReader::new_xts_romfs(&mut file, nca_base, section, &info, keys)?
-        } else if crypt_type == 2 {
-            SectionReader::new_verified_xts_partition(
-                &mut file,
-                nca_base,
-                section,
-                &info,
-                keys,
-                Some(cancel),
-            )?
-        } else {
-            let key = (crypt_type == 3)
-                .then(|| derive_section_key(&info, keys))
-                .transpose()?;
-            SectionReader::new(&mut file, nca_base, section, key)
-        };
+        let mut reader = SectionReader::open_standalone(
+            &mut file,
+            nca_base,
+            nca_size,
+            section,
+            &info,
+            keys,
+            Some(cancel),
+            storage,
+        )?;
         let partition_name = if multiple_pfs && indexed_partitions {
             Some(format!("section{}", section.index))
         } else {
@@ -319,6 +303,12 @@ fn unpack_nca_region_selected(
         let mapped = (sparse && fs_header[0x178..0x1a0].iter().any(|b| *b != 0))
             .then(|| header_after_sparse(fs_header));
         let logical_fs = mapped.as_ref().map_or(fs_header, |h| h.as_slice());
+        // Legacy plaintext and NCA0 XTS have not run the ordinary XTS
+        // partition constructor's verification. Verify before publication.
+        let legacy_partition = storage.is_legacy() && fs_header[2] == 1;
+        if legacy_partition && selected_exefs != Some(section.index) {
+            verify_partitionfs_hashes(&mut reader, fs_header, section.size, Some(cancel))?;
+        }
         extract_section(
             &mut reader,
             logical_fs,
@@ -334,7 +324,7 @@ fn unpack_nca_region_selected(
             &mut stats,
             want_romfs,
             want_exefs,
-            selected_exefs == Some(section.index),
+            legacy_partition || selected_exefs == Some(section.index),
         )?;
     }
     ensure!(stats.total() > 0, "native NCA produced no files");
@@ -352,6 +342,26 @@ pub(crate) fn select_verified_program_exefs<R: Read + Seek>(
     info: &NcaInfo,
     keys: &KeySet,
     cancel: &AtomicBool,
+) -> Result<usize> {
+    select_verified_program_exefs_with_storage(
+        file,
+        base,
+        nca_size,
+        info,
+        keys,
+        cancel,
+        StandaloneStorage::Native,
+    )
+}
+
+fn select_verified_program_exefs_with_storage<R: Read + Seek>(
+    file: &mut R,
+    base: u64,
+    nca_size: u64,
+    info: &NcaInfo,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+    storage: StandaloneStorage,
 ) -> Result<usize> {
     let partitions = info
         .sections
@@ -387,35 +397,19 @@ pub(crate) fn select_verified_program_exefs<R: Read + Seek>(
                 )?,
             "Program companion selection requires authenticated PartitionFS"
         );
-        let mut reader = if section.encryption_type == 2 {
-            SectionReader::new_verified_xts_partition(
-                &mut *file,
-                base,
-                section,
-                info,
-                keys,
-                Some(cancel),
-            )?
-        } else {
-            let mut reader = if sparse {
-                SectionReader::new_sparse(
-                    &mut *file,
-                    base,
-                    nca_size,
-                    section,
-                    info,
-                    keys,
-                    Some(cancel),
-                )?
-            } else {
-                let key = (section.encryption_type == 3)
-                    .then(|| derive_section_key(info, keys))
-                    .transpose()?;
-                SectionReader::new(&mut *file, base, section, key)
-            };
+        let mut reader = SectionReader::open_standalone(
+            &mut *file,
+            base,
+            nca_size,
+            section,
+            info,
+            keys,
+            Some(cancel),
+            storage,
+        )?;
+        if storage.is_legacy() || section.encryption_type != 2 {
             verify_partitionfs_hashes(&mut reader, fs, section.size, Some(cancel))?;
-            reader
-        };
+        }
         let offset = read_u64(fs, 0x40)?;
         let size = read_u64(fs, 0x48)?;
         let parsed = if fs[0x178..0x1a0].iter().any(|b| *b != 0) {
