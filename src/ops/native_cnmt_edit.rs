@@ -744,7 +744,7 @@ fn try_repack_ordinary_cnmt(
             // NCA2 main header uses continuous sector numbers, but each
             // filesystem descriptor is independently encrypted at sector 0.
             nca_xts_transform(&mut header[..0x400], header_key, true)?;
-            for fs_header in header[0x400..].chunks_exact_mut(0x200) {
+            for fs_header in header[0x400..].as_chunks_mut::<0x200>().0 {
                 nca_xts_transform(fs_header, header_key, true)?;
             }
         } else {
