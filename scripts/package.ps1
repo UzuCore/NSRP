@@ -1,5 +1,5 @@
-[CmdletBinding()]
-param([string]$ExecutableOverride = '')
+﻿[CmdletBinding()]
+param([string]$ExecutableOverride = '',[switch]$PreviewOnly)
 
 # Source-project release packaging. Never pack the user/project root, sample
 # ROMs, keys or settings. Only these reviewed filenames may enter the ZIP.
@@ -9,6 +9,13 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $dist = Join-Path $root 'dist'
 $staging = Join-Path $root 'build\package'
 $candidate = Join-Path $root 'build\nsrp-win64.verify.zip'
+if($PreviewOnly){
+    $preview=Join-Path $root 'build\egui-release-candidate'
+    $dist=Join-Path $preview 'dist'
+    $staging=Join-Path $preview 'package'
+    $candidate=Join-Path $preview 'nsrp-win64.verify.zip'
+    New-Item -ItemType Directory -Path $preview -Force|Out-Null
+}
 $exe = if($ExecutableOverride){
     (Resolve-Path -LiteralPath $ExecutableOverride -ErrorAction Stop).Path
 }else{
@@ -36,7 +43,6 @@ $sources=@(
     @{path=(Join-Path $root 'licenses\hacbuild-MIT.txt');name='licenses\hacbuild-MIT.txt'},
     @{path=(Join-Path $root 'licenses\hactool-ISC.txt');name='licenses\hactool-ISC.txt'},
     @{path=(Join-Path $root 'licenses\mbedtls-Apache-2.0.txt');name='licenses\mbedtls-Apache-2.0.txt'},
-    @{path=(Join-Path $root 'licenses\Slint-Royalty-free-2.0.md');name='licenses\Slint-Royalty-free-2.0.md'},
     @{path=(Join-Path $root 'licenses\sevenz-rust2-Apache-2.0.txt');name='licenses\sevenz-rust2-Apache-2.0.txt'},
     @{path=(Join-Path $root 'bin\LibHac_LICENSE.txt');name='licenses\LibHac-MIT.txt'}
 )

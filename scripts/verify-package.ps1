@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$PackageZip,
     [Parameter(Mandatory=$true)][string]$StagingDir
@@ -12,7 +12,7 @@ $archive=(Resolve-Path -LiteralPath $PackageZip -ErrorAction Stop).Path
 $allowed=@(
     'nsrp.exe','nsrp-manifest.json','LICENSE','THIRD_PARTY_NOTICES.md',
     'licenses/hacbuild-MIT.txt','licenses/hactool-ISC.txt',
-    'licenses/LibHac-MIT.txt','licenses/Slint-Royalty-free-2.0.md',
+    'licenses/LibHac-MIT.txt',
     'licenses/mbedtls-Apache-2.0.txt','licenses/sevenz-rust2-Apache-2.0.txt'
 )
 $expected=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)

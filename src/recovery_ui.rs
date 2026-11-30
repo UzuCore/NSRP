@@ -1,7 +1,7 @@
 //! Stage53 GUI presentation of read-only Program publication journals.
 //! No repair, deletion, rename, or reading game/key data occurs here.
 
-use crate::slint::{self, ComponentHandle, ModelRc, SharedString, VecModel};
+use crate::egui_runtime::{self, ComponentHandle, ModelRc, SharedString, VecModel};
 use anyhow::{Result, ensure};
 use nsrp::ops::program_recovery::{
     PROGRAM_RECOVERY_JOURNAL, recovery_has_ambiguous_mutation, recovery_manual_review_hint_ko,
@@ -182,7 +182,7 @@ pub(crate) fn inspect_recovery_root(root: &Path) -> Result<RecoveryInspection> {
 /// Keep directory enumeration off the Slint event loop; a newer request
 /// invalidates stale results, and closing the panel does not mutate files.
 fn begin_readonly_scan(
-    weak: slint::Weak<crate::AppWindow>,
+    weak: egui_runtime::Weak<crate::AppWindow>,
     root: PathBuf,
     generation: Arc<AtomicU64>,
 ) {
@@ -196,7 +196,7 @@ fn begin_readonly_scan(
     }
     thread::spawn(move || {
         let result = inspect_recovery_root(&root);
-        let _ = slint::invoke_from_event_loop(move || {
+        let _ = egui_runtime::invoke_from_event_loop(move || {
             if generation.load(Ordering::SeqCst) != ticket {
                 return;
             }
@@ -357,83 +357,6 @@ mod tests {
         assert!(inspect_recovery_root(root.path()).is_err());
         assert_eq!(fs::read(journal)?, b"{\"broken\":");
         Ok(())
-    }
-
-    #[cfg(not(feature = "egui-ui"))]
-    #[test]
-    fn stage54_stage55_slint_callback_pointer_and_dpi_paths() -> Result<()> {
-        // Construct but do not show a second NSRP window.
-        let sandbox = tempfile::tempdir()?;
-        let window = crate::AppWindow::new()?;
-        wire_recovery_inspector(&window, sandbox.path().to_path_buf());
-        assert!(!window.get_recovery_open());
-        assert!(!window.get_recovery_loading());
-        window.invoke_show_recovery();
-        assert!(window.get_recovery_open());
-        assert!(window.get_recovery_loading());
-        assert_eq!(
-            window.get_recovery_root().as_str(),
-            sandbox.path().to_string_lossy()
-        );
-        window.set_recovery_open(false);
-        // Keep all AppWindow construction in this single test thread. The
-        // Slint platform is bound to its first test thread for the process.
-        // A single component instance exercises Slint's logical coordinates
-        // under 100/125/150% synthetic scale-factor events. These are NOT
-        // actual changes to the user's Windows desktop DPI setting.
-        for factor in [1.0_f32, 1.25, 1.5] {
-            window
-                .window()
-                .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
-                    scale_factor: factor,
-                });
-            window
-                .window()
-                .dispatch_event(slint::platform::WindowEvent::Resized {
-                    size: slint::LogicalSize::new(1400.0, 760.0),
-                });
-            stage54_click(&window, 60.0, 11.0); // Help menu
-            assert_eq!(window.get_menu_open(), 2, "scale={factor}");
-            // The Help menu no longer exposes the recovery-history entry.
-            // Clicking its former position must only dismiss the menu.
-            stage54_click(&window, 105.0, 99.0);
-            assert_eq!(window.get_menu_open(), 0, "scale={factor}");
-            assert!(!window.get_recovery_open(), "hidden item, scale={factor}");
-            // Keep the internal read-only inspector's pointer/DPI regression
-            // independent of the now-removed public menu entry.
-            window.invoke_show_recovery();
-            assert!(window.get_recovery_open(), "scale={factor}");
-            window
-                .window()
-                .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
-                    position: slint::LogicalPosition::new(850.0, 400.0),
-                    delta_x: 0.0,
-                    delta_y: -500.0,
-                });
-            assert!(window.get_recovery_open(), "wheel, scale={factor}");
-            stage54_click(&window, 4.0, 699.0); // Modal backdrop
-            assert!(window.get_recovery_open(), "backdrop, scale={factor}");
-            stage54_click(&window, 1194.0, 94.0); // Shared caption X
-            assert!(!window.get_recovery_open(), "close, scale={factor}");
-        }
-        assert_eq!(fs::read_dir(sandbox.path())?.count(), 0);
-        Ok(())
-    }
-
-    #[cfg(not(feature = "egui-ui"))]
-    fn stage54_click(window: &crate::AppWindow, x: f32, y: f32) {
-        use slint::platform::{PointerEventButton, WindowEvent};
-        let position = slint::LogicalPosition::new(x, y);
-        window.window().dispatch_event(WindowEvent::PointerPressed {
-            position,
-            button: PointerEventButton::Left,
-        });
-        window
-            .window()
-            .dispatch_event(WindowEvent::PointerReleased {
-                position,
-                button: PointerEventButton::Left,
-            });
     }
 
     #[test]

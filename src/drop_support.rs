@@ -51,7 +51,7 @@ pub fn bounded_client_physical_to_logical(
     Some(client_physical_to_logical(x, y, scale))
 }
 
-#[cfg(any(test, not(feature = "egui-ui")))]
+#[cfg(test)]
 pub fn classify_drop(tab: i32, path: &Path, x: i32, y: i32) -> DropDestination {
     classify_drop_regions(
         tab,
@@ -62,13 +62,12 @@ pub fn classify_drop(tab: i32, path: &Path, x: i32, y: i32) -> DropDestination {
         (25..=825).contains(&x) && (251..=413).contains(&y),
     )
 }
-#[cfg(feature = "egui-ui")]
 pub fn classify_egui_drop(tab: i32, path: &Path, x: i32, y: i32) -> DropDestination {
     // The actual new GUI regions, not the legacy hit rectangles or remapped coordinates.
     classify_drop_regions(
         tab,
         path,
-        tab != 3 && (32..=821).contains(&x) && (605..=635).contains(&y),
+        tab != 3 && (32..=821).contains(&x) && (603..=638).contains(&y),
         ((32..=207).contains(&x) || (285..=460).contains(&x)) && (275..=450).contains(&y),
         (32..=737).contains(&x) && (263..=399).contains(&y),
     )
@@ -301,7 +300,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "egui-ui"))]
+#[cfg(test)]
 mod egui_drop_tests {
     use super::*;
     #[test]

@@ -56,7 +56,7 @@ pub(super) fn apply_native_drop(ui: &AppWindow, payload: NativeDropPayload) {
                 break;
             }
         }
-        let _ = slint::invoke_from_event_loop(move || {
+        let _ = egui_runtime::invoke_from_event_loop(move || {
             if INPUT_SCAN_GENERATION.load(Ordering::Relaxed) != generation {
                 return;
             }
@@ -111,7 +111,7 @@ pub(super) fn choose_folder_async(ui: &AppWindow, folder: PathBuf) {
     ui.set_status_text("선택한 폴더에서 게임 검색 중...".into());
     thread::spawn(move || {
         let found = scan_folder_until(&folder, allowed_input_extensions(tab), generation);
-        let _ = slint::invoke_from_event_loop(move || {
+        let _ = egui_runtime::invoke_from_event_loop(move || {
             if INPUT_SCAN_GENERATION.load(Ordering::Relaxed) != generation {
                 return;
             }
@@ -206,7 +206,6 @@ mod stage60_tests {
     use super::*;
 
     #[test]
-    #[ignore = "Win32 Winit backend can only initialize once per process; run this GUI test alone"]
     fn stage60_drop_output_state_and_tab_epoch_are_preserved() -> anyhow::Result<()> {
         let scratch = tempfile::tempdir()?;
         let folder_a = scratch.path().join("output_first");
@@ -222,8 +221,6 @@ mod stage60_tests {
             x: 400,
             y: 620,
             context_generation: generation,
-            #[cfg(not(feature = "egui-ui"))]
-            source: NativeDropSource::Shell,
         };
 
         apply_native_drop(&ui, drop(folder_a.clone(), old_epoch));

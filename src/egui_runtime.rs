@@ -305,7 +305,7 @@ pub fn run_event_loop() -> anyhow::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 760.0])
             .with_min_inner_size([800.0, 520.0])
-            .with_drag_and_drop(true)
+            .with_drag_and_drop(!cfg!(windows))
             .with_icon(window_icon()),
         ..Default::default()
     };

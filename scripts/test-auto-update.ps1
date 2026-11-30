@@ -1,9 +1,10 @@
-param([switch]$RunDelayedFailure)
+﻿param([switch]$RunDelayedFailure,[string]$CandidateDist = "")
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $installer = Join-Path $root 'scripts\apply-update.ps1'
-$officialExe = Join-Path $root 'dist\nsrp.exe'
-$officialManifest = Join-Path $root 'dist\nsrp-manifest.json'
+$testDist=if($CandidateDist){(Resolve-Path -LiteralPath $CandidateDist).Path}else{Join-Path $root 'dist'}
+$officialExe=Join-Path $testDist 'nsrp.exe'
+$officialManifest=Join-Path $testDist 'nsrp-manifest.json'
 $newHash = (Get-FileHash -LiteralPath $officialExe -Algorithm SHA256).Hash
 $tag = (Get-Content -LiteralPath $officialManifest -Raw | ConvertFrom-Json).commit
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('NSRP_update_test_' + [guid]::NewGuid().ToString('N'))

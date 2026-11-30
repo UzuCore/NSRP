@@ -1,37 +1,23 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
-// Shared callbacks convert Rust String to Slint SharedString in the legacy
-// build. These conversions intentionally become identity in the egui build.
-#![cfg_attr(feature = "egui-ui", allow(clippy::useless_conversion))]
-
-#[cfg(feature = "egui-ui")]
+// The GUI adapter uses plain Rust strings; shared engine boundary conversions
+// remain explicit until the adapter contract is simplified independently.
+#![allow(clippy::useless_conversion)]
 mod egui_runtime;
-#[cfg(not(feature = "egui-ui"))]
-use ::slint;
-#[cfg(feature = "egui-ui")]
-use egui_runtime as slint;
-#[cfg(feature = "egui-ui")]
 use egui_runtime::{AppWindow, ContentRow, FirmwareChoice, LogRow, TreeRow};
 mod drop_runtime;
-#[cfg(all(windows, not(feature = "egui-ui")))]
-mod native_drop_win;
-#[cfg(all(windows, not(feature = "egui-ui")))]
-use native_drop_win::{schedule_native_file_drop_subclass, start_native_file_drop_bridge};
 mod drop_support;
-#[cfg(all(windows, not(feature = "egui-ui")))]
-mod gui_scale;
 mod popup_ui;
 mod recovery_ui;
 mod update_ui;
 mod updater;
 
 use anyhow::{Context, Result, bail};
-#[cfg(all(windows, not(feature = "egui-ui")))]
-use drop_support::bounded_client_physical_to_logical;
-#[cfg(not(feature = "egui-ui"))]
-use drop_support::classify_drop;
-#[cfg(feature = "egui-ui")]
 use drop_support::classify_egui_drop as classify_drop;
 use drop_support::{DropDestination, sort_package_paths};
+use egui_runtime::{
+    CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel,
+    language::StandardListViewItem,
+};
 use nsrp::{
     config::AppConfig,
     keys::{KeySet, merge_ticket_keys_from_nsp_file},
@@ -49,10 +35,6 @@ use nsrp::{
     workspace::AppPaths,
 };
 use parking_lot::Mutex;
-use slint::{
-    CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, SharedString, VecModel,
-    language::StandardListViewItem,
-};
 use std::{
     cell::RefCell,
     fs,
@@ -66,16 +48,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(not(feature = "egui-ui"))]
-slint::include_modules!();
-
-#[cfg(all(windows, not(feature = "egui-ui")))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NativeDropSource {
-    Shell,
-    Ole,
-}
-
 #[cfg(windows)]
 #[derive(Debug)]
 struct NativeDropPayload {
@@ -85,16 +57,7 @@ struct NativeDropPayload {
     // UI operations and tab switches invalidate old arrivals, but accepting
     // one file drop does not invalidate other drops from the same gesture.
     context_generation: u64,
-    #[cfg(not(feature = "egui-ui"))]
-    source: NativeDropSource,
 }
-
-#[cfg(all(windows, not(feature = "egui-ui")))]
-static DROP_SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<NativeDropPayload>> =
-    std::sync::OnceLock::new();
-
-#[cfg(all(windows, not(feature = "egui-ui")))]
-static NATIVE_DROP_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
 static INPUT_SCAN_GENERATION: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
@@ -265,10 +228,6 @@ fn main() -> Result<()> {
         }
         return Ok(());
     };
-    // Make the legacy fixed-width UI visible on high-DPI small screens.
-    // This does not change any Windows system display preferences.
-    #[cfg(all(windows, not(feature = "egui-ui")))]
-    gui_scale::configure_initial_scale();
     let paths = AppPaths::discover()?;
     let config = Arc::new(Mutex::new(AppConfig::load(&paths.config_path)));
     let cancel = Arc::new(AtomicBool::new(false));
@@ -331,7 +290,7 @@ fn main() -> Result<()> {
     );
     wire_title_analyzer(&window, paths.clone());
     wire_patch_analyzer(&window, paths.clone());
-    wire_extract_analyzer(&window);
+    wire_extract_analyzer(&window, paths.clone());
     wire_extract_selection(&window);
     wire_analyze_package(&window, paths.clone());
 
@@ -355,17 +314,8 @@ fn main() -> Result<()> {
         tab_states.clone(),
     );
 
-    #[cfg(not(feature = "egui-ui"))]
-    let _drop_timer = start_native_file_drop_bridge(&window);
     window.show()?;
-    #[cfg(not(feature = "egui-ui"))]
-    slint::Timer::single_shot(Duration::from_millis(100), force_light_title_bar);
-    // Retry only on the owned Slint event loop until the native HWND is
-    // realized. A single hard-coded 250ms attempt can fail on slow systems,
-    // permanently disabling legacy Shell drop handling and the DPI guard.
-    #[cfg(all(windows, not(feature = "egui-ui")))]
-    schedule_native_file_drop_subclass(window.as_weak(), 40);
-    slint::run_event_loop()?;
+    egui_runtime::run_event_loop()?;
     window.hide()?;
     Ok(())
 }
@@ -455,7 +405,7 @@ fn wire_operation_actions(
                 busy_thread.store(false, Ordering::SeqCst);
                 cancel_thread.store(false, Ordering::Relaxed);
                 let weak_finish = weak_thread.clone();
-                let _ = slint::invoke_from_event_loop(move || {
+                let _ = egui_runtime::invoke_from_event_loop(move || {
                     if let Some(ui) = weak_finish.upgrade() {
                         ui.set_busy(false);
                         ui.set_stop_requested(false);
@@ -501,88 +451,6 @@ fn wire_operation_actions(
             });
         });
     }
-}
-
-#[cfg(all(windows, not(feature = "egui-ui")))]
-fn force_light_title_bar() {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::{
-        Win32::{
-            Foundation::{LPARAM, WPARAM},
-            Graphics::Dwm::{
-                DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
-            },
-            UI::WindowsAndMessaging::{
-                FindWindowW, ICON_SMALL, ICON_SMALL2, IMAGE_ICON, LR_LOADFROMFILE, LoadImageW,
-                SendMessageW, WM_SETICON,
-            },
-        },
-        core::PCWSTR,
-    };
-
-    unsafe {
-        let caption = format!("NSRP  {}", updater::current_version());
-        let wide_caption = caption
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        let Ok(hwnd) = FindWindowW(None, PCWSTR(wide_caption.as_ptr())) else {
-            return;
-        };
-        let dark_mode: i32 = 0;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&dark_mode as *const i32).cast(),
-            std::mem::size_of_val(&dark_mode) as u32,
-        );
-        let caption_color: u32 = 0x00F3F3F3;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CAPTION_COLOR,
-            (&caption_color as *const u32).cast(),
-            std::mem::size_of_val(&caption_color) as u32,
-        );
-
-        if let Ok(paths) = AppPaths::discover() {
-            let icon_path = paths.resource_dir.join("assets").join("icon.ico");
-            let wide = icon_path
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect::<Vec<_>>();
-            if let Ok(icon) = LoadImageW(
-                None,
-                PCWSTR(wide.as_ptr()),
-                IMAGE_ICON,
-                16,
-                16,
-                LR_LOADFROMFILE,
-            ) {
-                let lparam = LPARAM(icon.0 as isize);
-                let _ = SendMessageW(
-                    hwnd,
-                    WM_SETICON,
-                    Some(WPARAM(ICON_SMALL as usize)),
-                    Some(lparam),
-                );
-                let _ = SendMessageW(
-                    hwnd,
-                    WM_SETICON,
-                    Some(WPARAM(ICON_SMALL2 as usize)),
-                    Some(lparam),
-                );
-            }
-        }
-    }
-}
-
-#[cfg(all(not(windows), not(feature = "egui-ui")))]
-fn force_light_title_bar() {}
-
-#[cfg(all(not(windows), not(feature = "egui-ui")))]
-fn start_native_file_drop_bridge(_window: &AppWindow) -> slint::Timer {
-    slint::Timer::default()
 }
 
 #[cfg(windows)]
@@ -831,7 +699,7 @@ fn ui_has_background_analysis(ui: &AppWindow) -> bool {
 
 #[derive(Clone)]
 struct ExitContext {
-    weak: slint::Weak<AppWindow>,
+    weak: egui_runtime::Weak<AppWindow>,
     paths: AppPaths,
     busy: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
@@ -1047,7 +915,7 @@ fn wire_patch_analyzer(window: &AppWindow, paths: AppPaths) {
                     &mut sink,
                 )
             })();
-            let _ = slint::invoke_from_event_loop(move || {
+            let _ = egui_runtime::invoke_from_event_loop(move || {
                 let Some(ui) = weak_thread.upgrade() else {
                     return;
                 };
@@ -1230,7 +1098,7 @@ fn firmware_choices(current: u64) -> Vec<FirmwareChoice> {
     out
 }
 
-fn wire_extract_analyzer(window: &AppWindow) {
+fn wire_extract_analyzer(window: &AppWindow, paths: AppPaths) {
     let weak = window.as_weak();
     window.on_analyze_extract(move || {
         let Some(ui) = weak.upgrade() else {
@@ -1246,9 +1114,9 @@ fn wire_extract_analyzer(window: &AppWindow) {
         ui.set_extract_analyzing(true);
         ui.set_status_text("구조 분석 중...".into());
         let weak_thread = weak.clone();
+        let paths = paths.clone();
         thread::spawn(move || {
             let result = (|| {
-                let paths = AppPaths::discover()?;
                 let workspace = paths.workspace_for("extract_analyze")?;
                 extract::list_display_entries(
                     &input,
@@ -1257,7 +1125,7 @@ fn wire_extract_analyzer(window: &AppWindow) {
                     &paths.key("prod.keys"),
                 )
             })();
-            let _ = slint::invoke_from_event_loop(move || {
+            let _ = egui_runtime::invoke_from_event_loop(move || {
                 let Some(ui) = weak_thread.upgrade() else {
                     return;
                 };
@@ -1454,7 +1322,7 @@ fn wire_analyze_package(window: &AppWindow, paths: AppPaths) {
             })();
             let cancelled = cancel_thread.load(Ordering::Relaxed);
             analyzing_thread.store(false, Ordering::SeqCst);
-            let _ = slint::invoke_from_event_loop(move || {
+            let _ = egui_runtime::invoke_from_event_loop(move || {
                 let Some(ui) = weak_thread.upgrade() else {
                     return;
                 };
@@ -1639,7 +1507,7 @@ fn wire_title_analyzer(window: &AppWindow, paths: AppPaths) {
             })();
             analyzing_thread.store(false, Ordering::SeqCst);
             let weak_done = weak_thread.clone();
-            let _ = slint::invoke_from_event_loop(move || {
+            let _ = egui_runtime::invoke_from_event_loop(move || {
                 if let Some(ui) = weak_done.upgrade() {
                     ui.set_title_analyzing(false);
                     match result {
@@ -1821,7 +1689,7 @@ fn run_operation(
     request: OperationRequest,
     paths: &AppPaths,
     cancel: &AtomicBool,
-    weak: &slint::Weak<AppWindow>,
+    weak: &egui_runtime::Weak<AppWindow>,
 ) -> Result<String> {
     if request.tab == 3 {
         if request.inputs.len() != 1 {
@@ -2353,7 +2221,7 @@ fn persist_settings(ui: &AppWindow, tab: i32, config: &Arc<Mutex<AppConfig>>, pa
     }
 }
 
-fn set_progress(weak: &slint::Weak<AppWindow>, value: f32) {
+fn set_progress(weak: &egui_runtime::Weak<AppWindow>, value: f32) {
     if !value.is_finite() {
         return;
     }
@@ -2365,26 +2233,26 @@ fn set_progress(weak: &slint::Weak<AppWindow>, value: f32) {
         return;
     }
     let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
+    let _ = egui_runtime::invoke_from_event_loop(move || {
         if let Some(ui) = weak.upgrade() {
             ui.set_progress(value);
         }
     });
 }
 
-fn set_status(weak: &slint::Weak<AppWindow>, text: &str) {
+fn set_status(weak: &egui_runtime::Weak<AppWindow>, text: &str) {
     let weak = weak.clone();
     let text = text.to_owned();
-    let _ = slint::invoke_from_event_loop(move || {
+    let _ = egui_runtime::invoke_from_event_loop(move || {
         if let Some(ui) = weak.upgrade() {
             ui.set_status_text(text.into());
         }
     });
 }
 
-fn append_log(weak: &slint::Weak<AppWindow>, line: String) {
+fn append_log(weak: &egui_runtime::Weak<AppWindow>, line: String) {
     let weak = weak.clone();
-    let _ = slint::invoke_from_event_loop(move || {
+    let _ = egui_runtime::invoke_from_event_loop(move || {
         if let Some(ui) = weak.upgrade() {
             append_log_direct(&ui, &line);
         }
@@ -2478,12 +2346,12 @@ struct ResourceSample {
     cpu_100ns: u64,
 }
 
-fn start_resource_timer(window: &AppWindow) -> slint::Timer {
-    let timer = slint::Timer::default();
+fn start_resource_timer(window: &AppWindow) -> egui_runtime::Timer {
+    let timer = egui_runtime::Timer::default();
     let weak = window.as_weak();
     let previous = Rc::new(RefCell::new(None::<(u64, Instant)>));
     timer.start(
-        slint::TimerMode::Repeated,
+        egui_runtime::TimerMode::Repeated,
         Duration::from_secs(2),
         move || {
             let Some(sample) = query_resource_sample() else {
@@ -2667,7 +2535,7 @@ fn tab_name(tab: i32) -> &'static str {
 mod stage79_commit_display_tests {
     #[test]
     fn stage79_window_title_about_and_updates_use_only_short_commit() {
-        let ui = include_str!("../ui/main.slint");
+        let ui = include_str!("egui_runtime.rs");
         let main = include_str!("main.rs");
         let update = include_str!("update_ui.rs");
         let short = crate::updater::current_version();
@@ -2676,12 +2544,11 @@ mod stage79_commit_display_tests {
             crate::updater::short_commit(crate::updater::build_commit())
         );
         assert_eq!(short.len(), 7);
-        assert!(ui.contains("title: \"NSRP  \" + root.app-version;"));
-        assert!(main.contains("format!(\"NSRP  {}\", updater::current_version())"));
+        assert!(ui.contains("format!(\"NSRP  {}\", app.state.borrow().app_version)"));
         assert!(main.contains("\"NSRP {}\\n빌드 커밋: {}"));
         assert!(update.contains("현재 커밋: {}"));
         assert!(update.contains("최신 커밋: {}"));
-        assert!(!ui.contains("title: \"NSRP v"));
+        assert!(!ui.contains("format!(\"NSRP v"));
         // Exclude this test module's own fixture strings from the source check.
         let production_main = main
             .split("mod stage79_commit_display_tests")
@@ -2703,143 +2570,6 @@ mod stage79_commit_display_tests {
 }
 
 #[cfg(test)]
-mod stage77_form_overflow_tests {
-    // Guard the scrolling and stable-frame behavior at the point where the
-    // Slint view declarations are compiled, without depending on user ROMs.
-    #[test]
-    fn stage77_nca_analysis_uses_bounded_vertical_scroll() {
-        let ui = include_str!("../ui/main.slint");
-        let panel = ui
-            .split("x: 20px; y: 384px; width: 789px; height: 100px;")
-            .nth(1)
-            .expect("Patch NCA analysis panel must exist")
-            .split("x: 20px; y: 490px;")
-            .next()
-            .unwrap();
-        assert!(panel.contains("clip: true;"));
-        assert!(panel.contains("ScrollView {"));
-        assert!(panel.contains("viewport-width: self.width;"));
-        assert!(panel.contains("nca-analysis-content.preferred-height"));
-        assert!(panel.contains("height: self.preferred-height;"));
-        assert!(panel.contains("root.patch-analysis-text"));
-    }
-
-    #[test]
-    fn stage77_extract_columns_keep_the_same_bitmap_after_rows_arrive() {
-        let ui = include_str!("../ui/main.slint");
-        let tree = ui
-            .split("component PlaceholderTree inherits Rectangle {")
-            .nth(1)
-            .expect("Extract file tree must exist")
-            .split("component AnalyzeFileTree")
-            .next()
-            .unwrap();
-        let skin = tree
-            .lines()
-            .find(|line| line.contains("private property <bool> legacy-frame:"))
-            .expect("Extract file tree must have a stable frame condition");
-        assert!(skin.contains("root.width == 789px"));
-        assert!(skin.contains("root.height == 385px"));
-        assert!(!skin.contains("root.rows"));
-        assert!(tree.contains("if root.legacy-frame : Image"));
-        assert!(tree.contains("tree_extract_empty.png"));
-        assert!(tree.contains("if root.rows.length > 0 : ListView"));
-        assert!(tree.contains("y:25px;"));
-        assert!(tree.contains("clip: true;"));
-        assert!(!tree.contains("legacy-empty"));
-    }
-
-    #[test]
-    fn stage77_input_and_other_form_lists_stay_within_their_frames() {
-        let ui = include_str!("../ui/main.slint");
-        let components = [
-            "component PathBox inherits Rectangle {",
-            "component LegacyLineEdit inherits Rectangle {",
-            "component LegacyRequiredVersion inherits Rectangle {",
-            "component AnalyzeFileTree inherits Rectangle {",
-            "component AnalyzeContentTree inherits Rectangle {",
-            "component QtLogView inherits Rectangle {",
-            "component FieldLabel inherits Rectangle {",
-        ];
-        for declaration in components {
-            let body = ui
-                .split(declaration)
-                .nth(1)
-                .unwrap_or_else(|| panic!("Missing UI component {declaration}"))
-                .split("\ncomponent ")
-                .next()
-                .unwrap();
-            assert!(
-                body.contains("clip: true;"),
-                "Unbounded overflow in UI component {declaration}"
-            );
-        }
-        let path_box = ui
-            .split(components[0])
-            .nth(1)
-            .unwrap()
-            .split("\ncomponent ")
-            .next()
-            .unwrap();
-        assert!(path_box.contains("ListView {"));
-        assert!(path_box.contains("overflow: elide;"));
-        let input = ui
-            .split(components[1])
-            .nth(1)
-            .unwrap()
-            .split("\ncomponent ")
-            .next()
-            .unwrap();
-        assert!(input.contains("single-line: true;"));
-        assert!(input.contains("TextInput {"));
-    }
-}
-
-#[cfg(test)]
-mod stage75_status_footer_tests {
-    // Slint privately nests the footer components, so lock down their shared
-    // sizing contract in addition to the pixel-level Windows screenshot QA.
-    #[test]
-    fn stage75_status_progress_and_cpu_ram_share_21px_center_line() {
-        let ui = include_str!("../ui/main.slint");
-        let resource = ui
-            .split("component ResourceLabel inherits Rectangle {")
-            .nth(1)
-            .expect("ResourceLabel must not use a separately sized HorizontalLayout")
-            .split("component PathBox")
-            .next()
-            .unwrap();
-        assert!(resource.contains("height: 21px;"));
-        assert!(resource.contains("height: parent.height;"));
-        assert!(resource.contains("y: 2px;"));
-        assert!(resource.contains("vertical-alignment: center;"));
-        assert!(!resource.contains("height: 16px;"));
-
-        let progress = ui
-            .split("component StatusProgress inherits Rectangle {")
-            .nth(1)
-            .expect("Missing footer progress component")
-            .split("component ResourceLabel")
-            .next()
-            .unwrap();
-        assert!(progress.contains("height: 21px;"));
-        assert!(progress.contains("y: (parent.height - 14px) / 2;"));
-
-        let footer = ui
-            .split("height: 21px; background: #f0f0f0; border-width: 0px;")
-            .nth(1)
-            .expect("Missing footer row")
-            .split("if root.menu-open")
-            .next()
-            .unwrap();
-        assert!(footer.contains("height: parent.height;"));
-        assert!(footer.contains("Text { height: 21px; text: root.status-text;"));
-        assert!(footer.contains("StatusProgress { width: 180px;"));
-        assert!(footer.contains("ResourceLabel { text: root.resource-text;"));
-    }
-}
-
-#[cfg(test)]
 mod stage73_batch_outcome_tests {
     use super::*;
 
@@ -2856,533 +2586,6 @@ mod stage73_batch_outcome_tests {
             assert!(message.contains(&format!("성공 {success}개")));
             assert!(message.contains(&format!("실패 {failed}개")));
         }
-    }
-}
-
-#[cfg(all(test, windows, not(feature = "egui-ui")))]
-mod about_ui_tests {
-    use super::*;
-    use std::cell::Cell;
-
-    #[test]
-    #[ignore = "Run alone: real Fluent widget interaction and optional isolated screenshots"]
-    fn stage624_fluent_slider_form_and_about() -> Result<()> {
-        let ui = AppWindow::new()?;
-        let fixture = tempfile::tempdir()?;
-        let files = (0..40)
-            .map(|i| fixture.path().join(format!("sample-{i:02}.nsp")))
-            .collect::<Vec<_>>();
-        for f in &files {
-            fs::write(f, b"synthetic GUI fixture")?;
-        }
-        sync_input_ui(&ui, &files);
-        ui.set_core_count(12);
-        ui.set_thread_count(5.0);
-        ui.set_compression_level(18.0);
-        wire_about_dialog(&ui, fixture.path());
-        let click = |x, y| {
-            let position = slint::LogicalPosition::new(x, y);
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::PointerPressed {
-                    position,
-                    button: slint::platform::PointerEventButton::Left,
-                });
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::PointerReleased {
-                    position,
-                    button: slint::platform::PointerEventButton::Left,
-                });
-        };
-        for scale in [1.0_f32, 1.25, 1.5] {
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
-                    scale_factor: scale,
-                });
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::Resized {
-                    size: slint::LogicalSize::new(1400.0, 760.0),
-                });
-            ui.set_selected_tab(5);
-            // Main form origin (13,57), slider rail starts ten px inside.
-            click(85.0, 550.0);
-            assert_eq!(ui.get_compression_level(), 1.0, "left endpoint {scale}");
-            click(265.0, 550.0);
-            assert_eq!(ui.get_compression_level(), 23.0, "right endpoint {scale}");
-            click(175.0, 550.0);
-            assert!((ui.get_compression_level() - 12.0).abs() <= 1.0);
-            assert_eq!(ui.get_compression_level().fract(), 0.0);
-            click(85.0, 578.0);
-            assert_eq!(ui.get_thread_count(), 1.0);
-            click(265.0, 578.0);
-            assert_eq!(ui.get_thread_count(), 13.0);
-            ui.set_selected_tab(0);
-            click(55.0, 104.0);
-            assert!(ui.get_input_current() >= 0, "list selection at {scale}");
-            ui.invoke_show_about();
-            assert!(ui.get_about_open());
-            click(940.0, 573.0);
-            assert!(!ui.get_about_open());
-        }
-        if std::env::var_os("NSRP_STAGE650_UI_CAPTURE").is_some() {
-            use std::time::Duration;
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
-                    scale_factor: 1.0,
-                });
-            ui.window().set_size(slint::PhysicalSize::new(1400, 760));
-            ui.set_selected_tab(5);
-            ui.set_compression_level(18.0);
-            ui.set_thread_count(6.0);
-            ui.set_app_version("QA Fluent UI".into());
-            let weak = ui.as_weak();
-            slint::Timer::single_shot(Duration::from_secs(4), move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.set_selected_tab(0);
-                }
-            });
-            let weak = ui.as_weak();
-            slint::Timer::single_shot(Duration::from_secs(8), move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.invoke_show_about();
-                }
-            });
-            slint::Timer::single_shot(Duration::from_secs(12), || {
-                let _ = slint::quit_event_loop();
-            });
-            ui.run()?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "Run alone: Slint/Winit GUI backend allows one event-loop instance per process"]
-    fn stage74_title_logo_original_and_replacement_top_edge_clicks_align() -> Result<()> {
-        let ui = AppWindow::new()?;
-        let fixture = tempfile::tempdir()?;
-        let input = fixture.path().join("title-preview.nsp");
-        fs::write(&input, b"UI fixture only")?;
-        sync_input_ui(&ui, &[input]);
-
-        let clicks = Rc::new(Cell::new(0usize));
-        let captured = clicks.clone();
-        ui.on_choose_title_icon(move || captured.set(captured.get() + 1));
-
-        for scale in [1.0_f32, 1.25, 1.5] {
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
-                    scale_factor: scale,
-                });
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::Resized {
-                    size: slint::LogicalSize::new(1400.0, 760.0),
-                });
-            ui.set_selected_tab(1);
-            ui.set_title_analyzing(false);
-            ui.set_busy(false);
-            ui.set_title_has_new_image(true);
-
-            let click = |x, y| {
-                let position = slint::LogicalPosition::new(x, y);
-                ui.window()
-                    .dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
-                ui.window()
-                    .dispatch_event(slint::platform::WindowEvent::PointerPressed {
-                        position,
-                        button: slint::platform::PointerEventButton::Left,
-                    });
-                ui.window()
-                    .dispatch_event(slint::platform::WindowEvent::PointerReleased {
-                        position,
-                        button: slint::platform::PointerEventButton::Left,
-                    });
-            };
-            // The title tab begins at window y=67. Both 175px previews now
-            // start at local y=218, so they must accept clicks at window
-            // y=291; the old destination started 12px lower and missed it.
-            let initial = clicks.get();
-            click(105.0, 291.0); // Source preview, near top edge.
-            click(320.0, 291.0); // Destination preview, same top edge.
-            click(105.0, 370.0); // Source preview, middle.
-            click(320.0, 370.0); // Destination preview, middle.
-            assert_eq!(
-                clicks.get(),
-                initial + 4,
-                "Original/replacement logo click regions differ at {scale}x"
-            );
-            click(230.0, 370.0); // Arrow must not open a file chooser.
-            assert_eq!(
-                clicks.get(),
-                initial + 4,
-                "Arrow should not behave like a logo preview at {scale}x"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "Run alone: Slint/Winit GUI backend allows one event-loop instance per process"]
-    fn stage72_merge_format_radio_and_compression_checkbox_pointer_regression() -> Result<()> {
-        let ui = AppWindow::new()?;
-        let temp = tempfile::tempdir()?;
-        let input_a = temp.path().join("base.nsp");
-        let input_b = temp.path().join("update.nsp");
-        fs::write(&input_a, b"test-base")?;
-        fs::write(&input_b, b"test-update")?;
-        sync_input_ui(&ui, &[input_a, input_b]);
-        ui.set_output_dir(
-            temp.path()
-                .join("output")
-                .to_string_lossy()
-                .to_string()
-                .into(),
-        );
-        ui.set_core_count(8);
-        ui.set_thread_count(2.0);
-        for scale in [1.0_f32, 1.25, 1.5] {
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
-                    scale_factor: scale,
-                });
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::Resized {
-                    size: slint::LogicalSize::new(1400.0, 760.0),
-                });
-            let click = |x, y| {
-                let position = slint::LogicalPosition::new(x, y);
-                ui.window()
-                    .dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
-                ui.window()
-                    .dispatch_event(slint::platform::WindowEvent::PointerPressed {
-                        position,
-                        button: slint::platform::PointerEventButton::Left,
-                    });
-                ui.window()
-                    .dispatch_event(slint::platform::WindowEvent::PointerReleased {
-                        position,
-                        button: slint::platform::PointerEventButton::Left,
-                    });
-            };
-            ui.set_selected_tab(7);
-            ui.set_target_format("XCI".into());
-            ui.set_compress_after(false);
-            click(111.0, 579.0);
-            assert_eq!(
-                ui.get_target_format().as_str(),
-                "NSP",
-                "Merge NSP click, {scale}x"
-            );
-            click(230.0, 579.0);
-            assert!(ui.get_compress_after(), "Merge compress check, {scale}x");
-            let nsz_request = collect_request(&ui, 7)?;
-            assert_eq!(nsz_request.target_format, "NSP");
-            assert!(nsz_request.compress_after);
-            assert_eq!(
-                MergeFormat::Nsp.output_extension(nsz_request.compress_after),
-                "nsz",
-                "NSP + compress must pass NSZ to worker at {scale}x"
-            );
-            click(160.0, 579.0);
-            assert_eq!(
-                ui.get_target_format().as_str(),
-                "XCI",
-                "Merge XCI click, {scale}x"
-            );
-            let xcz_request = collect_request(&ui, 7)?;
-            assert_eq!(xcz_request.target_format, "XCI");
-            assert_eq!(
-                MergeFormat::Xci.output_extension(xcz_request.compress_after),
-                "xcz",
-                "XCI + compress must pass XCZ to worker at {scale}x"
-            );
-            click(111.0, 579.0);
-            assert_eq!(
-                ui.get_target_format().as_str(),
-                "NSP",
-                "Merge NSP reselect, {scale}x"
-            );
-            assert!(
-                ui.get_compress_after(),
-                "Compression unexpectedly reset, {scale}x"
-            );
-            let mut remembered = TabUiState::default();
-            capture_tab_state(&ui, &mut remembered);
-            ui.set_target_format("XCI".into());
-            ui.set_compress_after(false);
-            apply_tab_state(&ui, &remembered);
-            assert_eq!(
-                ui.get_target_format().as_str(),
-                "NSP",
-                "Tab restore, {scale}x"
-            );
-            assert!(
-                ui.get_compress_after(),
-                "Tab restored compression flag, {scale}x"
-            );
-            click(230.0, 579.0);
-            assert!(!ui.get_compress_after(), "Uncheck compression, {scale}x");
-            let nsp_request = collect_request(&ui, 7)?;
-            assert_eq!(
-                MergeFormat::Nsp.output_extension(nsp_request.compress_after),
-                "nsp",
-                "NSP without compression must remain NSP at {scale}x"
-            );
-            click(160.0, 579.0);
-            let xci_request = collect_request(&ui, 7)?;
-            assert_eq!(
-                MergeFormat::Xci.output_extension(xci_request.compress_after),
-                "xci",
-                "XCI without compression must remain XCI at {scale}x"
-            );
-            // Conversion uses the same legacy radio assets and must not
-            // regress into a permanently NSP-looking selector either.
-            ui.set_selected_tab(4);
-            ui.set_target_format("XCI".into());
-            ui.set_compress_after(false);
-            click(120.0, 579.0);
-            assert_eq!(
-                ui.get_target_format().as_str(),
-                "NSP",
-                "Conversion NSP click at {scale}x"
-            );
-            click(237.0, 579.0);
-            assert!(
-                ui.get_compress_after(),
-                "Conversion compress click at {scale}x"
-            );
-            click(167.0, 579.0);
-            assert_eq!(
-                ui.get_target_format().as_str(),
-                "XCI",
-                "Conversion XCI click at {scale}x"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "Run alone: Slint/Winit GUI backend allows one event-loop instance per process"]
-    fn stage69_menubar_hover_switches_open_dropdown_without_click() -> Result<()> {
-        let ui = AppWindow::new()?;
-        wire_about_dialog(&ui, Path::new("C:\\NSRP_Menu_Hover_Test"));
-
-        for factor in [1.0_f32, 1.25, 1.5] {
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
-                    scale_factor: factor,
-                });
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::Resized {
-                    size: slint::LogicalSize::new(1400.0, 760.0),
-                });
-
-            let move_to = |x, y| {
-                ui.window()
-                    .dispatch_event(slint::platform::WindowEvent::PointerMoved {
-                        position: slint::LogicalPosition::new(x, y),
-                    });
-            };
-            let click = |x, y| {
-                let position = slint::LogicalPosition::new(x, y);
-                ui.window()
-                    .dispatch_event(slint::platform::WindowEvent::PointerPressed {
-                        position,
-                        button: slint::platform::PointerEventButton::Left,
-                    });
-                ui.window()
-                    .dispatch_event(slint::platform::WindowEvent::PointerReleased {
-                        position,
-                        button: slint::platform::PointerEventButton::Left,
-                    });
-            };
-
-            ui.set_menu_open(0);
-            move_to(220.0, 110.0);
-            move_to(20.0, 10.0);
-            assert_eq!(
-                ui.get_menu_open(),
-                0,
-                "Hover alone opened a menu at {factor}"
-            );
-
-            // Open File by clicking, then move right to Help and left again.
-            click(20.0, 10.0);
-            assert_eq!(ui.get_menu_open(), 1, "File click at {factor}");
-            move_to(65.0, 10.0);
-            assert_eq!(ui.get_menu_open(), 2, "File -> Help hover at {factor}");
-            move_to(20.0, 10.0);
-            assert_eq!(ui.get_menu_open(), 1, "Help -> File hover at {factor}");
-            move_to(65.0, 10.0);
-            assert_eq!(
-                ui.get_menu_open(),
-                2,
-                "File -> Help repeat hover at {factor}"
-            );
-
-            // Clicking the active title and the backdrop still closes it.
-            click(65.0, 10.0);
-            assert_eq!(
-                ui.get_menu_open(),
-                0,
-                "Active title did not close at {factor}"
-            );
-            move_to(20.0, 10.0);
-            assert_eq!(
-                ui.get_menu_open(),
-                0,
-                "Closed menu reopened on hover at {factor}"
-            );
-            click(20.0, 10.0);
-            assert_eq!(ui.get_menu_open(), 1);
-            click(300.0, 220.0);
-            assert_eq!(ui.get_menu_open(), 0, "Backdrop did not close at {factor}");
-
-            // Switching the menu must also expose Help's actual submenu
-            // actions, rather than just changing the top bar highlight.
-            click(20.0, 10.0);
-            move_to(65.0, 10.0);
-            click(105.0, 72.0); // Help > About (not in File's dropdown).
-            assert_eq!(ui.get_menu_open(), 0);
-            assert!(
-                ui.get_about_open(),
-                "Help submenu did not switch at {factor}"
-            );
-            ui.set_about_open(false);
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "Run alone: Slint/Winit GUI backend allows one event-loop instance per process"]
-    fn stage63_help_about_opens_slint_attribution_dialog() -> Result<()> {
-        let ui = AppWindow::new()?;
-        popup_ui::wire(&ui);
-        // A deliberately long workspace path exercises the scrollable About
-        // detail area instead of only the short default test path.
-        let workspace = PathBuf::from(format!(
-            "C:\\NSRP_Stage63_ReadOnly_UI_Test\\{}",
-            "long_workspace_directory_name\\".repeat(10)
-        ));
-        wire_about_dialog(&ui, &workspace);
-
-        assert!(!ui.get_about_open(), "About dialog must start closed");
-        for factor in [1.0_f32, 1.25, 1.5] {
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
-                    scale_factor: factor,
-                });
-            ui.window()
-                .dispatch_event(slint::platform::WindowEvent::Resized {
-                    size: slint::LogicalSize::new(1400.0, 760.0),
-                });
-            ui.invoke_show_about();
-            assert!(
-                ui.get_about_open(),
-                "Help > About must open at scale {factor}"
-            );
-            let details = ui.get_about_details().to_string();
-            assert!(details.contains(&format!("NSRP {}", updater::current_version())));
-            assert!(details.contains(updater::build_commit()));
-            assert!(!details.contains(env!("CARGO_PKG_VERSION")));
-            assert!(details.contains(&workspace.to_string_lossy().to_string()));
-
-            let click = |position: slint::LogicalPosition| {
-                ui.window()
-                    .dispatch_event(slint::platform::WindowEvent::PointerPressed {
-                        position,
-                        button: slint::platform::PointerEventButton::Left,
-                    });
-                ui.window()
-                    .dispatch_event(slint::platform::WindowEvent::PointerReleased {
-                        position,
-                        button: slint::platform::PointerEventButton::Left,
-                    });
-            };
-
-            // The 620x440 dialog remains modal like the native Windows
-            // confirmations; clicking the backdrop must not dismiss it.
-            click(slint::LogicalPosition::new(20.0, 700.0));
-            assert!(
-                ui.get_about_open(),
-                "Backdrop dismissed the dialog at scale {factor}"
-            );
-
-            // Top-right Windows-style titlebar X.
-            click(slint::LogicalPosition::new(985.0, 180.0));
-            assert!(
-                !ui.get_about_open(),
-                "Caption close button failed at scale {factor}"
-            );
-
-            // The bottom confirmation button must remain clickable with
-            // the official AboutSlint widget displayed immediately above.
-            ui.invoke_show_about();
-            assert!(ui.get_about_open());
-            click(slint::LogicalPosition::new(940.0, 573.0));
-            assert!(
-                !ui.get_about_open(),
-                "Bottom OK button failed at scale {factor}"
-            );
-
-            // Stage 68: notifications and Yes/No prompts share the same
-            // white caption/footer widgets as About. Queued prompts must
-            // not overwrite one another or allow backdrop click-through.
-            let decisions = Rc::new(RefCell::new(Vec::<bool>::new()));
-            popup_ui::notice(
-                &ui,
-                "알림",
-                format!(
-                    "오류 메시지와 긴 파일 경로:\n{}",
-                    "C:\\very-long\\path\\".repeat(150)
-                ),
-            );
-            assert!(ui.get_popup_open(), "notice did not open at {factor}");
-            assert_eq!(ui.get_popup_title(), "알림", "notice title at {factor}");
-            assert!(!ui.get_popup_confirm(), "notice should be OK-only");
-
-            let rejected = decisions.clone();
-            popup_ui::confirm(
-                &ui,
-                "업데이트 설치",
-                "확인하시겠습니까?",
-                move |yes| {
-                    rejected.borrow_mut().push(yes);
-                },
-            );
-            assert_eq!(ui.get_popup_title(), "알림", "queue replaced notice");
-            click(slint::LogicalPosition::new(20.0, 700.0));
-            assert!(ui.get_popup_open(), "backdrop leaked at {factor}");
-            // Titlebar X closes only the notice, then advances FIFO.
-            click(slint::LogicalPosition::new(985.0, 207.0));
-            assert!(ui.get_popup_open(), "queued Yes/No not displayed");
-            assert_eq!(ui.get_popup_title(), "업데이트 설치");
-            assert!(ui.get_popup_confirm());
-
-            // '아니요' is a negative answer; it must never run the Yes path.
-            click(slint::LogicalPosition::new(839.0, 542.0));
-            assert!(!ui.get_popup_open(), "No button did not close at {factor}");
-            assert_eq!(&*decisions.borrow(), &[false]);
-
-            let approved = decisions.clone();
-            popup_ui::confirm(&ui, "종료 확인", "테스트 중", move |yes| {
-                approved.borrow_mut().push(yes);
-            });
-            click(slint::LogicalPosition::new(941.0, 542.0));
-            assert!(!ui.get_popup_open(), "Yes button did not close at {factor}");
-            assert_eq!(&*decisions.borrow(), &[false, true]);
-
-            let dismissed = decisions.clone();
-            popup_ui::confirm(&ui, "중단 확인", "테스트 중", move |yes| {
-                dismissed.borrow_mut().push(yes);
-            });
-            click(slint::LogicalPosition::new(985.0, 207.0));
-            // A stray duplicate click must not deliver a second response.
-            ui.invoke_popup_response(true);
-            assert!(!ui.get_popup_open(), "X button did not close at {factor}");
-            assert_eq!(&*decisions.borrow(), &[false, true, false]);
-        }
-        Ok(())
     }
 }
 

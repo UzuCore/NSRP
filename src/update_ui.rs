@@ -1,4 +1,4 @@
-//! Menu-driven, opt-in updates. Download/verification runs off the Slint
+//! Menu-driven, opt-in updates. Download/verification runs off the GUI
 //! thread and the existing GUI is not stopped until the installer confirms
 //! it has staged and verified the exact executable it intends to replace.
 use super::*;
@@ -37,7 +37,7 @@ pub(super) fn wire_updates(
         let busy_check = busy.clone();
         thread::spawn(move || {
             let check = updater::check_latest();
-            let _ = slint::invoke_from_event_loop(move || {
+            let _ = egui_runtime::invoke_from_event_loop(move || {
                 let Some(ui) = weak_check.upgrade() else {
                     updating_check.store(false, Ordering::SeqCst);
                     return;
@@ -106,7 +106,7 @@ pub(super) fn wire_updates(
                         let workspace = paths_check.workspace_root.clone();
                         thread::spawn(move || {
                             let prepared = updater::download_and_prepare(&info, &workspace);
-                            let _ = slint::invoke_from_event_loop(move || {
+                            let _ = egui_runtime::invoke_from_event_loop(move || {
                                 let Some(ui) = weak_download.upgrade() else {
                                     update_for_download.store(false, Ordering::SeqCst);
                                     return;

@@ -28,12 +28,6 @@ fn main() {
     println!("cargo:rustc-env=NSRP_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=NSRP_BUILD_COMMIT_TIME={commit_time}");
     // Pin the official Fluent widget style across Windows builds.
-    #[cfg(all(feature = "slint-ui", not(feature = "egui-ui")))]
-    slint_build::compile_with_config(
-        "ui/main.slint",
-        slint_build::CompilerConfiguration::new().with_style("fluent".into()),
-    )
-    .expect("failed to compile Slint UI");
     #[cfg(windows)]
     {
         let mut resource = winresource::WindowsResource::new();

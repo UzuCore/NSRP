@@ -1,6 +1,6 @@
 # NSRP — Nintendo Switch 패키지 처리 도구
 
-**NSRP**는 사용자가 제공한 Nintendo Switch 게임 패키지·컨테이너 파일을 검사하고 처리하는 **Windows GUI 프로그램**입니다. Rust 처리 엔진과 Slint 기반의 화면을 사용하며, 자체 스트리밍 파서·생성기와 필요한 일부 호환성 도구로 작업을 수행합니다.
+**NSRP**는 사용자가 제공한 Nintendo Switch 게임 패키지·컨테이너 파일을 검사하고 처리하는 **Windows GUI 프로그램**입니다. Rust 처리 엔진과 egui/eframe 기반의 화면을 사용하며, 자체 스트리밍 파서·생성기와 필요한 일부 호환성 도구로 작업을 수행합니다.
 
 > **주의:** 저장소와 배포 파일에는 게임 이미지, 콘솔 키(`prod.keys`, `title.keys`), 티켓, 사용자 데이터베이스가 포함되지 않습니다. 사용 권한이 있는 콘텐츠만 처리해야 합니다.
 
@@ -39,7 +39,6 @@ NSRP/
 │   ├── updater.rs                       # GitHub 자산 및 SHA-256 검증
 │   ├── update_ui.rs                      # 업데이트 UI
 │   └── workspace.rs                      # 사용자별 작업 공간
-├── ui/                                 # Slint 인터페이스·이미지 리소스
 ├── bin/                                # 체크섬을 검증하는 호환성 도구
 ├── assets/                             # 프로그램 아이콘
 ├── licenses/                           # 외부 구성 요소 라이선스
@@ -72,15 +71,12 @@ build.bat
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --lib
-cargo test --locked --bin nsrp
-cargo test --locked --bin nsrp stage60_drop_output_state_and_tab_epoch_are_preserved -- --ignored --test-threads=1
-cargo test --locked --bin nsrp stage63_help_about_opens_slint_attribution_dialog -- --ignored --test-threads=1
-cargo test --locked --bin nsrp stage74_title_logo_original_and_replacement_top_edge_clicks_align -- --ignored --test-threads=1
+cargo test --locked --bin nsrp -- --test-threads=1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\test-auto-update.ps1 -RunDelayedFailure
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\check-third-party-attribution.ps1
 ```
 
-Slint/Winit은 프로세스당 GUI 이벤트 루프 하나만 지원하므로, 위에 표시한 격리 GUI 테스트는 일반 GUI 회귀 테스트와 **분리해서 실행**합니다.
+GUI와 Windows OLE 통합 테스트는 동일 프로세스의 전역 GUI 상태를 보호하도록 직렬 실행합니다.
 
 ## 커밋 버전, GitHub Actions 및 업데이트
 
@@ -104,22 +100,23 @@ Program NCA 패치와 Control NCA의 제목·아이콘 변경은 지원하는 IV
 
 본 도구는 **사용 권한을 가진 콘텐츠**를 처리하기 위한 소프트웨어입니다. 실제 `prod.keys`, `title.keys`, 개인 티켓이나 ROM 샘플을 저장소·이슈에 게시하지 마세요. 실기 설치를 위한 서명·권한 검사를 우회하지 않으며, 합성 파일·에뮬레이터 GUI 테스트가 실기 호환성을 입증하지는 않습니다.
 
-### egui migration preview (local evaluation)
+### egui GUI
 
-The standard release still selects Slint and the legacy NCA fallback. The explicit egui/eframe 0.37 native profile is a separate, unpublished migration candidate. It requires Rust 1.95 or newer (the pinned toolchain satisfies this).
+The default GUI is egui/eframe 0.37 with the existing legacy NCA compatibility profile. For a helper-free GUI build:
 
 ```powershell
 cargo build --release --locked --no-default-features --features egui-ui
 cargo test --release --locked --no-default-features --features egui-ui --bin nsrp -- --test-threads=1
 ```
 
-To keep the former fallback enabled while evaluating the new GUI, add `legacy-hactoolnet` to the explicit features. To select the native Slint reference, use `--no-default-features --features slint-ui`. The `gui` marker alone is not a supported backend. Do not publish the egui preview until the full UI, OS integration, licensing and release gates are complete.
+The earlier GUI is preserved in Git history. Rust 1.95 or newer is required. Use the pinned toolchain. The migration branch must pass the release gates before publication.
+
 
 ## 라이선스
 
 NSRP 자체 소스는 [MIT 라이선스](LICENSE)를 사용하고, 외부 도구와 UI 구성 요소에는 각각 별도의 라이선스가 적용됩니다.
 
-- **Slint 1.17.1:** Royalty-free Desktop License 2.0을 사용합니다. **도움말 → 정보**에 원본 `AboutSlint` 고지 위젯을 표시하며, [라이선스 원문](licenses/Slint-Royalty-free-2.0.md)을 배포에 포함합니다. `scripts/check-third-party-attribution.ps1`에서 고지 연결과 라이선스 SHA를 검수합니다. Slint 프레임워크 자체를 별도로 배포하지 않습니다.
+- **egui/eframe 0.37.0:** MIT 또는 Apache-2.0. 관련 고지는 THIRD_PARTY_NOTICES.md에 포함합니다.
 - **hactool / hacbuild / LibHac:** [외부 라이선스 고지](THIRD_PARTY_NOTICES.md)에서 출처와 적용 라이선스를 확인할 수 있습니다.
 - **Mbed TLS:** hactool의 암호화 구성 요소에 필요한 [Apache-2.0 고지 원문](licenses/mbedtls-Apache-2.0.txt)을 변경 없이 보관합니다.
 - **sevenz-rust2 0.25.0:** 외부 7z 실행파일 없이 7z를 처리하는 Apache-2.0 라이브러리입니다. [라이선스 원문](licenses/sevenz-rust2-Apache-2.0.txt)을 배포에 포함합니다.

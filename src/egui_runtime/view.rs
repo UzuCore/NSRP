@@ -7,6 +7,7 @@ use egui::{
 const BLUE: Color32 = Color32::from_rgb(9, 105, 218);
 const BG: Color32 = Color32::from_gray(240);
 const PANEL: Color32 = Color32::from_gray(249);
+const HEADER: Color32 = Color32::from_gray(245);
 const BORDER: Color32 = Color32::from_gray(184);
 const RED: Color32 = Color32::from_rgb(198, 46, 52);
 const TAB_NAMES: [&str; 9] = [
@@ -27,8 +28,6 @@ pub(super) struct View {
     language: i32,
     last_input: String,
     #[cfg(windows)]
-    last_drop_frame: Option<u64>,
-    #[cfg(windows)]
     shell: Option<win::ShellBridge>,
 }
 impl View {
@@ -43,6 +42,15 @@ impl View {
         style.visuals.widgets.hovered.corner_radius = 3.into();
         style.visuals.widgets.active.corner_radius = 3.into();
         style.visuals.panel_fill = BG;
+        style.visuals.window_fill = Color32::WHITE;
+        style.visuals.override_text_color = Some(Color32::from_rgb(32, 33, 36));
+        style.visuals.widgets.inactive.bg_fill = Color32::from_gray(245);
+        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1., Color32::from_gray(192));
+        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(240, 246, 252);
+        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1., BLUE);
+        style.visuals.widgets.active.bg_fill = Color32::from_rgb(230, 238, 248);
+        style.visuals.widgets.active.bg_stroke = Stroke::new(1., BLUE);
+        style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1., BORDER);
         for font in style.text_styles.values_mut() {
             font.size = 12.;
         }
@@ -54,8 +62,6 @@ impl View {
             app,
             language: 0,
             last_input: String::new(),
-            #[cfg(windows)]
-            last_drop_frame: None,
             #[cfg(windows)]
             shell: None,
         }
@@ -84,6 +90,9 @@ impl View {
                 tab_ui.disable();
             }
             let button = Button::new(*name)
+                .fill(if index as i32 == tab { PANEL } else { BG })
+                .stroke(Stroke::new(1., Color32::from_gray(220)))
+                .corner_radius(0)
                 .selected(index as i32 == tab)
                 .min_size(r.size());
             if tab_ui.put(r, button).clicked() {
@@ -129,7 +138,7 @@ impl View {
         let app = &self.app;
         let r = rect(o, 0., 0., 1390., 22.);
         let mut menu = child(ui, r, "menu");
-        menu.horizontal(|ui| {
+        egui::MenuBar::new().ui(&mut menu, |ui| {
             ui.menu_button("파일", |ui| {
                 if ui.button("종료").clicked() {
                     ui.close();
@@ -150,8 +159,9 @@ impl View {
     }
     fn input(&self, ui: &mut Ui, b: egui::Pos2, app: &AppWindow, tab: i32, h: f32) {
         let label = match tab {
-            5 => "NSP / XCI 파일 또는 폴더",
-            6 => "NSZ / XCZ 파일 또는 폴더",
+            1..=3 => "NSP / XCI / NSZ / XCZ 파일",
+            5 => "NSP/XCI 파일 또는 폴더",
+            6 => "NSZ/XCZ 파일 또는 폴더",
             _ => "NSP / XCI / NSZ / XCZ 파일 또는 폴더",
         };
         text(ui, b, 20., 10., 789., label, true);
@@ -288,55 +298,59 @@ impl View {
             }
         }
         let old = rect(b, 20., 218., 175., 175.);
-        let new = rect(b, 273., 218., 175., 175.);
+        let placeholder = if app.get_title_analyzing() {
+            "분석 중..."
+        } else if app.get_title_analysis_done() {
+            "로고 없음"
+        } else {
+            "원본 로고\n(파일 없음)"
+        };
         if picture(
             &mut editable,
             old,
             "current-title",
             app.get_title_current_image(),
-            "원본 로고",
+            placeholder,
         )
         .clicked()
         {
             app.invoke_choose_title_icon();
         }
-        if picture(
-            &mut editable,
-            new,
-            "new-title",
-            app.get_title_new_image(),
-            "변경할 로고",
-        )
-        .clicked()
-        {
-            app.invoke_choose_title_icon();
+        if app.get_title_has_new_image() {
+            editable.painter().text(
+                rect(b, 215., 268., 38., 75.).center(),
+                Align2::CENTER_CENTER,
+                ">",
+                egui::FontId::monospace(32.),
+                Color32::from_gray(139),
+            );
+            if picture(
+                &mut editable,
+                rect(b, 273., 218., 175., 175.),
+                "new-title",
+                app.get_title_new_image(),
+                "변경할 로고",
+            )
+            .clicked()
+            {
+                app.invoke_choose_title_icon();
+            }
         }
-        text(&mut editable, b, 213., 290., 50., "→", true);
-        text(
-            &mut editable,
-            b,
-            20.,
-            399.,
-            175.,
-            "클릭 시 로고 수정",
-            false,
-        );
-        if btn(&mut editable, b, 273., 399., 175., 30., "로고 선택") {
-            app.invoke_choose_title_icon();
+        if app.get_input_items().row_count() > 0 {
+            text(
+                &mut editable,
+                b,
+                20.,
+                399.,
+                175.,
+                "클릭 시 로고 수정",
+                false,
+            );
         }
-        text(
-            &mut editable,
-            b,
-            20.,
-            444.,
-            789.,
-            &app.get_title_icon(),
-            false,
-        );
     }
     fn extract(&self, ui: &mut Ui, b: egui::Pos2, app: &AppWindow) {
         self.input(ui, b, app, 2, 35.);
-        text(ui, b, 20., 98., 789., "내부 구조 (파일 리스트)", true);
+        text(ui, b, 20., 93., 789., "내부 구조 (파일 리스트)", true);
         tree(
             ui,
             rect(b, 20., 119., 789., 385.),
@@ -352,7 +366,6 @@ impl View {
     fn analyze(&mut self, ui: &mut Ui, b: egui::Pos2, app: &AppWindow) {
         self.input(ui, b, app, 3, 35.);
         panel(ui, rect(b, 20., 85., 789., 493.), Color32::WHITE);
-        let labels = ["기본 정보", "파일 목록", "Base", "Update", "DLC"];
         let counts = [
             1,
             1,
@@ -360,9 +373,17 @@ impl View {
             app.get_analyze_update_rows().row_count(),
             app.get_analyze_dlc_rows().row_count(),
         ];
+        let dlc = if counts[4] >= 2 {
+            format!("DLC ({})", counts[4])
+        } else {
+            "DLC".into()
+        };
+        let labels = ["기본 정보", "파일 목록", "Base", "Update", dlc.as_str()];
+        let widths = [72., 72., 52., 66., if counts[4] >= 2 { 68. } else { 48. }];
         let inner = app.get_analyze_inner_tab().clamp(0, 4);
+        let mut x = 20.;
         for i in 0..5 {
-            let r = rect(b, 22. + i as f32 * 78., 86., 78., 24.);
+            let r = rect(b, x, 85., widths[i], 24.);
             let mut c = child(ui, r, ("analyze-tab", i));
             if counts[i] == 0 {
                 c.disable();
@@ -370,6 +391,8 @@ impl View {
             if c.put(
                 r,
                 Button::new(labels[i])
+                    .fill(if inner == i as i32 { PANEL } else { BG })
+                    .corner_radius(0)
                     .selected(inner == i as i32)
                     .min_size(r.size()),
             )
@@ -377,7 +400,9 @@ impl View {
             {
                 app.set_analyze_inner_tab(i as i32);
             }
+            x += widths[i];
         }
+        let inner = app.get_analyze_inner_tab().clamp(0, 4);
         if !app.get_analyze_result_ready() {
             text(
                 ui,
@@ -403,33 +428,33 @@ impl View {
                     app.get_analyze_icon(),
                     "원본 로고",
                 );
+                read_only(
+                    ui,
+                    rect(b, 229., 122., 560., 22.),
+                    "analysis-title",
+                    &app.get_analyze_game_title(),
+                );
                 for (i, (label, value)) in [
-                    ("타이틀", app.get_analyze_game_title()),
                     ("타이틀 ID", app.get_analyze_title_id()),
                     ("파일 타입", app.get_analyze_package_type()),
                     ("제작사", app.get_analyze_publisher()),
-                    ("표시 버전", app.get_analyze_display_version()),
+                    ("표시", app.get_analyze_display_version()),
                     ("연령 등급", app.get_analyze_age_rating()),
                     ("빌드 종류", app.get_analyze_build_kind()),
                 ]
                 .into_iter()
                 .enumerate()
                 {
-                    let y = 126. + i as f32 * 28.;
-                    text(ui, b, 230., y, 82., label, false);
-                    let mut value = value;
-                    ui.put(
-                        rect(b, 315., y, 474., 22.),
-                        TextEdit::singleline(&mut value)
-                            .interactive(false)
-                            .id_salt(("analysis", i)),
-                    );
+                    let y = 150. + i as f32 * 28.;
+                    text(ui, b, 229., y, 72., label, false);
+                    read_only(ui, rect(b, 307., y, 482., 22.), ("analysis", i), &value);
                 }
                 let languages = app.get_analyze_languages();
                 let mut idx = self.language;
+                text(ui, b, 229., 322., 72., "언어", false);
                 path_list(
                     ui,
-                    rect(b, 38., 335., 751., 226.),
+                    rect(b, 311., 322., 478., 192.),
                     "languages",
                     &languages,
                     &mut idx,
@@ -462,14 +487,21 @@ impl View {
                     3 => app.get_analyze_update_rows(),
                     _ => app.get_analyze_dlc_rows(),
                 };
-                content_table(ui, rect(b, 38., 122., 751., 440.), &rows);
+                if rows.row_count() == 1 || inner == 3 {
+                    if let Some(row) = rows.row_data(0) {
+                        content_fields(ui, b, &row, inner == 4);
+                    }
+                } else {
+                    content_table(ui, rect(b, 38., 122., 751., 440.), &rows, inner == 4);
+                }
             }
         }
     }
     fn batch(&self, ui: &mut Ui, b: egui::Pos2, app: &AppWindow, tab: i32) {
         let h = match tab {
             5 => 438.,
-            7 => 432.,
+            6 => 462.,
+            7 => 426.,
             8 => 500.,
             _ => 464.,
         };
@@ -520,42 +552,59 @@ impl View {
         }
         if tab == 5 {
             let mut level = app.get_compression_level();
-            text(ui, b, 20., 480., 60., "압축률", false);
-            ui.put(
-                rect(b, 83., 480., 270., 22.),
-                egui::Slider::new(&mut level, 1.0..=23.0).integer(),
-            );
+            text(ui, b, 20., 482., 36., "압축률", false);
+            slider(ui, b, 62., 482., &mut level, 23.);
             app.set_compression_level(level);
+            text(
+                ui,
+                b,
+                268.,
+                482.,
+                100.,
+                &format!("{}", level.round() as i32),
+                false,
+            );
         }
         if matches!(tab, 5..=7) {
-            let y = if tab == 7 { 480. } else { 510. };
+            let (label, x, y, w) = if tab == 7 {
+                ("압축 해제 스레드", 118., 474., 92.)
+            } else {
+                ("스레드", 62., 510., 36.)
+            };
             let mut threads = app.get_thread_count();
-            text(ui, b, 20., y, 60., "스레드", false);
-            let max = (app.get_core_count() + 1).clamp(1, 64) as f32;
-            ui.put(
-                rect(b, 83., y, 270., 22.),
-                egui::Slider::new(&mut threads, 1.0..=max).integer(),
-            );
+            text(ui, b, 20., y, w, label, false);
+            let max = app.get_core_count().saturating_add(1).max(1) as f32;
+            slider(ui, b, x, y, &mut threads, max);
             app.set_thread_count(threads);
+            text(
+                ui,
+                b,
+                x + 206.,
+                y,
+                110.,
+                &format!("{} / {}", threads.round() as i32, app.get_core_count()),
+                false,
+            );
         }
     }
     fn output(&self, ui: &mut Ui, b: egui::Pos2, app: &AppWindow) {
-        text(ui, b, 20., 548., 75., "출력 폴더", false);
-        let mut output = app.get_output_dir();
-        ui.put(
-            rect(b, 99., 548., 618., 28.),
-            TextEdit::singleline(&mut output).id_salt("output"),
+        text(ui, b, 20., 548., 70., "출력 폴더", false);
+        read_only(
+            ui,
+            rect(b, 98., 553., 613., 22.),
+            "output",
+            &app.get_output_dir(),
         );
-        app.set_output_dir(output);
-        if btn(ui, b, 723., 548., 86., 30., "폴더 선택") {
+        if btn(ui, b, 719., 552., 90., 24., "폴더 선택") {
             app.invoke_choose_output();
         }
     }
     fn options(&self, ui: &mut Ui, b: egui::Pos2, app: &AppWindow, tab: i32) {
         let mut notify = app.get_notify_done();
         let x = match tab {
-            5 => 410.,
-            0 | 6 | 7 | 8 => 505.,
+            5 => 432.,
+            0 | 6 => 513.,
+            7 | 8 => 521.,
             _ => 638.,
         };
         check(
@@ -563,7 +612,7 @@ impl View {
             b,
             x,
             594.,
-            185.,
+            171.,
             "작업 완료 시 알림창 띄우기",
             &mut notify,
         );
@@ -579,10 +628,14 @@ impl View {
                 check(
                     ui,
                     b,
-                    if tab == 5 { 597. } else { 690. },
+                    if tab == 5 { 609. } else { 690. },
                     594.,
                     119.,
-                    "원본 삭제",
+                    if tab == 5 {
+                        "압축 후 원본 삭제"
+                    } else {
+                        "해제 후 원본 삭제"
+                    },
                     &mut v,
                 );
                 app.set_remove_source(v);
@@ -594,7 +647,7 @@ impl View {
             }
             7 | 8 => {
                 let mut v = app.get_use_game_title();
-                check(ui, b, 690., 594., 119., "타이틀 가져오기", &mut v);
+                check(ui, b, 698., 594., 111., "타이틀 가져오기", &mut v);
                 app.set_use_game_title(v);
             }
             _ => {}
@@ -623,7 +676,7 @@ impl View {
         } else {
             match tab {
                 0 => app.get_patch_analysis_ready(),
-                1 => app.get_title_analysis_done(),
+                1 => app.get_input_items().row_count() > 0 && !app.get_title_analyzing(),
                 2 => app.get_extract_rows().row_count() > 0,
                 3 => app.get_analyze_result_ready(),
                 _ => true,
@@ -634,12 +687,12 @@ impl View {
         } else {
             [
                 "빌드하기",
-                "타이틀 수정",
+                "빌드하기",
                 "선택 항목 분해",
                 "헤더 검사",
                 "변환 시작",
                 "압축 시작",
-                "압축 해제",
+                "압축 해제 시작",
                 "병합 시작",
                 "분할 시작",
             ][tab as usize]
@@ -810,6 +863,17 @@ impl View {
     #[cfg(windows)]
     pub(super) fn attach_windows(&mut self, cc: &eframe::CreationContext<'_>) {
         self.shell = win::ShellBridge::attach(cc, &cc.egui_ctx);
+        if !self
+            .shell
+            .as_ref()
+            .is_some_and(|bridge| bridge.ole_available())
+        {
+            crate::append_log_direct_with_tone(
+                &self.app,
+                "[경고] Explorer OLE 드롭 등록 실패: Shell 보조 경로만 사용합니다",
+                2,
+            );
+        }
     }
     #[cfg(windows)]
     fn drop_payload(&self, payload: crate::NativeDropPayload) {
@@ -833,36 +897,10 @@ impl View {
                 self.drop_payload(payload);
             }
         }
-        let frame_nr = ctx.cumulative_frame_nr();
-        if self.last_drop_frame == Some(frame_nr) {
-            return;
-        }
-        let paths = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|file| file.path().to_owned())
-                .collect::<Vec<_>>()
-        });
-        if paths.is_empty() {
-            return;
-        }
-        self.last_drop_frame = Some(frame_nr);
-        if let Some((x, y)) = win::cursor_position(frame, ctx.pixels_per_point()) {
-            self.drop_payload(crate::NativeDropPayload {
-                paths,
-                x,
-                y,
-                context_generation: crate::DROP_CONTEXT_GENERATION.load(Ordering::SeqCst),
-            });
-        } else {
-            self.app
-                .set_status_text("드롭 위치를 확인할 수 없습니다.".into());
-        }
     }
 }
 impl eframe::App for View {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Never hold the receiver or callback borrows while invoking a task.
         // Bound per-frame work so a large log burst cannot starve input.
         for index in 0..512 {
@@ -878,6 +916,8 @@ impl eframe::App for View {
             }
         }
         pump_timers(ctx);
+        #[cfg(windows)]
+        self.drops(ctx, frame);
         if self.app.0.hidden.get() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
@@ -894,9 +934,7 @@ impl eframe::App for View {
             ctx.set_zoom_factor(target);
         }
     }
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
-        #[cfg(windows)]
-        self.drops(ui.ctx(), frame);
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
         if self.app.0.hidden.get() {
             ui.ctx().request_repaint();
@@ -980,9 +1018,12 @@ fn scroll_text(ui: &mut Ui, r: Rect, id: &str, s: &str) {
 fn picture(ui: &mut Ui, r: Rect, id: &str, img: Image, empty: &str) -> egui::Response {
     panel(ui, r, PANEL);
     if let Some(tex) = img.texture(ui.ctx()) {
+        let size = tex.size_vec2();
+        let scale = (r.width() / size.x).min(r.height() / size.y);
+        let target = Rect::from_center_size(r.center(), size * scale);
         ui.painter().image(
             tex.id(),
-            r,
+            target,
             Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
             Color32::WHITE,
         );
@@ -997,6 +1038,29 @@ fn picture(ui: &mut Ui, r: Rect, id: &str, img: Image, empty: &str) -> egui::Res
     }
     ui.interact(r, Id::unique(id), Sense::click())
 }
+fn read_only(ui: &mut Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Debug, value: &str) {
+    let mut value = value;
+    ui.put(r, TextEdit::singleline(&mut value).id_salt(id))
+        .on_hover_text(value);
+}
+fn slider(ui: &mut Ui, b: egui::Pos2, x: f32, y: f32, value: &mut f32, max: f32) {
+    let r = rect(b, x, y, 200., 22.);
+    let mut local = child(ui, r, ("slider", y as i32));
+    local.spacing_mut().slider_width = 186.;
+    local.put(
+        r,
+        egui::Slider::new(value, 1.0..=max)
+            .integer()
+            .show_value(false),
+    );
+}
+fn column(ui: &mut Ui, base: egui::Pos2, x: f32, w: f32, h: f32, value: &str) {
+    ui.put(
+        rect(base, x, 0., w, h),
+        Label::new(value).truncate().selectable(false),
+    )
+    .on_hover_text(value);
+}
 fn tree(
     ui: &mut Ui,
     r: Rect,
@@ -1006,70 +1070,124 @@ fn tree(
     mut click: impl FnMut(i32),
 ) {
     panel(ui, r, Color32::WHITE);
-    let mut c = child(ui, r.shrink(4.), id);
-    let w = c.available_width();
-    c.horizontal(|ui| {
-        ui.add_sized([w - 250., 20.], Label::new("파일명").truncate());
-        ui.add_sized([110., 20.], Label::new("크기"));
-        ui.label("오프셋");
-    });
-    c.separator();
+    let header = rect(r.min, 1., 1., r.width() - 2., 24.);
+    ui.painter().rect_filled(header, 0., HEADER);
+    let mut h = child(ui, header, ("header", id));
+    column(&mut h, header.min, 23., 293., 24., "파일명");
+    column(&mut h, header.min, 324., 82., 24., "크기");
+    column(&mut h, header.min, 413., r.width() - 431., 24., "오프셋");
+    let mut c = child(
+        ui,
+        rect(r.min, 1., 25., r.width() - 2., r.height() - 26.),
+        id,
+    );
+    c.spacing_mut().item_spacing.y = 0.;
     ScrollArea::vertical()
+        .id_salt(id)
         .auto_shrink([false, false])
-        .show_rows(&mut c, 20., rows.row_count(), |ui, range| {
+        .show_rows(&mut c, 18., rows.row_count(), |ui, range| {
             for i in range {
                 if let Some(row) = rows.row_data(i) {
-                    ui.horizontal(|ui| {
-                        if selectable {
-                            let mut selected = row.selected;
-                            if ui
-                                .add_sized(
-                                    [w - 250., 20.],
-                                    egui::Checkbox::new(&mut selected, &row.name),
-                                )
-                                .changed()
-                            {
-                                click(i as i32);
-                            }
-                        } else {
-                            ui.add_sized([w - 250., 20.], Label::new(&row.name).truncate())
-                                .on_hover_text(&row.name);
+                    let (row_rect, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 18.), Sense::hover());
+                    ui.push_id(i, |ui| {
+                        if selectable && row.selected {
+                            ui.painter()
+                                .rect_filled(row_rect, 0., Color32::from_gray(217));
                         }
-                        ui.add_sized([110., 20.], Label::new(row.size).truncate());
-                        ui.add_sized([110., 20.], Label::new(row.offset).truncate());
+                        let mut row_ui = child(ui, row_rect, ("row", i));
+                        column(&mut row_ui, row_rect.min, 23., 293., 18., &row.name);
+                        column(&mut row_ui, row_rect.min, 324., 82., 18., &row.size);
+                        column(
+                            &mut row_ui,
+                            row_rect.min,
+                            413.,
+                            (row_rect.width() - 413.).max(1.),
+                            18.,
+                            &row.offset,
+                        );
+                        if selectable
+                            && ui
+                                .interact(row_rect, ui.scope_id().with("select"), Sense::click())
+                                .clicked()
+                        {
+                            click(i as i32);
+                        }
                     });
                 }
             }
         });
 }
-fn content_table(ui: &mut Ui, r: Rect, rows: &ModelRc<ContentRow>) {
+fn content_fields(ui: &mut Ui, b: egui::Pos2, row: &ContentRow, dlc: bool) {
+    let fields = [
+        ("타이틀 ID", &row.title_id),
+        ("버전", &row.version),
+        ("최소 시스템 버전", &row.system_version),
+        ("빌드 ID", &row.build_id),
+    ];
+    let mut y = 122.;
+    for (i, (label, value)) in fields.into_iter().enumerate() {
+        if dlc && matches!(i, 1 | 2) {
+            continue;
+        }
+        text(ui, b, 38., y, 110., label, false);
+        read_only(ui, rect(b, 154., y, 635., 22.), ("content-field", i), value);
+        y += 28.;
+    }
+}
+fn content_columns(ui: &mut Ui, base: egui::Pos2, w: f32, h: f32, dlc: bool, fields: [&str; 5]) {
+    column(ui, base, 8., 36., h, fields[0]);
+    column(ui, base, 48., 165., h, fields[1]);
+    if !dlc {
+        column(ui, base, 218., 72., h, fields[2]);
+        column(ui, base, 294., 130., h, fields[3]);
+    }
+    let x = if dlc { 218. } else { 430. };
+    column(ui, base, x, (w - x - 4.).max(1.), h, fields[4]);
+}
+fn content_table(ui: &mut Ui, r: Rect, rows: &ModelRc<ContentRow>, dlc: bool) {
     panel(ui, r, Color32::WHITE);
-    let mut c = child(ui, r.shrink(4.), "content");
+    let header = rect(r.min, 1., 1., r.width() - 2., 24.);
+    ui.painter().rect_filled(header, 0., HEADER);
+    let mut h = child(ui, header, ("content-header", dlc));
+    content_columns(
+        &mut h,
+        header.min,
+        header.width(),
+        24.,
+        dlc,
+        ["#", "타이틀 ID", "버전", "최소 시스템 버전", "빌드 ID"],
+    );
+    let mut c = child(
+        ui,
+        rect(r.min, 1., 25., r.width() - 2., r.height() - 26.),
+        ("content", dlc),
+    );
+    c.spacing_mut().item_spacing.y = 0.;
     ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show_rows(&mut c, 24., rows.row_count() + 1, |ui, range| {
+        .show_rows(&mut c, 18., rows.row_count(), |ui, range| {
             for i in range {
-                let fields = if i == 0 {
-                    [
-                        "타이틀 ID".into(),
-                        "버전".into(),
-                        "시스템 버전".into(),
-                        "빌드 ID".into(),
-                    ]
-                } else if let Some(row) = rows.row_data(i - 1) {
-                    [row.title_id, row.version, row.system_version, row.build_id]
-                } else {
-                    continue;
-                };
-                ui.horizontal(|ui| {
-                    for (j, v) in fields.into_iter().enumerate() {
-                        ui.add_sized(
-                            [if j == 3 { 295. } else { 145. }, 24.],
-                            Label::new(&v).truncate(),
-                        )
-                        .on_hover_text(v);
-                    }
-                });
+                if let Some(row) = rows.row_data(i) {
+                    let (r, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 18.), Sense::hover());
+                    let mut row_ui = child(ui, r, ("content-row", i));
+                    let index = (i + 1).to_string();
+                    content_columns(
+                        &mut row_ui,
+                        r.min,
+                        r.width(),
+                        18.,
+                        dlc,
+                        [
+                            &index,
+                            &row.title_id,
+                            &row.version,
+                            &row.system_version,
+                            &row.build_id,
+                        ],
+                    );
+                }
             }
         });
 }
@@ -1085,8 +1203,9 @@ mod tests {
             events,
             ..Default::default()
         };
-        let output = ctx.run_ui(input, |ui| view.draw(ui));
+        let mut output = ctx.run_ui(input, |ui| view.draw(ui));
         assert!(!output.shapes.is_empty());
+        output.textures_delta.clear();
     }
     fn click(ctx: &egui::Context, view: &mut View, x: f32, y: f32) {
         let pos = pos2(x, y);
@@ -1242,6 +1361,61 @@ mod tests {
         assert_eq!(app.get_status_text(), "worker-complete");
         Ok(())
     }
+
+    #[test]
+    fn egui_title_ime_and_full_row_hit_paths() -> anyhow::Result<()> {
+        let app = AppWindow::new()?;
+        app.set_input_items(ModelRc::new(VecModel::from(vec![
+            StandardListViewItem::from("game.nsp".to_owned()),
+        ])));
+        app.set_selected_tab(1);
+        app.set_title_analysis_done(true);
+        app.set_title_has_new_image(true);
+        let icon_clicks = Rc::new(Cell::new(0));
+        let count = icon_clicks.clone();
+        app.on_choose_title_icon(move || count.set(count.get() + 1));
+        app.set_output_dir("D:/read-only".into());
+        let ctx = egui::Context::default();
+        super::super::fonts::install(&ctx);
+        let mut view = View::new(AppWindow(app.0.clone()), &ctx);
+        frame(&ctx, &mut view, vec![]);
+        click(&ctx, &mut view, 200., 240.);
+        frame(
+            &ctx,
+            &mut view,
+            vec![Event::Ime(egui::ImeEvent::Preedit {
+                text: "한".into(),
+                active_range_chars: Some(0..1),
+            })],
+        );
+        frame(
+            &ctx,
+            &mut view,
+            vec![Event::Ime(egui::ImeEvent::Commit("한글".into()))],
+        );
+        assert_eq!(app.get_title_korean(), "한글");
+        click(&ctx, &mut view, 110., 275.);
+        click(&ctx, &mut view, 360., 275.);
+        assert_eq!(icon_clicks.get(), 2);
+        click(&ctx, &mut view, 310., 620.);
+        frame(&ctx, &mut view, vec![Event::Text("MUTATION".into())]);
+        assert_eq!(app.get_output_dir(), "D:/read-only");
+        app.set_selected_tab(2);
+        app.set_extract_rows(ModelRc::new(VecModel::from(vec![TreeRow {
+            name: "very-long-name.nca".into(),
+            size: "1024".into(),
+            offset: "0x200".into(),
+            selected: false,
+        }])));
+        let row_clicked = Rc::new(Cell::new(-1));
+        let row = row_clicked.clone();
+        app.on_toggle_extract_row(move |index| row.set(index));
+        frame(&ctx, &mut view, vec![]);
+        click(&ctx, &mut view, 650., 211.);
+        assert_eq!(row_clicked.get(), 0);
+        Ok(())
+    }
+
     // Optional real-package integration: the environment selects a user-owned
     // sample and its keys. All mutable data, outputs and settings are private.
     #[test]
@@ -1311,6 +1485,12 @@ mod tests {
             "repacked",
             "roundtrip",
             "extracted",
+            "split",
+            "merged",
+            "converted",
+            "title",
+            "patched",
+            "patch-source",
         ] {
             fs::create_dir(root.join(dir))?;
         }
@@ -1341,6 +1521,11 @@ mod tests {
             config.clone(),
             states,
         );
+        crate::wire_title_analyzer(&app, paths.clone());
+        crate::wire_patch_analyzer(&app, paths.clone());
+        crate::wire_extract_analyzer(&app, paths.clone());
+        crate::wire_extract_selection(&app);
+        crate::wire_analyze_package(&app, paths.clone());
         app.set_core_count(2);
         app.set_notify_done(false);
         let ctx = egui::Context::default();
@@ -1349,10 +1534,34 @@ mod tests {
         let first = root.join("unpacked").join(format!("{stem}.nsp"));
         let compressed = root.join("repacked").join(format!("{stem}.nsz"));
         let second = root.join("roundtrip").join(format!("{stem}.nsp"));
+        let pump = || {
+            loop {
+                let task = app.0.receiver.borrow().try_recv();
+                match task {
+                    Ok(task) => task(),
+                    Err(_) => break,
+                }
+            }
+        };
+        let wait_analysis = || -> anyhow::Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(180);
+            while crate::ui_has_background_analysis(&app) {
+                pump();
+                anyhow::ensure!(Instant::now() < deadline, "analysis timeout");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            pump();
+            anyhow::ensure!(
+                !app.get_popup_open(),
+                "analysis error: {}",
+                app.get_popup_message()
+            );
+            Ok(())
+        };
         let execute =
-            |tab: i32, input: &Path, output: &Path, view: &mut View| -> anyhow::Result<()> {
+            |tab: i32, inputs: &[PathBuf], output: &Path, view: &mut View| -> anyhow::Result<()> {
                 app.set_selected_tab(tab);
-                crate::sync_input_ui(&app, &[input.to_path_buf()]);
+                crate::sync_input_ui(&app, inputs);
                 app.set_output_dir(output.to_string_lossy().into_owned());
                 app.set_thread_count(2.);
                 app.set_compression_level(5.);
@@ -1360,21 +1569,64 @@ mod tests {
                 app.set_remove_source(false);
                 app.set_notify_done(false);
                 app.set_save_log(false);
-                frame(&ctx, view, vec![]);
-                click(&ctx, view, 400., 695.);
-                anyhow::ensure!(app.get_busy(), "actual operation callback was not invoked");
-                let limit = Instant::now() + Duration::from_secs(180);
-                while app.get_busy() {
-                    loop {
-                        let task = app.0.receiver.borrow().try_recv();
-                        match task {
-                            Ok(task) => task(),
-                            Err(_) => break,
-                        }
+                app.set_use_game_title(false);
+                app.set_compress_after(false);
+                app.set_unpack_nca(false);
+                match tab {
+                    0 => {
+                        app.invoke_analyze_patch();
+                        wait_analysis()?;
+                        anyhow::ensure!(app.get_patch_analysis_ready(), "patch analysis not ready");
                     }
-                    if Instant::now() >= limit {
+                    1 => {
+                        app.invoke_analyze_title();
+                        wait_analysis()?;
+                        anyhow::ensure!(app.get_title_analysis_done(), "title analysis not ready");
+                        app.set_title_english("NSRP QA title".into());
+                    }
+                    2 => {
+                        app.invoke_analyze_extract();
+                        wait_analysis()?;
+                        anyhow::ensure!(app.get_extract_rows().row_count() > 0, "no extract rows");
+                        // Select actual package member by clicking the first row.
+                        frame(&ctx, view, vec![]);
+                        click(&ctx, view, 220., 211.);
+                        anyhow::ensure!(
+                            (0..app.get_extract_rows().row_count()).any(|i| app
+                                .get_extract_rows()
+                                .row_data(i)
+                                .is_some_and(|r| r.selected)),
+                            "extract row not selected"
+                        );
+                    }
+                    3 => {
+                        app.invoke_analyze_package();
+                        wait_analysis()?;
+                        anyhow::ensure!(app.get_analyze_result_ready(), "metadata not ready");
+                    }
+                    4 => app.set_target_format("XCI".into()),
+                    7 => app.set_target_format("NSP".into()),
+                    _ => {}
+                }
+                frame(&ctx, view, vec![]);
+                click(&ctx, view, if tab <= 3 { 625. } else { 400. }, 695.);
+                anyhow::ensure!(
+                    app.get_busy(),
+                    "actual operation callback was not invoked: tab {tab}; {}",
+                    app.get_popup_message()
+                );
+                let deadline = Instant::now() + Duration::from_secs(180);
+                while app.get_busy() {
+                    pump();
+                    if Instant::now() >= deadline {
                         cancel.store(true, Ordering::Relaxed);
-                        anyhow::bail!("operation exceeded QA timeout");
+                        // Wait for cancellation before dropping temporary files.
+                        let stop = Instant::now() + Duration::from_secs(30);
+                        while app.get_busy() && Instant::now() < stop {
+                            pump();
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        anyhow::bail!("operation exceeded QA timeout: tab {tab}");
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -1384,21 +1636,139 @@ mod tests {
                     app.get_popup_message()
                 );
                 anyhow::ensure!(!busy.load(Ordering::Relaxed), "worker still busy");
+                anyhow::ensure!(app.get_status_text() != "오류", "operation returned error");
                 println!(
                     "GUI_ACTUAL_OPERATION tab={tab} status={}",
                     app.get_status_text()
                 );
                 Ok(())
             };
-        execute(6, &sample, &root.join("unpacked"), &mut view)?;
+        execute(
+            6,
+            std::slice::from_ref(&sample),
+            &root.join("unpacked"),
+            &mut view,
+        )?;
         anyhow::ensure!(first.is_file(), "decompression output missing");
-        execute(5, &first, &root.join("repacked"), &mut view)?;
+        execute(
+            5,
+            std::slice::from_ref(&first),
+            &root.join("repacked"),
+            &mut view,
+        )?;
         anyhow::ensure!(compressed.is_file(), "compression output missing");
-        execute(6, &compressed, &root.join("roundtrip"), &mut view)?;
+        execute(
+            6,
+            std::slice::from_ref(&compressed),
+            &root.join("roundtrip"),
+            &mut view,
+        )?;
         anyhow::ensure!(second.is_file(), "roundtrip output missing");
         let original = contents(&first)?;
         let restored = contents(&second)?;
         anyhow::ensure!(original == restored, "roundtrip package entries differ");
+        if std::env::var_os("NSRP_GUI_ALL_TABS").is_some() {
+            let files = |dir: &Path, ext: &str| -> anyhow::Result<Vec<PathBuf>> {
+                let mut paths = fs::read_dir(dir)?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)))
+                    .collect::<Vec<_>>();
+                paths.sort();
+                Ok(paths)
+            };
+            execute(
+                3,
+                std::slice::from_ref(&first),
+                &root.join("unpacked"),
+                &mut view,
+            )?;
+            execute(
+                8,
+                std::slice::from_ref(&first),
+                &root.join("split"),
+                &mut view,
+            )?;
+            let split = files(&root.join("split"), "nsp")?;
+            anyhow::ensure!(split.len() >= 2, "split missing packages");
+            execute(7, &split, &root.join("merged"), &mut view)?;
+            let merged = files(&root.join("merged"), "nsp")?;
+            anyhow::ensure!(merged.len() == 1, "merge missing package");
+            let merged_index = contents(&merged[0])?;
+            // Exact content members should be preserved through split/merge.
+            let original_ncas = original
+                .iter()
+                .filter(|(n, _)| n.ends_with(".nca"))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let merged_ncas = merged_index
+                .iter()
+                .filter(|(n, _)| n.ends_with(".nca"))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            anyhow::ensure!(
+                original_ncas == merged_ncas,
+                "split/merge NCA members differ"
+            );
+            execute(
+                4,
+                std::slice::from_ref(&merged[0]),
+                &root.join("converted"),
+                &mut view,
+            )?;
+            let xci = files(&root.join("converted"), "xci")?;
+            anyhow::ensure!(xci.len() == 1, "XCI missing");
+            let xci_entries = nsrp::ops::container::list_entries(&xci[0], true)?;
+            anyhow::ensure!(
+                xci_entries.iter().any(|e| e.name.ends_with(".nca")),
+                "XCI has no NCA entries"
+            );
+            execute(
+                2,
+                std::slice::from_ref(&first),
+                &root.join("extracted"),
+                &mut view,
+            )?;
+            let extracted = root
+                .join("extracted")
+                .join(format!("[Disassembled] {stem}"));
+            anyhow::ensure!(
+                extracted.is_dir() && fs::read_dir(&extracted)?.next().is_some(),
+                "extraction missing"
+            );
+            execute(
+                1,
+                std::slice::from_ref(&merged[0]),
+                &root.join("title"),
+                &mut view,
+            )?;
+            let titles = files(&root.join("title"), "nsp")?;
+            anyhow::ensure!(titles.len() == 1, "title output missing");
+            let title_info = nsrp::ops::title::analyze_title(
+                &titles[0],
+                &root.join("work"),
+                &paths.tool("hactoolnet.exe"),
+                &paths.key("prod.keys"),
+                &cancel,
+            )?;
+            anyhow::ensure!(
+                title_info.english == "NSRP QA title",
+                "title edit readback mismatch"
+            );
+            let patch = root.join("patch-source").join("romfs");
+            fs::create_dir_all(&patch)?;
+            fs::write(
+                patch.join("nsrp_qa_probe.txt"),
+                b"NSRP GUI isolated patch check",
+            )?;
+            crate::sync_patch_ui(&app, &[root.join("patch-source")]);
+            execute(0, &split, &root.join("patched"), &mut view)?;
+            let patched = files(&root.join("patched"), "nsp")?;
+            anyhow::ensure!(patched.len() == 1, "patch output missing");
+            println!(
+                "GUI_ALL_NINE_TABS PASS split={} merged_nca={} xci_entries={}",
+                split.len(),
+                merged_ncas.len(),
+                xci_entries.len()
+            );
+        }
         anyhow::ensure!(hash(&sample)? == original_hash, "original NSZ changed");
         println!(
             "GUI_ACTUAL_ROUNDTRIP entries={} source_preserved=true",
