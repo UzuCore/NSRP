@@ -44,7 +44,8 @@ const GAME_INFO_PRESET: &[u8] = include_bytes!("../../bin/game_info_preset.ini")
 /// Normalize only independently qualified INI representations. Windows
 /// profile APIs also accept UTF-16LE BOM, quoted fields, positive decimal
 /// signs and compact or partially separated hex strings. Reject ambiguous
-/// duplicates, invalid lengths and unreviewed fields.
+/// duplicates and invalid lengths in consumed fields. Independently
+/// verified well-formed unused metadata is ignored like Windows INI APIs.
 fn preset_fields(bytes: &[u8]) -> Option<BTreeMap<(String, String), String>> {
     if bytes.len() > 16 * 1024 {
         return None;
@@ -84,7 +85,10 @@ fn preset_fields(bytes: &[u8]) -> Option<BTreeMap<(String, String), String>> {
         }
         if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             let name = name.trim().to_ascii_lowercase();
-            if !matches!(name.as_str(), "xci_header" | "gamecard_info")
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '))
                 || !sections.insert(name.clone())
             {
                 return None;
@@ -94,6 +98,39 @@ fn preset_fields(bytes: &[u8]) -> Option<BTreeMap<(String, String), String>> {
         }
         let (name, value) = line.split_once('=')?;
         let name = name.trim().to_ascii_lowercase();
+        let current = section.as_deref()?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '))
+        {
+            return None;
+        }
+        // The shipped xci_auto asks for these exact names through
+        // GetPrivateProfileString. Unused notes/fields do not participate
+        // in a card header, even when they reuse a name in another section.
+        let consumed = match current {
+            "xci_header" => matches!(
+                name.as_str(),
+                "packageid" | "initialdatahash" | "kekindex" | "gamecardiv"
+            ),
+            "gamecard_info" => matches!(
+                name.as_str(),
+                "version"
+                    | "accesscontrolflags"
+                    | "readwaittime"
+                    | "readwaittime2"
+                    | "writewritetime"
+                    | "writewritetime2"
+                    | "firmwaremode"
+                    | "cupversion"
+                    | "cupid"
+            ),
+            _ => false,
+        };
+        if !consumed {
+            continue;
+        }
         let mut value = value.trim();
         let quoted = value
             .strip_prefix('"')
@@ -135,7 +172,7 @@ fn preset_fields(bytes: &[u8]) -> Option<BTreeMap<(String, String), String>> {
             _ => return None,
         }
     }
-    (sections.len() == 2).then_some(fields)
+    (sections.contains("xci_header") && sections.contains("gamecard_info")).then_some(fields)
 }
 
 pub(crate) fn is_default_game_info(bytes: &[u8]) -> bool {
@@ -1226,6 +1263,72 @@ mod tests {
                 .is_err()
         );
         cache.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Stage2800 independent hacbuild unused INI metadata references"]
+    fn stage2640_unused_preset_metadata_matches_hacbuild_three_paths() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage2800/xci_extra");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(root.join("results.json"))?)?;
+        let tmp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        assert_eq!(rows.len(), 8);
+        for row in rows {
+            assert_eq!(row["exact"], true);
+            assert_eq!(row["exit"], 0);
+            let name = row["case"].as_str().context("missing case")?;
+            let work = root.join(name);
+            let preset = fs::read(work.join("game_info.ini"))?;
+            let reference = fs::read(root.join(format!("{name}.xci")))?;
+            let source = work.join("secure/00000000000000000000000000000001.nca");
+            let bytes = fs::read(&source)?;
+            let entries: Vec<(String, u64)> = vec![(
+                "00000000000000000000000000000001.nca".into(),
+                bytes.len() as u64,
+            )];
+            let sources = vec![XciSource {
+                name: entries[0].0.clone(),
+                path: source,
+                offset: 0,
+                length: entries[0].1,
+            }];
+            let staged = tmp.path().join(format!("{name}-staged.xci"));
+            assert_eq!(
+                crate::ops::xci_output::build_xci_auto_verified(
+                    &staged,
+                    &entries,
+                    &work,
+                    tmp.path(),
+                    &tmp.path().join("no-tools"),
+                    &tmp.path().join("no.keys"),
+                    &preset,
+                    &cancel
+                )?,
+                crate::ops::xci_output::XciBuilder::NativeRust
+            );
+            let direct = tmp.path().join(format!("{name}-direct.xci"));
+            assert!(crate::ops::xci_output::build_xci_native_sources_verified(
+                &direct, &entries, &sources, &preset, &cancel
+            )?);
+            let virt = tmp.path().join(format!("{name}-virtual.xci"));
+            assert!(crate::ops::xci_output::build_xci_virtual_verified(
+                &virt,
+                &entries,
+                &entries,
+                &preset,
+                &cancel,
+                |_, file, _| {
+                    file.write_all(&bytes)?;
+                    Ok(())
+                }
+            )?);
+            for path in [staged, direct, virt] {
+                assert_eq!(&fs::read(path)?[256..], &reference[256..], "{name}");
+            }
+            println!("STAGE2640_XCI {name} exact_paths=3 helper_required=false");
+        }
         Ok(())
     }
 
@@ -2659,8 +2762,11 @@ mod tests {
         assert!(!is_default_game_info(
             format!("{reformatted}\nCUPID = 1").as_bytes()
         ));
-        assert!(!is_default_game_info(
+        assert!(is_default_game_info(
             format!("{reformatted}\n[unknown]\na=1").as_bytes()
+        ));
+        assert!(!is_default_game_info(
+            format!("{reformatted}\n[XCI_Header]\nKEKIndex=1").as_bytes()
         ));
         assert!(supports_virtual_sources(
             &[("fixture.nca".into(), 8193)],

@@ -26,7 +26,10 @@ use crate::{
             supports_xts_partition, supports_xts_romfs, verify_partitionfs_hashes,
         },
         native_repack::{verify_ivfc_reader, verify_ivfc_reader_parallel},
-        native_sparse::{header_after_sparse, supports_sparse, validate_region_for_read},
+        native_sparse::{
+            header_after_sparse, supports_sparse, supports_sparse_patch_exefs,
+            validate_region_for_read,
+        },
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -525,7 +528,8 @@ fn unpack_patched_nca_impl(
     let mut patch_header = [0u8; NCA_XTS_HEADER_SIZE];
     patch.read_exact(&mut patch_header)?;
     let patch_info = read_extraction_header(&patch_header, keys)?;
-    patch_info.validate_region_size(patch_size)?;
+    validate_region_for_read(&patch_info, patch_size)?;
+    let sparse_patch = supports_sparse_patch_exefs(&patch_info, patch_size);
     // A complete replacement filesystem is independent of the base.
     if !patch_info.sections.iter().any(|section| {
         let fs = &patch_info.decrypted_header
@@ -673,7 +677,20 @@ fn unpack_patched_nca_impl(
                     || supports_xts_romfs(fs, section)),
             "Patch NCA section type requires legacy fallback"
         );
-        if !overlay {
+        if sparse_patch && section.index == 0 {
+            // Authenticate primary PFS even when only the overlay RomFS
+            // was requested, before any output tree can be published.
+            let mut reader = SectionReader::new_sparse(
+                &mut patch,
+                0,
+                patch_size,
+                section,
+                &patch_info,
+                keys,
+                Some(cancel),
+            )?;
+            verify_partitionfs_hashes(&mut reader, fs, section.size, Some(cancel))?;
+        } else if !overlay {
             let hash_at = 0x280 + section.index * 32;
             validate_standard_storage(
                 fs,
@@ -718,7 +735,13 @@ fn unpack_patched_nca_impl(
         None
     };
     let mut stats = NativeFsStats::default();
-    for section in &patch_info.sections {
+    let mut section_order = patch_info.sections.iter().collect::<Vec<_>>();
+    // For the newly qualified sparse pair, verify the mapped overlay
+    // before creating the already authenticated primary ExeFS.
+    if sparse_patch {
+        section_order.sort_by_key(|s| s.index == 0);
+    }
+    for section in section_order {
         ensure_not_cancelled(cancel)?;
         let fs = &patch_info.decrypted_header
             [0x400 + section.index * 0x200..0x600 + section.index * 0x200];
@@ -836,7 +859,17 @@ fn unpack_patched_nca_impl(
             if fs[2] == 1 && selected_exefs.is_some_and(|slot| slot != section.index) {
                 continue;
             }
-            let mut reader = if section.encryption_type == 2 && fs[2] == 0 {
+            let mut reader = if sparse_patch && section.index == 0 {
+                SectionReader::new_sparse(
+                    &mut patch,
+                    0,
+                    patch_size,
+                    section,
+                    &patch_info,
+                    keys,
+                    Some(cancel),
+                )?
+            } else if section.encryption_type == 2 && fs[2] == 0 {
                 SectionReader::new_xts_romfs(&mut patch, 0, section, &patch_info, keys)?
             } else if section.encryption_type == 2 {
                 SectionReader::new_verified_xts_partition(
@@ -1608,6 +1641,100 @@ fn prefer_whole_file_tasks(files: &[RomfsFile], total_size: u64, workers: usize)
         && files.iter().all(|entry| entry.size <= total_size / 2)
 }
 
+// Split only heavy assets, while ordinary and empty files still use a
+// single create/write operation. Schedule heavy ranges first to avoid an
+// idle worker tail without creating a separate task for every small file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RomfsHybridJob {
+    file: usize,
+    from: u64,
+    length: u64,
+    split: bool,
+}
+
+fn plan_hybrid_romfs(files: &[RomfsFile], cancel: &AtomicBool) -> Result<Vec<RomfsHybridJob>> {
+    let mut jobs = Vec::new();
+    for (file, entry) in files.iter().enumerate() {
+        ensure_not_cancelled(cancel)?;
+        let split = entry.size > PARALLEL_FILE_CHUNK * 2;
+        let mut from = 0;
+        loop {
+            ensure!(
+                jobs.len() < MAX_PARALLEL_TASKS,
+                "BKTR hybrid task limit exceeded"
+            );
+            let length = if split {
+                (entry.size - from).min(PARALLEL_FILE_CHUNK)
+            } else {
+                entry.size
+            };
+            jobs.push(RomfsHybridJob {
+                file,
+                from,
+                length,
+                split,
+            });
+            from += length;
+            if from >= entry.size {
+                break;
+            }
+        }
+    }
+    // Largest tasks first; equal-sized chunks preserve source-plan order.
+    jobs.sort_by_key(|job| std::cmp::Reverse(job.length));
+    Ok(jobs)
+}
+
+fn extract_romfs_hybrid<R, F>(
+    plan: &RomfsPlan,
+    base: u64,
+    output: &Path,
+    cancel: &AtomicBool,
+    workers: usize,
+    source_order: bool,
+    create_reader: F,
+) -> Result<(usize, u128)>
+where
+    R: Read + Seek + Send,
+    F: Fn() -> Result<R> + Sync + Send,
+{
+    let started = Instant::now();
+    let mut jobs = plan_hybrid_romfs(&plan.files, cancel)?;
+    for entry in &plan.files {
+        ensure_not_cancelled(cancel)?;
+        if entry.size > PARALLEL_FILE_CHUNK * 2 {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(output.join(&entry.relative))?
+                .set_len(entry.size)?;
+        }
+    }
+    if source_order {
+        jobs.sort_unstable_by_key(|j| plan.files[j.file].offset.saturating_add(j.from));
+    }
+    let setup_ms = started.elapsed().as_millis();
+    let pool = romfs_worker_pool(workers)?;
+    run_romfs_tasks(&pool, &jobs, cancel, create_reader, |worker, job| {
+        let entry = &plan.files[job.file];
+        if !job.split {
+            return copy_romfs_entry(worker, base, entry, output, cancel);
+        }
+        ensure_not_cancelled(cancel)?;
+        let offset = base
+            .checked_add(entry.offset)
+            .and_then(|v| v.checked_add(job.from))
+            .context("BKTR hybrid task offset overflow")?;
+        worker.seek(SeekFrom::Start(offset))?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(output.join(&entry.relative))?;
+        file.seek(SeekFrom::Start(job.from))?;
+        copy_exact(worker, &mut file, job.length, cancel)
+    })?;
+    Ok((jobs.len(), setup_ms))
+}
+
 fn romfs_worker_pool(workers: usize) -> Result<rayon::ThreadPool> {
     Ok(rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
@@ -1688,11 +1815,14 @@ where
         .and_then(|raw| raw.parse::<usize>().ok())
         .filter(|n| (1..=4).contains(n))
         .unwrap_or_else(|| num_cpus::get().min(4));
-    let per_file = match std::env::var("NSRP_BKTR_BENCH_TASK_MODE").ok().as_deref() {
+    let task_mode = std::env::var("NSRP_BKTR_BENCH_TASK_MODE").ok();
+    let per_file = match task_mode.as_deref() {
         Some("files") => true,
-        Some("chunks") => false,
+        Some("chunks" | "hybrid") => false,
         _ => prefer_whole_file_tasks(&plan.files, total_size, workers),
     };
+    // Benchmark-only until repeated real-workload A/B confirms the default.
+    let hybrid = task_mode.as_deref() == Some("hybrid");
     let source_order = std::env::var("NSRP_BKTR_BENCH_IO_ORDER").ok().as_deref() == Some("source");
     let mut mode = "serial";
     let mut setup_ms = 0u128;
@@ -1701,6 +1831,17 @@ where
         for entry in &plan.files {
             copy_romfs_entry(scanner, base, entry, output, cancel)?;
         }
+    } else if hybrid {
+        mode = "hybrid";
+        (task_count, setup_ms) = extract_romfs_hybrid(
+            &plan,
+            base,
+            output,
+            cancel,
+            workers,
+            source_order,
+            &create_reader,
+        )?;
     } else if per_file && plan.files.len() >= workers {
         mode = "files";
         let pool = romfs_worker_pool(workers)?;
@@ -3580,6 +3721,98 @@ mod tests {
     }
 
     #[test]
+    fn stage2700_hybrid_romfs_mixed_large_small_empty_and_collision() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let size = PARALLEL_FILE_CHUNK * 2 + 37;
+        let source = tmp.path().join("source");
+        // Small repeated pattern; a sparse file is enough for independently
+        // checking both nonzero sentinels and untouched zero-filled ranges.
+        let mut data = File::create(&source)?;
+        data.set_len(size + 4096)?;
+        for (offset, marker) in [
+            (0, 1u8),
+            (PARALLEL_FILE_CHUNK - 1, 2),
+            (PARALLEL_FILE_CHUNK, 3),
+            (PARALLEL_FILE_CHUNK * 2, 4),
+            (size - 1, 5),
+            (size + 1024, 6),
+        ] {
+            data.seek(SeekFrom::Start(offset))?;
+            data.write_all(&[marker])?;
+        }
+        drop(data);
+        let plan = RomfsPlan {
+            dirs: vec![],
+            files: vec![
+                RomfsFile {
+                    relative: "large.bin".into(),
+                    offset: 0,
+                    size,
+                    table_record: 0,
+                },
+                RomfsFile {
+                    relative: "small.bin".into(),
+                    offset: size,
+                    size: 4096,
+                    table_record: 1,
+                },
+                RomfsFile {
+                    relative: "empty.bin".into(),
+                    offset: 0,
+                    size: 0,
+                    table_record: 2,
+                },
+            ],
+        };
+        let cancel = AtomicBool::new(false);
+        let jobs = plan_hybrid_romfs(&plan.files, &cancel)?;
+        assert_eq!(jobs.len(), 5);
+        let mut large = jobs
+            .iter()
+            .filter(|j| j.split)
+            .map(|j| (j.from, j.length))
+            .collect::<Vec<_>>();
+        large.sort_unstable();
+        assert_eq!(
+            large,
+            vec![
+                (0, PARALLEL_FILE_CHUNK),
+                (PARALLEL_FILE_CHUNK, PARALLEL_FILE_CHUNK),
+                (PARALLEL_FILE_CHUNK * 2, 37)
+            ]
+        );
+        let out = tmp.path().join("out");
+        fs::create_dir(&out)?;
+        assert_eq!(
+            extract_romfs_hybrid(&plan, 0, &out, &cancel, 4, false, || Ok(File::open(
+                &source
+            )?))?
+            .0,
+            5
+        );
+        assert_eq!(fs::metadata(out.join("large.bin"))?.len(), size);
+        assert_eq!(fs::metadata(out.join("empty.bin"))?.len(), 0);
+        let mut actual = File::open(out.join("large.bin"))?;
+        let mut reference = File::open(&source)?.take(size);
+        let mut a = Sha256::new();
+        let mut b = Sha256::new();
+        std::io::copy(&mut actual, &mut a)?;
+        std::io::copy(&mut reference, &mut b)?;
+        assert_eq!(a.finalize(), b.finalize());
+        assert_eq!(fs::read(out.join("small.bin"))?[1024], 6);
+        assert!(
+            extract_romfs_hybrid(&plan, 0, &out, &cancel, 4, false, || Ok(File::open(
+                &source
+            )?))
+            .is_err()
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert!(plan_hybrid_romfs(&plan.files, &cancel).is_err());
+        println!("STAGE2700_HYBRID exact=true jobs=5 large_ranges=3 small=1 empty=1");
+        Ok(())
+    }
+
+    #[test]
     fn parallel_romfs_large_single_file_disjoint_chunks_match_source() -> Result<()> {
         // A single large asset must be split among workers rather than
         // leaving AES-CTR decryption serialized on just one Rayon worker.
@@ -4378,6 +4611,91 @@ mod tests {
             );
         }
         assert_eq!(fs::read(&base)?, base_bytes);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Stage2800 independent sparse primary plus compressed overlay pairs"]
+    fn stage2680_sparse_primary_and_compressed_overlay_pair() -> Result<()> {
+        use crate::ops::native_nca_builder::repack_nca;
+        let root = std::env::current_dir()?.join("_qa/stage2800/pair");
+        let rows: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("results.json"))?)?;
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let cancel = AtomicBool::new(false);
+        let tmp = tempfile::tempdir()?;
+        let pairs = rows["pairs"].as_array().context("missing pairs")?;
+        assert_eq!(pairs.len(), 4);
+        for row in pairs {
+            assert_eq!(row["exit"], 0);
+            assert_eq!(row["exact"], true);
+            let name = row["case"].as_str().context("case missing")?;
+            let base = root.join(row["base"].as_str().context("base missing")?);
+            let patch = root.join(row["patch"].as_str().context("patch missing")?);
+            let raw = fs::read(&patch)?;
+            let braw = fs::read(&base)?;
+            let info = read_extraction_header(&raw, &keys)?;
+            assert!(supports_sparse_patch_exefs(&info, raw.len() as u64));
+            let reference = root.join(name);
+            let out = tmp.path().join(name);
+            let stats = unpack_patched_nca(&patch, &base, &out, &keys, &cancel, true, true)?;
+            assert_eq!(stats.total(), 7);
+            for item in walkdir::WalkDir::new(&reference) {
+                let item = item?;
+                if item.file_type().is_file() {
+                    let rel = item.path().strip_prefix(&reference)?;
+                    assert_eq!(fs::read(out.join(rel))?, fs::read(item.path())?);
+                }
+            }
+            fs::write(out.join("romfs/stage2800.txt"), b"verified paired edit")?;
+            let rebuilt = tmp.path().join(format!("{name}.nca"));
+            repack_nca(
+                &patch,
+                Some(&out.join("romfs")),
+                None,
+                &rebuilt,
+                &keys,
+                &cancel,
+            )?;
+            let check = tmp.path().join(format!("{name}-check"));
+            unpack_nca_selected(&rebuilt, &check, &keys, &cancel, true, true)?;
+            for item in walkdir::WalkDir::new(&out) {
+                let item = item?;
+                if item.file_type().is_file() {
+                    let rel = item.path().strip_prefix(&out)?;
+                    assert_eq!(fs::read(check.join(rel))?, fs::read(item.path())?);
+                }
+            }
+            if let Some(dir) = std::env::var_os("NSRP_STAGE2680_OUTPUT") {
+                let dest = PathBuf::from(dir).join(format!("{name}.nca"));
+                ensure!(!dest.exists(), "export already exists");
+                fs::copy(&rebuilt, dest)?;
+            }
+            let pf = &info.decrypted_header[0x400..0x600];
+            let physical = read_u64(pf, 0x168)?;
+            for (i, offset) in [
+                physical,
+                physical + read_u64(pf, 0x148)?,
+                info.sections.iter().find(|s| s.index == 1).unwrap().offset,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut bad = raw.clone();
+                bad[offset as usize] ^= 0x80;
+                let source = tmp.path().join(format!("{name}-bad-{i}.nca"));
+                fs::write(&source, bad)?;
+                let rejected = tmp.path().join(format!("{name}-reject-{i}"));
+                assert!(
+                    unpack_patched_nca(&source, &base, &rejected, &keys, &cancel, true, true)
+                        .is_err()
+                );
+                assert!(!rejected.exists());
+            }
+            assert_eq!(fs::read(&base)?, braw);
+            assert_eq!(fs::read(&patch)?, raw);
+            println!("STAGE2680_PAIR {name} exact=true rebuilt=true corruptions_rejected=3");
+        }
         Ok(())
     }
 

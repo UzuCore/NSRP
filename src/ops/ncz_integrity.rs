@@ -12,7 +12,7 @@ use crate::{
     keys::KeySet,
     ops::{
         cnmt::{CnmtInfo, extract_and_parse_cnmts_best_effort, is_cnmt_container_entry},
-        container::{ContainerEntry, extract_entry, list_entries},
+        container::{ContainerEntry, list_entries},
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -192,25 +192,27 @@ pub(crate) fn materialize_entry_verified(
     cancel: &AtomicBool,
 ) -> Result<Option<NczVerification>> {
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    if !entry.name.to_ascii_lowercase().ends_with(".ncz") {
-        extract_entry(input, entry, output, cancel)?;
-        return Ok(None);
-    }
+    let is_ncz = entry.name.to_ascii_lowercase().ends_with(".ncz");
     ensure!(
         !crate::atomic_file::same_file(input, output)?,
-        "NCZ output aliases source"
+        "Materialization output aliases source"
     );
-    let mut reader = BufReader::with_capacity(2 * 1024 * 1024, File::open(input)?);
-    let source_len = reader.get_ref().metadata()?.len();
+    let file = crate::atomic_file::open_stable_input(input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+    let mut reader = BufReader::with_capacity(2 * 1024 * 1024, file);
     ensure!(
         entry
             .offset
             .checked_add(entry.size)
-            .is_some_and(|end| end <= source_len),
-        "NCZ materialization exceeds source bounds"
+            .is_some_and(|end| end <= stamp.length),
+        "Materialization exceeds source bounds"
     );
-    let size =
-        crate::formats::ncz_stream::reconstructed_nca_size(&mut reader, entry.offset, entry.size)?;
+    let prepared = is_ncz
+        .then(|| {
+            crate::formats::ncz_stream::prepare_ncz_region(&mut reader, entry.offset, entry.size)
+        })
+        .transpose()?;
+    let size = prepared.as_ref().map_or(entry.size, |p| p.size());
     if let Some(record) = expected {
         crate::integrity::require_match(
             record.size == size,
@@ -226,38 +228,61 @@ pub(crate) fn materialize_entry_verified(
     let mut stage = tempfile::Builder::new()
         .prefix("nsrp_materialize_")
         .tempfile_in(parent)?;
-    let written = {
-        let mut out = BufWriter::with_capacity(2 * 1024 * 1024, stage.as_file_mut());
-        let written = crate::formats::ncz_stream::decompress_ncz_region_to_nca(
+    let result = if let Some(prepared) = prepared {
+        let written = {
+            let mut out = BufWriter::with_capacity(2 * 1024 * 1024, stage.as_file_mut());
+            let written = crate::formats::ncz_stream::restore_prepared_ncz_region(
+                &mut reader,
+                prepared,
+                &mut out,
+                cancel,
+                |_, _| {},
+            )?;
+            out.flush()?;
+            written
+        };
+        ensure!(
+            written == size && stage.as_file().metadata()?.len() == size,
+            "NCZ materialized length mismatch"
+        );
+        expected
+            .map(|record| {
+                verify_decoded_ncz(
+                    &mut reader,
+                    entry.offset,
+                    entry.size,
+                    stage.as_file_mut(),
+                    0,
+                    size,
+                    record,
+                    keys,
+                    cancel,
+                )
+            })
+            .transpose()?
+    } else {
+        // Raw members are verified against available CNMT digests too.
+        // Preserve historical header compatibility through the existing
+        // exact/legacy verifier, not a separate unverified copy route.
+        let mut out = BufWriter::with_capacity(2 * 1024 * 1024, stage.reopen()?);
+        let result = copy_raw_member_verified(
             &mut reader,
             entry.offset,
-            entry.size,
+            size,
             &mut out,
+            expected,
+            keys,
+            &mut vec![0; 2 * 1024 * 1024],
             cancel,
-            |_, _| {},
         )?;
         out.flush()?;
-        written
+        result
     };
     ensure!(
-        written == size && stage.as_file().metadata()?.len() == size,
-        "NCZ materialized length mismatch"
+        stage.as_file().metadata()?.len() == size,
+        "Materialized length mismatch"
     );
-    let result = expected
-        .map(|record| {
-            verify_decoded_ncz(
-                &mut reader,
-                entry.offset,
-                entry.size,
-                stage.as_file_mut(),
-                0,
-                size,
-                record,
-                keys,
-                cancel,
-            )
-        })
-        .transpose()?;
+    crate::atomic_file::check_stable_input(input, reader.get_ref(), &stamp)?;
     stage.as_file().sync_all()?;
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     stage
@@ -496,6 +521,51 @@ mod tests {
             Some(NczVerification::Exact)
         );
         assert_eq!(fs::read(output)?, f.nca);
+        Ok(())
+    }
+
+    #[test]
+    fn stage2740_raw_materialization_validates_cnmt_before_publish() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("package.nsp");
+        let output = temp.path().join("member.nca");
+        let bytes = b"raw entry with independent digest";
+        let mut data = b"prefix".to_vec();
+        data.extend(bytes);
+        data.extend(b"suffix");
+        fs::write(&source, &data)?;
+        fs::write(&output, b"previous")?;
+        let entry = ContainerEntry {
+            name: "test.nca".into(),
+            offset: 6,
+            size: bytes.len() as u64,
+        };
+        let record = ExpectedNca {
+            size: entry.size,
+            hash: Sha256::digest(bytes).into(),
+            title_id: None,
+        };
+        let mut wrong = record.clone();
+        wrong.hash[0] ^= 1;
+        let cancel = AtomicBool::new(false);
+        assert!(
+            materialize_entry_verified(&source, &entry, &output, Some(&wrong), None, &cancel)
+                .is_err()
+        );
+        wrong = record.clone();
+        wrong.size += 1;
+        assert!(
+            materialize_entry_verified(&source, &entry, &output, Some(&wrong), None, &cancel)
+                .is_err()
+        );
+        assert!(materialize_entry_verified(&source, &entry, &source, None, None, &cancel).is_err());
+        assert_eq!(fs::read(&output)?, b"previous");
+        assert_eq!(
+            materialize_entry_verified(&source, &entry, &output, Some(&record), None, &cancel)?,
+            Some(NczVerification::Exact)
+        );
+        assert_eq!(fs::read(&output)?, bytes);
+        assert_eq!(fs::read(&source)?, data);
         Ok(())
     }
 

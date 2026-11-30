@@ -220,6 +220,7 @@ pub fn patch_packages(
         &sources[base.source],
         &base_program,
         &base_program_path,
+        keys,
         cancel,
     )?;
     let target_program_path = if let Some(update) = &update {
@@ -228,6 +229,7 @@ pub fn patch_packages(
             &sources[update.source],
             update_program.as_ref().unwrap(),
             &path,
+            keys,
             cancel,
         )?;
         path
@@ -608,6 +610,7 @@ fn materialize_named(
     source: &SourcePackage,
     name: &str,
     output: &Path,
+    keys: &KeySet,
     cancel: &AtomicBool,
 ) -> Result<()> {
     let entry = resolve_content_entry(&source.entries, name)
@@ -618,7 +621,7 @@ fn materialize_named(
         entry,
         output,
         expected.get(&name.to_ascii_lowercase()),
-        None,
+        Some(keys),
         cancel,
     )
     .map(|_| ())

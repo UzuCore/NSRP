@@ -8,7 +8,10 @@ const BLUE: Color32 = Color32::from_rgb(9, 105, 218);
 const BG: Color32 = Color32::from_gray(240);
 const PANEL: Color32 = Color32::from_gray(249);
 const HEADER: Color32 = Color32::from_gray(245);
-const BORDER: Color32 = Color32::from_gray(184);
+const BORDER: Color32 = Color32::from_gray(205);
+const CONTROL_BORDER: Color32 = Color32::from_rgb(174, 183, 194);
+const TRACK: Color32 = Color32::from_rgb(153, 164, 177);
+const ROW_SELECT: Color32 = Color32::from_rgb(221, 236, 253);
 const RED: Color32 = Color32::from_rgb(198, 46, 52);
 const TAB_NAMES: [&str; 9] = [
     "패치",
@@ -34,28 +37,62 @@ impl View {
     pub(super) fn new(app: AppWindow, ctx: &egui::Context) -> Self {
         let mut style = (*ctx.global_style()).clone();
         style.spacing.item_spacing = vec2(5., 4.);
-        style.spacing.button_padding = vec2(8., 3.);
+        style.spacing.button_padding = vec2(6., 3.);
+        style.spacing.interact_size = vec2(40., 22.);
+        style.spacing.icon_width = 14.;
+        style.spacing.icon_width_inner = 9.;
+        style.spacing.icon_spacing = 5.;
+        style.spacing.slider_rail_height = 4.;
+        style.spacing.scroll.bar_width = 9.;
+        style.spacing.scroll.dormant_handle_opacity = 0.65;
+        style.spacing.scroll.active_handle_opacity = 0.85;
         style.visuals = egui::Visuals::light();
-        style.visuals.selection.bg_fill = Color32::from_rgb(220, 236, 255);
+        style.visuals.selection.bg_fill = ROW_SELECT;
         style.visuals.selection.stroke = Stroke::new(1., BLUE);
-        style.visuals.widgets.inactive.corner_radius = 3.into();
-        style.visuals.widgets.hovered.corner_radius = 3.into();
-        style.visuals.widgets.active.corner_radius = 3.into();
         style.visuals.panel_fill = BG;
         style.visuals.window_fill = Color32::WHITE;
+        style.visuals.extreme_bg_color = Color32::WHITE;
         style.visuals.override_text_color = Some(Color32::from_rgb(32, 33, 36));
-        style.visuals.widgets.inactive.bg_fill = Color32::from_gray(253);
-        style.visuals.widgets.inactive.bg_stroke = Stroke::new(1., Color32::from_gray(192));
-        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(240, 246, 252);
-        style.visuals.widgets.hovered.bg_stroke = Stroke::new(1., BLUE);
-        style.visuals.widgets.active.bg_fill = Color32::from_rgb(230, 238, 248);
-        style.visuals.widgets.active.bg_stroke = Stroke::new(1., BLUE);
+        // Buttons paint weak_bg_fill; tracks and selection controls use bg_fill.
+        for (widget, fill, border) in [
+            (
+                &mut style.visuals.widgets.inactive,
+                Color32::WHITE,
+                CONTROL_BORDER,
+            ),
+            (
+                &mut style.visuals.widgets.hovered,
+                Color32::from_rgb(239, 246, 255),
+                BLUE,
+            ),
+            (
+                &mut style.visuals.widgets.active,
+                Color32::from_rgb(222, 236, 254),
+                BLUE,
+            ),
+        ] {
+            widget.corner_radius = 4.into();
+            widget.weak_bg_fill = fill;
+            widget.bg_fill = fill;
+            widget.bg_stroke = Stroke::new(1., border);
+            widget.fg_stroke = Stroke::new(1.5, Color32::from_rgb(49, 59, 70));
+            widget.expansion = 0.;
+        }
+        style.visuals.widgets.open.weak_bg_fill = Color32::WHITE;
+        style.visuals.widgets.open.bg_fill = Color32::WHITE;
+        style.visuals.widgets.open.bg_stroke = Stroke::new(1., BLUE);
         style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1., BORDER);
         for font in style.text_styles.values_mut() {
+            font.size = 13.;
+        }
+        if let Some(font) = style.text_styles.get_mut(&egui::TextStyle::Small) {
+            font.size = 11.;
+        }
+        if let Some(font) = style.text_styles.get_mut(&egui::TextStyle::Button) {
             font.size = 12.;
         }
         if let Some(font) = style.text_styles.get_mut(&egui::TextStyle::Heading) {
-            font.size = 14.;
+            font.size = 15.;
         }
         ctx.set_global_style(style);
         Self {
@@ -89,13 +126,7 @@ impl View {
             if locked {
                 tab_ui.disable();
             }
-            let button = Button::new(*name)
-                .fill(if index as i32 == tab { PANEL } else { BG })
-                .stroke(Stroke::new(1., Color32::from_gray(220)))
-                .corner_radius(0)
-                .selected(index as i32 == tab)
-                .min_size(r.size());
-            if tab_ui.put(r, button).clicked() {
+            if tab_button(&mut tab_ui, r, name, index as i32 == tab).clicked() {
                 app.invoke_select_tab(index as i32);
             }
             x += w;
@@ -112,7 +143,7 @@ impl View {
         }
         let mut form = child(
             &mut background,
-            rect(base, 0., 0., 829., 611.),
+            rect(base, 0., 0., 829., 617.),
             ("form", tab),
         );
         if locked {
@@ -202,10 +233,7 @@ impl View {
     }
     fn patch(&self, ui: &mut Ui, b: egui::Pos2, app: &AppWindow) {
         self.input(ui, b, app, 0, 136.);
-        ui.put(
-            rect(b, 20., 184., 789., 20.),
-            Label::new("패치 파일 (ZIP·7z·폴더)").halign(Align::Center),
-        );
+        text(ui, b, 20., 184., 789., "패치 파일 (ZIP·7z·폴더)", true);
         let mut selected = app.get_patch_current();
         path_list(
             ui,
@@ -231,13 +259,14 @@ impl View {
             "patch-analysis",
             &app.get_patch_analysis_text(),
         );
-        text(ui, b, 20., 490., 109., "ZIP·7z 암호", false);
+        text(ui, b, 20., 490., 196., "ZIP·7z 암호", false);
         let mut password = app.get_zip_password();
-        ui.put(
-            rect(b, 135., 490., 200., 22.),
-            TextEdit::singleline(&mut password)
-                .password(true)
-                .id_salt("password"),
+        field(
+            ui,
+            rect(b, 224., 490., 230., 24.),
+            "password",
+            &mut password,
+            true,
         );
         app.set_zip_password(password);
         text(
@@ -245,17 +274,17 @@ impl View {
             b,
             20.,
             518.,
-            162.,
+            196.,
             "필요 펌웨어 버전 (버전 무시)",
             false,
         );
-        let mut combo = child(ui, rect(b, 188., 518., 230., 22.), "firmware");
+        let mut combo = child(ui, rect(b, 224., 518., 230., 24.), "firmware");
         if !app.get_patch_version_enabled() {
             combo.disable();
         }
         let choices = app.get_firmware_choices();
         egui::ComboBox::from_id_salt("firmware-choices")
-            .width(220.)
+            .width(230.)
             .selected_text(app.get_required_system_version_display())
             .show_ui(&mut combo, |ui| {
                 for i in 0..choices.row_count() {
@@ -290,9 +319,12 @@ impl View {
         {
             let y = 124. + idx as f32 * 28.;
             text(&mut editable, b, 20., y, 100., label, false);
-            editable.put(
-                rect(b, 126., y, 683., 22.),
-                TextEdit::singleline(&mut value).id_salt(("title", idx)),
+            field(
+                &mut editable,
+                rect(b, 126., y, 683., 24.),
+                ("title", idx),
+                &mut value,
+                false,
             );
             match idx {
                 0 => app.set_title_english(value),
@@ -391,16 +423,7 @@ impl View {
             if counts[i] == 0 {
                 c.disable();
             }
-            if c.put(
-                r,
-                Button::new(labels[i])
-                    .fill(if inner == i as i32 { PANEL } else { BG })
-                    .corner_radius(0)
-                    .selected(inner == i as i32)
-                    .min_size(r.size()),
-            )
-            .clicked()
-            {
+            if tab_button(&mut c, r, labels[i], inner == i as i32).clicked() {
                 app.set_analyze_inner_tab(i as i32);
             }
             x += widths[i];
@@ -555,24 +578,28 @@ impl View {
         }
         if tab == 5 {
             let mut level = app.get_compression_level();
-            text(ui, b, 20., 482., 36., "압축률", false);
-            slider(ui, b, 62., 482., &mut level, 23.);
+            text(ui, b, 20., 482., 42., "압축률", false);
+            slider(ui, b, 68., 482., &mut level, 23.);
             app.set_compression_level(level);
             text(
                 ui,
                 b,
-                268.,
+                276.,
                 482.,
-                100.,
-                &format!("{}", level.round() as i32),
-                false,
+                145.,
+                &format!(
+                    "{} ({})",
+                    level.round() as i32,
+                    compression_description(level)
+                ),
+                true,
             );
         }
         if matches!(tab, 5..=7) {
             let (label, x, y, w) = if tab == 7 {
-                ("압축 해제 스레드", 118., 474., 92.)
+                ("압축 해제 스레드", 130., 474., 104.)
             } else {
-                ("스레드", 62., 510., 36.)
+                ("스레드", 68., 510., 42.)
             };
             let mut threads = app.get_thread_count();
             text(ui, b, 20., y, w, label, false);
@@ -582,19 +609,19 @@ impl View {
             text(
                 ui,
                 b,
-                x + 206.,
+                x + 208.,
                 y,
                 110.,
-                &format!("{} / {}", threads.round() as i32, app.get_core_count()),
+                &format!("{} / {}", threads.round() as i32, max as i32),
                 false,
             );
         }
     }
     fn output(&self, ui: &mut Ui, b: egui::Pos2, app: &AppWindow) {
-        text(ui, b, 20., 548., 70., "출력 폴더", false);
+        text(ui, b, 20., 552., 74., "출력 폴더", false);
         read_only(
             ui,
-            rect(b, 98., 553., 613., 22.),
+            rect(b, 98., 552., 613., 24.),
             "output",
             &app.get_output_dir(),
         );
@@ -753,19 +780,22 @@ impl View {
     fn logs(&self, ui: &mut Ui, o: egui::Pos2, app: &AppWindow) {
         let p = rect(o, 850., 32., 540., 697.);
         panel(ui, p, PANEL);
-        text(ui, o, 858., 33., 400., "작업 로그", true);
+        ui.painter()
+            .rect_filled(rect(o, 851., 33., 538., 24.), 0., HEADER);
+        text(ui, o, 860., 34., 400., "작업 로그", true);
         if btn(ui, o, 1300., 33., 80., 23., "로그 지우기") {
             app.invoke_clear_log();
         }
         let r = rect(o, 852., 57., 534., 668.);
         panel(ui, r, Color32::WHITE);
-        let mut c = child(ui, r.shrink(4.), "logs");
+        let mut c = child(ui, r.shrink(5.), "logs");
+        c.spacing_mut().item_spacing.y = 0.;
         let rows = app.get_log_rows();
         ScrollArea::vertical()
             .id_salt("log-scroll")
             .auto_shrink([false, false])
             .stick_to_bottom(true)
-            .show_rows(&mut c, 16., rows.row_count(), |ui, range| {
+            .show_rows(&mut c, 19., rows.row_count(), |ui, range| {
                 for i in range {
                     if let Some(row) = rows.row_data(i) {
                         let color = match row.tone {
@@ -802,7 +832,11 @@ impl View {
             Align2::CENTER_CENTER,
             format!("{:.0}%", progress * 100.),
             egui::FontId::proportional(11.),
-            Color32::from_gray(48),
+            if progress >= 0.6 {
+                Color32::WHITE
+            } else {
+                Color32::from_gray(48)
+            },
         );
         ui.interact(
             bar,
@@ -1000,14 +1034,14 @@ fn child(ui: &mut Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Ui
     c
 }
 fn panel(ui: &Ui, r: Rect, fill: Color32) {
-    ui.painter().rect_filled(r, 0., fill);
+    ui.painter().rect_filled(r, 3., fill);
     ui.painter()
-        .rect_stroke(r, 0., Stroke::new(1., BORDER), StrokeKind::Inside);
+        .rect_stroke(r, 3., Stroke::new(1., BORDER), StrokeKind::Inside);
 }
 fn text(ui: &mut Ui, o: egui::Pos2, x: f32, y: f32, w: f32, s: &str, strong: bool) {
-    let r = rect(o, x, y, w, 20.);
+    let r = rect(o, x, y, w, 22.);
     let t = if strong {
-        RichText::new(s).strong()
+        RichText::new(s).size(14.).strong()
     } else {
         RichText::new(s)
     };
@@ -1024,10 +1058,57 @@ fn text(ui: &mut Ui, o: egui::Pos2, x: f32, y: f32, w: f32, s: &str, strong: boo
 }
 fn btn(ui: &mut Ui, o: egui::Pos2, x: f32, y: f32, w: f32, h: f32, s: &str) -> bool {
     let r = rect(o, x, y, w, h);
-    ui.put(r, Button::new(s).min_size(r.size())).clicked()
+    let mut c = child(ui, r, ("button", x.to_bits(), y.to_bits()));
+    c.spacing_mut().button_padding.x = 5.;
+    c.put(r, Button::new(s).truncate().min_size(r.size()))
+        .on_hover_text(s)
+        .clicked()
 }
 fn check(ui: &mut Ui, o: egui::Pos2, x: f32, y: f32, w: f32, s: &str, v: &mut bool) {
-    ui.put(rect(o, x, y, w, 20.), egui::Checkbox::new(v, s));
+    let r = rect(o, x, y, w, 22.);
+    let mut c = child(ui, r, ("check", x.to_bits(), y.to_bits()));
+    c.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.add(egui::Checkbox::new(v, RichText::new(s).size(12.)))
+            .on_hover_text(s);
+    });
+}
+fn tab_button(ui: &mut Ui, r: Rect, label: &str, selected: bool) -> egui::Response {
+    let response = ui.put(
+        r,
+        Button::new(
+            RichText::new(label)
+                .color(if selected {
+                    BLUE
+                } else {
+                    Color32::from_gray(66)
+                })
+                .strong(),
+        )
+        .fill(if selected { Color32::WHITE } else { BG })
+        .stroke(Stroke::new(1., BORDER))
+        .corner_radius(0)
+        .truncate()
+        .min_size(r.size()),
+    );
+    if selected {
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                pos2(r.left() + 1., r.bottom() - 3.),
+                pos2(r.right() - 1., r.bottom() - 1.),
+            ),
+            0.,
+            BLUE,
+        );
+    }
+    response
+}
+fn compression_description(value: f32) -> &'static str {
+    match value.round() as i32 {
+        1..=5 => "빠른 압축",
+        6..=15 => "일반 압축",
+        16..=19 => "고압축",
+        _ => "최대 압축",
+    }
 }
 fn path_list(
     ui: &mut Ui,
@@ -1038,16 +1119,24 @@ fn path_list(
 ) {
     panel(ui, r, Color32::WHITE);
     let mut c = child(ui, r.shrink(3.), id);
+    c.spacing_mut().item_spacing.y = 0.;
+    c.spacing_mut().button_padding = vec2(6., 1.);
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .id_salt(id)
-        .show_rows(&mut c, 18., rows.row_count(), |ui, range| {
+        .show_rows(&mut c, 22., rows.row_count(), |ui, range| {
             for i in range {
                 if let Some(row) = rows.row_data(i) {
                     let res = ui.add_sized(
-                        [ui.available_width(), 18.],
+                        [ui.available_width(), 22.],
                         Button::new(&row.text)
                             .selected(*selected == i as i32)
+                            .fill(if *selected == i as i32 {
+                                ROW_SELECT
+                            } else {
+                                Color32::WHITE
+                            })
+                            .stroke(Stroke::NONE)
                             .truncate(),
                     );
                     if res.clicked() {
@@ -1090,31 +1179,75 @@ fn picture(ui: &mut Ui, r: Rect, id: &str, img: Image, empty: &str) -> egui::Res
     }
     ui.interact(r, Id::unique(id), Sense::click())
 }
+fn field(
+    ui: &mut Ui,
+    r: Rect,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut String,
+    password: bool,
+) {
+    let mut c = child(ui, r, ("field", id));
+    c.put(
+        r,
+        TextEdit::singleline(value)
+            .desired_width(r.width())
+            .margin(egui::Margin::symmetric(6, 3))
+            .align(Align2::LEFT_CENTER)
+            .password(password),
+    );
+}
 fn read_only(ui: &mut Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Debug, value: &str) {
     let mut value = value;
-    ui.put(r, TextEdit::singleline(&mut value).id_salt(id))
-        .on_hover_text(value);
+    let mut c = child(ui, r, ("readonly", id));
+    c.put(
+        r,
+        TextEdit::singleline(&mut value)
+            .desired_width(r.width())
+            .margin(egui::Margin::symmetric(6, 3))
+            .align(Align2::LEFT_CENTER),
+    )
+    .on_hover_text(value);
 }
 fn slider(ui: &mut Ui, b: egui::Pos2, x: f32, y: f32, value: &mut f32, max: f32) {
-    let r = rect(b, x, y, 200., 22.);
-    let mut local = child(ui, r, ("slider", y as i32));
-    local.spacing_mut().slider_width = 186.;
+    let r = rect(b, x, y, 200., 24.);
+    let mut local = child(ui, r, ("slider", y.to_bits()));
+    if max <= 1. {
+        *value = 1.;
+        local.disable();
+    }
+    local.spacing_mut().slider_width = r.width();
+    local.spacing_mut().slider_rail_height = 4.;
+    let visuals = &mut local.style_mut().visuals;
+    visuals.selection.bg_fill = BLUE;
+    visuals.widgets.inactive.bg_fill = TRACK;
+    visuals.widgets.inactive.corner_radius = 2.into();
+    visuals.widgets.inactive.fg_stroke = Stroke::new(3., BLUE);
+    for widget in [&mut visuals.widgets.hovered, &mut visuals.widgets.active] {
+        widget.bg_fill = BLUE;
+        widget.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+        widget.expansion = 0.;
+    }
     local.put(
         r,
-        egui::Slider::new(value, 1.0..=max)
+        egui::Slider::new(value, 1.0..=max.max(1.))
             .integer()
+            .handle_shape(egui::style::HandleShape::Circle)
+            .trailing_fill(true)
             .show_value(false),
     );
 }
 fn column(ui: &mut Ui, base: egui::Pos2, x: f32, w: f32, h: f32, value: &str) {
-    ui.put(
-        rect(base, x, 0., w, h),
-        Label::new(value)
-            .truncate()
-            .halign(Align::Min)
-            .selectable(false),
-    )
-    .on_hover_text(value);
+    let r = rect(base, x, 0., w, h);
+    let mut c = child(ui, r, ("column", x.to_bits()));
+    c.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.add(
+            Label::new(value)
+                .truncate()
+                .halign(Align::Min)
+                .selectable(false),
+        )
+        .on_hover_text(value);
+    });
 }
 fn tree(
     ui: &mut Ui,
@@ -1147,8 +1280,10 @@ fn tree(
                         ui.allocate_exact_size(vec2(ui.available_width(), 18.), Sense::hover());
                     ui.push_id(i, |ui| {
                         if selectable && row.selected {
+                            ui.painter().rect_filled(row_rect, 0., ROW_SELECT);
+                        } else if i % 2 == 1 {
                             ui.painter()
-                                .rect_filled(row_rect, 0., Color32::from_gray(217));
+                                .rect_filled(row_rect, 0., Color32::from_gray(249));
                         }
                         let mut row_ui = child(ui, row_rect, ("row", i));
                         column(&mut row_ui, row_rect.min, 23., 293., 18., &row.name);
@@ -1414,6 +1549,53 @@ mod tests {
         let task = app.0.receiver.borrow().try_recv()?;
         task();
         assert_eq!(app.get_status_text(), "worker-complete");
+        Ok(())
+    }
+
+    #[test]
+    fn stage2780_slider_tracks_values_and_disabled_state() -> anyhow::Result<()> {
+        let app = AppWindow::new()?;
+        app.set_selected_tab(5);
+        app.set_core_count(12);
+        app.set_compression_level(18.);
+        app.set_thread_count(4.);
+        let ctx = egui::Context::default();
+        super::super::fonts::install(&ctx);
+        let mut view = View::new(AppWindow(app.0.clone()), &ctx);
+        frame(&ctx, &mut view, vec![]);
+        let output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1400., 760.))),
+                ..Default::default()
+            },
+            |ui| view.draw(ui),
+        );
+        // Check paint output, not just the existence of a Slider widget.
+        for y in [539., 567.] {
+            let range = rect(pos2(0., 0.), 80., y, 200., 24.);
+            for color in [TRACK, BLUE] {
+                assert!(
+                    output.shapes.iter().any(|s| {
+                        matches!(&s.shape, egui::epaint::Shape::Rect(r)
+                        if r.fill == color && range.contains_rect(r.rect)
+                            && s.clip_rect.contains_rect(r.rect))
+                    }),
+                    "missing visible slider color {color:?} at {y}"
+                );
+            }
+        }
+        click(&ctx, &mut view, 81., 551.);
+        assert_eq!(app.get_compression_level(), 1.);
+        click(&ctx, &mut view, 278., 551.);
+        assert_eq!(app.get_compression_level(), 23.);
+        click(&ctx, &mut view, 278., 579.);
+        assert_eq!(app.get_thread_count(), 13.);
+        click(&ctx, &mut view, 81., 579.);
+        assert_eq!(app.get_thread_count(), 1.);
+        app.set_busy(true);
+        frame(&ctx, &mut view, vec![]);
+        click(&ctx, &mut view, 278., 579.);
+        assert_eq!(app.get_thread_count(), 1.);
         Ok(())
     }
 

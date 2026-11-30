@@ -712,32 +712,36 @@ fn repack_nca_impl(
     // at a different physical offset. Authenticate every partition before
     // any edited result is written, including untouched RomFS data.
     let slots = sections.iter().map(|s| s.index).collect::<HashSet<_>>();
-    let sparse_program = info.content_type == 0
+    let sparse_patch = modified_romfs.is_some()
         && indexed_root.is_none()
-        && ((slots == HashSet::from([0, 2]) && modified_romfs.is_none())
-            || slots == HashSet::from([0, 1])
-            || slots == HashSet::from([0, 1, 2]))
-        && sections.iter().all(|s| {
-            let at = 0x400 + s.index * 0x200;
-            let fs = &info.decrypted_header[at..at + 0x200];
-            let integrity = if s.index == 1 {
-                fs[2..4] == [0, 3] && fs[0xc8..0xe8].iter().any(|&b| b != 0)
-            } else {
-                fs[2..4] == [1, 2]
-            };
-            integrity
-                && matches!(s.encryption_type, 1 | 3)
-                && fs[5] == 0
-                && fs[0x100..0x140].iter().all(|&b| b == 0)
-                && fs[0x1a0..0x200].iter().all(|&b| b == 0)
-                && (fs[0x178..0x1a0].iter().all(|&b| b == 0)
-                    || sparse_physical_extent(fs, s, &info, nca_size).is_some())
-        })
-        && sections.iter().any(|s| {
-            let at = 0x400 + s.index * 0x200;
-            sparse_physical_extent(&info.decrypted_header[at..at + 0x200], s, &info, nca_size)
-                .is_some()
-        });
+        && crate::ops::native_sparse::supports_sparse_patch_exefs(&info, nca_size);
+    let sparse_program = sparse_patch
+        || (info.content_type == 0
+            && indexed_root.is_none()
+            && ((slots == HashSet::from([0, 2]) && modified_romfs.is_none())
+                || slots == HashSet::from([0, 1])
+                || slots == HashSet::from([0, 1, 2]))
+            && sections.iter().all(|s| {
+                let at = 0x400 + s.index * 0x200;
+                let fs = &info.decrypted_header[at..at + 0x200];
+                let integrity = if s.index == 1 {
+                    fs[2..4] == [0, 3] && fs[0xc8..0xe8].iter().any(|&b| b != 0)
+                } else {
+                    fs[2..4] == [1, 2]
+                };
+                integrity
+                    && matches!(s.encryption_type, 1 | 3)
+                    && fs[5] == 0
+                    && fs[0x100..0x140].iter().all(|&b| b == 0)
+                    && fs[0x1a0..0x200].iter().all(|&b| b == 0)
+                    && (fs[0x178..0x1a0].iter().all(|&b| b == 0)
+                        || sparse_physical_extent(fs, s, &info, nca_size).is_some())
+            })
+            && sections.iter().any(|s| {
+                let at = 0x400 + s.index * 0x200;
+                sparse_physical_extent(&info.decrypted_header[at..at + 0x200], s, &info, nca_size)
+                    .is_some()
+            }));
     let mut physical_extents = Vec::with_capacity(sections.len());
     let mut prior_end = NCA_XTS_HEADER_SIZE as u64;
     let mut bktr_logical_sizes = [None::<u64>; 4];
@@ -867,7 +871,7 @@ fn repack_nca_impl(
             }
         } else if compressed_standalone_romfs
             || (xts_normal && fs[2] == 0)
-            || (sparse_program && fs[2] == 0)
+            || (sparse_program && fs[2] == 0 && !flatten_bktr)
         {
             let mut reader = if section.encryption_type == 2 {
                 SectionReader::new_xts_romfs(&mut input, 0, section, &info, keys)?

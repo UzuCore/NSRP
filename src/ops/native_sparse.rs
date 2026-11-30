@@ -212,6 +212,48 @@ pub(crate) fn sparse_physical_extent(
     ))
 }
 
+/// Independently qualified two-slot Program update: sparse primary PFS
+/// followed logically by a compressed Type4 overlay. The sparse physical
+/// storage follows the raw patch extent. No rights or unknown extensions
+/// are admitted by this special-case predicate.
+pub(crate) fn supports_sparse_patch_exefs(info: &NcaInfo, nca_size: u64) -> bool {
+    if info.content_type != 0
+        || info.sections.len() != 2
+        || info.rights_id.iter().any(|&b| b != 0)
+        || u64_at(&info.decrypted_header, 0x208) != nca_size
+    {
+        return false;
+    }
+    let Some(primary) = info.sections.iter().find(|s| s.index == 0) else {
+        return false;
+    };
+    let Some(overlay) = info.sections.iter().find(|s| s.index == 1) else {
+        return false;
+    };
+    let pf = &info.decrypted_header[0x400..0x600];
+    let of = &info.decrypted_header[0x600..0x800];
+    pf[2..4] == [1, 2]
+        && matches!(primary.encryption_type, 1 | 3)
+        && pf[0x178..0x1a0].iter().all(|&b| b == 0)
+        && of[2..6] == [0, 3, 4, 0]
+        && overlay.encryption_type == 4
+        && of[0xc8..0xe8].iter().any(|&b| b != 0)
+        && of[0x148..0x178].iter().all(|&b| b == 0)
+        && of[0x178..0x1a0].iter().any(|&b| b != 0)
+        && of[0x1a0..0x200].iter().all(|&b| b == 0)
+        && primary
+            .offset
+            .checked_add(primary.size)
+            .is_some_and(|end| end <= overlay.offset)
+        && sparse_physical_extent(pf, primary, info, nca_size).is_some_and(|(start, end)| {
+            end == nca_size
+                && overlay
+                    .offset
+                    .checked_add(overlay.size)
+                    .is_some_and(|oe| oe <= start)
+        })
+}
+
 /// A single authenticated sparse section can be rebuilt without moving
 /// unknown companion data. Require an exact physical end and common base.
 pub(crate) fn supports_sparse_rebuild(

@@ -78,6 +78,37 @@ struct RegionHeader {
     compressed_offset: u64,
 }
 
+/// One fully checked header/table for immediate decode on the same
+/// stable source handle. Private fields prevent bypassing preflight.
+pub(crate) struct PreparedNczRegion {
+    base: u64,
+    size: u64,
+    header: RegionHeader,
+    body_size: u64,
+}
+impl PreparedNczRegion {
+    pub(crate) fn size(&self) -> u64 {
+        NCZ_HEADER_SIZE as u64 + self.body_size
+    }
+}
+pub(crate) fn prepare_ncz_region<R: Read + Seek>(
+    reader: &mut R,
+    base: u64,
+    size: u64,
+) -> Result<PreparedNczRegion> {
+    let header = parse_region_header(reader, base, size)?;
+    let body_size = validated_ncz_body_size(&header.sections)?;
+    (NCZ_HEADER_SIZE as u64)
+        .checked_add(body_size)
+        .context("NCZ reconstructed NCA size overflow")?;
+    Ok(PreparedNczRegion {
+        base,
+        size,
+        header,
+        body_size,
+    })
+}
+
 /// Read only bounded NCZ metadata to predict the reconstructed NCA size.
 /// This does not allocate/decode the NCA body and can reject unsupported
 /// XCI capacity tiers before creating multi-gigabyte temporary files.
@@ -86,11 +117,7 @@ pub(crate) fn reconstructed_nca_size<R: Read + Seek>(
     ncz_base: u64,
     ncz_size: u64,
 ) -> Result<u64> {
-    let header = parse_region_header(reader, ncz_base, ncz_size)?;
-    let body = validated_ncz_body_size(&header.sections)?;
-    (NCZ_HEADER_SIZE as u64)
-        .checked_add(body)
-        .context("NCZ reconstructed NCA size overflow")
+    Ok(prepare_ncz_region(reader, ncz_base, ncz_size)?.size())
 }
 
 /// NCZ가 NSP/NSZ 내부에 있어도 전체 엔트리를 메모리에 올리지 않고 NCA로 복원한다.
@@ -100,7 +127,7 @@ pub fn decompress_ncz_region_to_nca<R, W, F>(
     ncz_size: u64,
     out: &mut W,
     cancel: &AtomicBool,
-    mut progress: F,
+    progress: F,
 ) -> Result<u64>
 where
     R: Read + Seek,
@@ -108,8 +135,28 @@ where
     F: FnMut(u64, u64),
 {
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    let header = parse_region_header(reader, ncz_base, ncz_size)?;
-    let body_expected = validated_ncz_body_size(&header.sections)?;
+    let prepared = prepare_ncz_region(reader, ncz_base, ncz_size)?;
+    restore_prepared_ncz_region(reader, prepared, out, cancel, progress)
+}
+
+pub(crate) fn restore_prepared_ncz_region<R, W, F>(
+    reader: &mut R,
+    prepared: PreparedNczRegion,
+    out: &mut W,
+    cancel: &AtomicBool,
+    mut progress: F,
+) -> Result<u64>
+where
+    R: Read + Seek,
+    W: Write,
+    F: FnMut(u64, u64),
+{
+    let PreparedNczRegion {
+        base: ncz_base,
+        size: ncz_size,
+        header,
+        body_size: body_expected,
+    } = prepared;
     // parse_region_header validates the complete block geometry and
     // compressed extent before we expose even the reconstructed header.
     ensure!(
