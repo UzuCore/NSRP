@@ -65,6 +65,217 @@ fn stage590_reference(
 }
 
 #[test]
+#[ignore = "independent Stage900 compressed Type6 and mixed Manual fixtures"]
+fn stage845_compressed_skip_layer_program_rebuild() -> Result<()> {
+    let root = std::env::current_dir()?.join("_qa/stage900");
+    let prod = root.join("synthetic.keys");
+    let keys = KeySet::load(&prod, None)?;
+    let cancel = AtomicBool::new(false);
+    let temp = tempfile::tempdir()?;
+    let source = root.join("compressed_program_patch.nca");
+    let base = root.join("compressed_program_base.nca");
+    let before = fs::read(&source)?;
+    let base_before = fs::read(&base)?;
+    let extracted = temp.path().join("source");
+    let stats = crate::ops::native_fs::unpack_patched_nca(
+        &source, &base, &extracted, &keys, &cancel, true, true,
+    )?;
+    assert_eq!((stats.romfs_files, stats.pfs0_files), (4, 4));
+    let romfs = extracted.join("romfs");
+    let exefs = extracted.join("exefs");
+    assert_eq!(
+        stage590_tree(&romfs)?,
+        stage590_tree(&root.join("manual/reference/romfs"))?
+    );
+    fs::write(romfs.join("stage845.txt"), b"native compressed Type6")?;
+    fs::write(exefs.join("main"), b"modified synthetic main")?;
+    let output = temp.path().join("rebuilt.nca");
+    let rebuilt = repack_nca(&source, Some(&romfs), Some(&exefs), &output, &keys, &cancel)?;
+    assert_eq!((rebuilt.romfs_files, rebuilt.exefs_files), (5, 4));
+    let after = fs::read(&output)?;
+    let info = decrypt_header(&after, &keys)?;
+    assert_eq!(&info.decrypted_header[0x602..0x606], &[0, 3, 3, 0]);
+    assert!(info.decrypted_header[0x700..0x740].iter().all(|&b| b == 0));
+    assert!(info.decrypted_header[0x778..0x7a0].iter().all(|&b| b == 0));
+    let native = temp.path().join("native");
+    crate::ops::native_fs::unpack_nca(&output, &native, &keys, &cancel)?;
+    assert_eq!(
+        stage590_tree(&romfs)?,
+        stage590_tree(&native.join("romfs"))?
+    );
+    assert_eq!(
+        stage590_tree(&exefs)?,
+        stage590_tree(&native.join("exefs"))?
+    );
+    // The synthetic NPDM is intentionally not a signed executable descriptor.
+    // Verify and read each filesystem, then require the exact expected
+    // NPDM-only diagnostic after all file bytes have been extracted.
+    stage900_program_reference(
+        &output,
+        &prod,
+        &temp.path().join("oracle"),
+        temp.path(),
+        false,
+    )?;
+    assert_eq!(
+        stage590_tree(&romfs)?,
+        stage590_tree(&temp.path().join("oracle/romfs"))?
+    );
+    assert_eq!(
+        stage590_tree(&exefs)?,
+        stage590_tree(&temp.path().join("oracle/section0"))?
+    );
+    assert_eq!(fs::read(&source)?, before);
+    assert_eq!(fs::read(&base)?, base_before);
+    println!("STAGE845 compressed_type6=PASS native_and_reference_exact=true");
+    Ok(())
+}
+
+fn stage900_program_reference(
+    source: &Path,
+    prod: &Path,
+    output: &Path,
+    work: &Path,
+    companion: bool,
+) -> Result<()> {
+    fs::create_dir_all(output)?;
+    let helper = std::env::current_dir()?.join("bin/hactoolnet.exe");
+    let profile = work.join("profile");
+    fs::create_dir_all(&profile)?;
+    let mut cmd = std::process::Command::new(helper);
+    cmd.current_dir(work)
+        .env("HOME", &profile)
+        .env("USERPROFILE", &profile)
+        .env("LOCALAPPDATA", &profile)
+        .env("APPDATA", &profile)
+        .args(["-k"])
+        .arg(prod)
+        .args(["--disablekeywarns", "--enablehash", "--verify", "-t", "nca"])
+        .arg("--section0dir")
+        .arg(output.join("section0"))
+        .arg("--section1dir")
+        .arg(output.join("romfs"));
+    if companion {
+        cmd.arg("--section2dir").arg(output.join("section2"));
+    }
+    let result = cmd.arg(source).output()?;
+    fs::write(work.join("oracle.stdout"), &result.stdout)?;
+    fs::write(work.join("oracle.stderr"), &result.stderr)?;
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stdout.contains("Verifying section 0...") && stdout.contains("Verifying section 1..."));
+    if companion {
+        assert!(stdout.contains("Verifying section 2..."));
+    }
+    if !result.status.success() {
+        assert!(
+            stderr.contains("NPDM Stream doesn't contain NPDM file!"),
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.lines().filter(|l| l.contains("ERROR:")).count(),
+            1,
+            "{stderr}"
+        );
+    }
+    assert!(
+        !stdout.contains("Hash verification failed")
+            && !stderr.contains("Hash verification failed")
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "independent Stage900 compound plain/CTR/XTS and compressed PFS0 fixtures"]
+fn stage867_program_compound_partition_rebuild() -> Result<()> {
+    let root = std::env::current_dir()?.join("_qa/stage900");
+    let prod = root.join("synthetic.keys");
+    let keys = KeySet::load(&prod, None)?;
+    let temp = tempfile::tempdir()?;
+    let cancel = AtomicBool::new(false);
+    for case in [
+        "xts_primary",
+        "compressed_primary",
+        "plain_primary",
+        "compressed_xts",
+    ] {
+        let fixture = root.join("program").join(case);
+        let source = fixture.join("source.nca");
+        let original = fs::read(&source)?;
+        let work = temp.path().join(case);
+        fs::create_dir(&work)?;
+        let selected = work.join("selected");
+        let stats = crate::ops::native_fs::unpack_nca_selected(
+            &source, &selected, &keys, &cancel, true, true,
+        )?;
+        assert_eq!((stats.romfs_files, stats.pfs0_files), (4, 4));
+        let exefs = selected.join("exefs");
+        let romfs = selected.join("romfs");
+        assert_eq!(
+            stage590_tree(&exefs)?,
+            stage590_tree(&fixture.join("reference/section0"))?
+        );
+        assert_eq!(
+            stage590_tree(&romfs)?,
+            stage590_tree(&fixture.join("reference/romfs"))?
+        );
+        let generic = work.join("generic");
+        crate::ops::native_fs::unpack_nca(&source, &generic, &keys, &cancel)?;
+        assert_eq!(
+            stage590_tree(&generic.join("section2"))?,
+            stage590_tree(&fixture.join("reference/section2"))?
+        );
+        fs::write(exefs.join("main"), vec![0x45; 98304])?;
+        fs::write(exefs.join("extra.bin"), vec![0x77; 180000])?;
+        let output = work.join("rebuilt.nca");
+        let stats = repack_nca(&source, None, Some(&exefs), &output, &keys, &cancel)?;
+        assert_eq!(stats.exefs_files, 5);
+        let native = work.join("rebuilt");
+        crate::ops::native_fs::unpack_nca(&output, &native, &keys, &cancel)?;
+        assert_eq!(
+            stage590_tree(&native.join("section0"))?,
+            stage590_tree(&exefs)?
+        );
+        assert_eq!(
+            stage590_tree(&native.join("romfs"))?,
+            stage590_tree(&romfs)?
+        );
+        assert_eq!(
+            stage590_tree(&native.join("section2"))?,
+            stage590_tree(&generic.join("section2"))?
+        );
+        let reference = work.join("oracle");
+        stage900_program_reference(&output, &prod, &reference, &work, true)?;
+        for name in ["section0", "romfs", "section2"] {
+            assert_eq!(
+                stage590_tree(&native.join(name))?,
+                stage590_tree(&reference.join(name))?
+            );
+        }
+        let before = decrypt_header(&original, &keys)?;
+        let companion = before.sections.iter().find(|s| s.index == 2).unwrap();
+        let mut corrupt = original.clone();
+        corrupt[companion.offset as usize] ^= 1;
+        let bad = work.join("bad.nca");
+        fs::write(&bad, corrupt)?;
+        let rejected = work.join("rejected");
+        let error =
+            crate::ops::native_fs::unpack_nca_selected(&bad, &rejected, &keys, &cancel, true, true)
+                .unwrap_err();
+        assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+        assert!(!rejected.exists());
+        let rejected_nca = work.join("rejected.nca");
+        assert!(repack_nca(&bad, None, Some(&exefs), &rejected_nca, &keys, &cancel).is_err());
+        assert!(!rejected_nca.exists());
+        assert_eq!(fs::read(&source)?, original);
+        println!(
+            "STAGE867 {case} selected=8 rebuilt=11 independent_exact=true corruption_rejected=true"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "independent skip-layer fixtures; rebuilt standard CTR verified with LibHac"]
 fn stage786_skip_layer_rebuild_roundtrip() -> Result<()> {
     let qa = std::env::current_dir()?.join("_qa");

@@ -516,14 +516,22 @@ fn original_is_exefs(
         if section.encryption_type != 2 {
             verify_partitionfs_hashes(&mut reader, fs_header, section.size, Some(cancel))?;
         }
-        Pfs0Index::parse_verified_partition(&mut reader, at, size)?
+        if fs_header[0x178..0x1a0].iter().any(|b| *b != 0) {
+            let mut logical =
+                CompressedBktrReader::open_standalone(reader, fs_header, section.size)?;
+            let length = logical.logical_size();
+            Pfs0Index::parse_verified_partition(&mut logical, 0, length)?
+        } else {
+            Pfs0Index::parse_verified_partition(&mut reader, at, size)?
+        }
     } else {
         Pfs0Index::parse_reader(&mut reader, at, size)?
     };
-    Ok(index
-        .entries
-        .iter()
-        .any(|e| matches!(e.name.as_str(), "main" | "main.npdm" | "rtld")))
+    Ok(index.entries.iter().any(|e| {
+        ["main", "main.npdm", "rtld", "sdk"]
+            .iter()
+            .any(|n| e.name.eq_ignore_ascii_case(n))
+    }))
 }
 
 fn copy_nca_section(
@@ -729,11 +737,19 @@ fn repack_nca_impl(
             && matches!(section.encryption_type, 1..=3)
             && fs[0xc8..0xe8].iter().any(|b| *b != 0)
             && validate_standalone_compressed_layout(fs, section.size).is_ok();
+        let compressed_program_pfs = info.content_type == 0
+            && (fs[2], fs[3]) == (1, 2)
+            && matches!(section.encryption_type, 1..=3)
+            && fs[0x178..0x1a0].iter().any(|b| *b != 0)
+            && validate_standalone_compressed_layout(fs, section.size).is_ok()
+            && partitionfs_integrity_required(
+                fs,
+                &info.decrypted_header[0x280 + section.index * 32..0x2a0 + section.index * 32],
+            )?;
         let plain_indirect =
             section.encryption_type == 1 && plain_indirect_extent(fs, section.size).is_some();
-        let skip_indirect = section.encryption_type == 6
-            && supports_skip_hash_indirect(fs, section.size)
-            && fs[0x178..0x1a0].iter().all(|b| *b == 0);
+        let skip_indirect =
+            section.encryption_type == 6 && supports_skip_hash_indirect(fs, section.size);
         let skip_standalone = skip_hash_romfs_prefix(fs, section).is_some()
             && (modified_romfs.is_some() || indexed_root.is_some());
         let flatten_bktr = (section.encryption_type == 4 || plain_indirect || skip_indirect)
@@ -753,6 +769,7 @@ fn repack_nca_impl(
                 || flatten_bktr
                 || xts_normal
                 || compressed_control
+                || compressed_program_pfs
                 || sparse_control
                 || skip_standalone)
                 && section.encryption_type == fs[4]
@@ -853,8 +870,7 @@ fn repack_nca_impl(
         }
         let skip_crypto = if section.encryption_type == 6 {
             ensure!(
-                supports_skip_hash_indirect(fs_header, section.size)
-                    && fs_header[0x178..0x1a0].iter().all(|b| *b == 0),
+                supports_skip_hash_indirect(fs_header, section.size),
                 "Unqualified skip-layer indirect rebuild"
             );
             // Reuse the same bounded authenticated-overlay crypto lookup
@@ -1036,7 +1052,12 @@ fn repack_nca_impl(
             let dest = scratch
                 .path()
                 .join(format!("section_{}.bin", section.index));
-            let header = rebuild_exefs_section(fs_header, &image, &dest, cancel)?;
+            let mut normalized = fs_header.to_vec();
+            // The edited logical PFS0 has its own freshly built hash tree.
+            // A stale physical CompressionStorage descriptor would
+            // address the old compressed stream.
+            normalized[0x178..0x1a0].fill(0);
+            let header = rebuild_exefs_section(&normalized, &image, &dest, cancel)?;
             images.push(RebuiltSection {
                 index: section.index,
                 image: dest,

@@ -335,10 +335,9 @@ fn unpack_nca_region_selected(
     Ok(stats)
 }
 
-/// Independently verified retail Program shape: primary CTR ExeFS in
-/// slot 0 and a normal plaintext companion in slot 2. The builder copies
-/// the companion rather than replacing it with the edited ExeFS. Do not
-/// interpret arbitrary multi-PFS layouts or unauthenticated companions.
+/// Primary Program ExeFS is always slot zero. Authenticate every
+/// candidate PFS0, including XTS and compressed logical partitions, before
+/// selecting it. Companions must not claim any executable filenames.
 fn select_verified_program_exefs<R: Read + Seek>(
     file: &mut R,
     base: u64,
@@ -353,13 +352,12 @@ fn select_verified_program_exefs<R: Read + Seek>(
         .collect::<Vec<_>>();
     ensure!(
         info.content_type == 0
-            && partitions.len() == 2
+            && (2..=3).contains(&partitions.len())
+            && partitions.iter().all(|s| s.index <= 2)
+            && partitions.iter().any(|s| s.index == 0)
             && partitions
                 .iter()
-                .any(|s| s.index == 0 && s.encryption_type == 3)
-            && partitions
-                .iter()
-                .any(|s| s.index == 2 && s.encryption_type == 1),
+                .all(|s| matches!(s.encryption_type, 1..=3)),
         "Multiple PartitionFS sections require indexed extraction"
     );
     for section in partitions {
@@ -370,7 +368,8 @@ fn select_verified_program_exefs<R: Read + Seek>(
         validate_standard_storage(fs, section, &info.decrypted_header[hash_at..hash_at + 32])?;
         ensure!(
             fs[2..6] == [1, 2, section.encryption_type, 0]
-                && fs[0x148..0x200].iter().all(|b| *b == 0)
+                && fs[0x148..0x178].iter().all(|b| *b == 0)
+                && fs[0x1a0..0x200].iter().all(|b| *b == 0)
                 && partitionfs_integrity_required(
                     fs,
                     &info.decrypted_header[hash_at..hash_at + 32]
@@ -380,23 +379,41 @@ fn select_verified_program_exefs<R: Read + Seek>(
         let key = (section.encryption_type == 3)
             .then(|| derive_section_key(info, keys))
             .transpose()?;
-        let mut reader = SectionReader::new(&mut *file, base, section, key);
-        verify_partitionfs_hashes(&mut reader, fs, section.size, Some(cancel))?;
+        let mut reader = if section.encryption_type == 2 {
+            SectionReader::new_verified_xts_partition(
+                &mut *file,
+                base,
+                section,
+                info,
+                keys,
+                Some(cancel),
+            )?
+        } else {
+            let mut reader = SectionReader::new(&mut *file, base, section, key);
+            verify_partitionfs_hashes(&mut reader, fs, section.size, Some(cancel))?;
+            reader
+        };
         let offset = read_u64(fs, 0x40)?;
         let size = read_u64(fs, 0x48)?;
-        let index =
-            Pfs0Index::parse_verified_partition(&mut reader, offset, size).map_err(|error| {
-                if error.downcast_ref::<io::Error>().is_some() {
-                    error
-                } else {
-                    crate::integrity::require_match(
-                        false,
-                        "Authenticated Program partition index is invalid",
-                    )
-                    .unwrap_err()
-                    .context(error)
-                }
-            })?;
+        let parsed = if fs[0x178..0x1a0].iter().any(|b| *b != 0) {
+            let mut logical = CompressedBktrReader::open_standalone(reader, fs, section.size)?;
+            let size = logical.logical_size();
+            Pfs0Index::parse_verified_partition(&mut logical, 0, size)
+        } else {
+            Pfs0Index::parse_verified_partition(&mut reader, offset, size)
+        };
+        let index = parsed.map_err(|error| {
+            if error.downcast_ref::<io::Error>().is_some() {
+                error
+            } else {
+                crate::integrity::require_match(
+                    false,
+                    "Authenticated Program partition index is invalid",
+                )
+                .unwrap_err()
+                .context(error)
+            }
+        })?;
         let has = |name: &str| {
             index
                 .entries
@@ -966,18 +983,19 @@ pub fn unpack_patched_manual_from_package(
     let fs =
         &patch_info.decrypted_header[0x400 + section.index * 0x200..0x600 + section.index * 0x200];
     ensure!(
-        section.encryption_type == 4
-            && fs[2..5] == [0, 3, 4]
+        (section.encryption_type == 4 && fs[2..5] == [0, 3, 4]
+            || section.encryption_type == 6
+                && crate::formats::bktr::supports_skip_hash_indirect(fs, section.size))
             && matches!(fs[5], 0 | 1)
             && &fs[8..12] == b"IVFC"
-            && fs[0x148..0x1a0].iter().all(|byte| *byte == 0)
+            && fs[0x148..0x178].iter().all(|byte| *byte == 0)
             && (fs[5] != 0 || fs[0x1a0..0x1d0].iter().all(|byte| *byte == 0))
             && fs[0x1d0..0x200].iter().all(|byte| *byte == 0)
             && section
                 .offset
                 .checked_add(section.size)
                 .is_some_and(|end| end <= patch_size),
-        "Manual BKTR storage is not a qualified uncompressed type-4 variant"
+        "Manual BKTR storage is not a qualified type-4/type-6 variant"
     );
     let hash_offset = 0x280 + section.index * 0x20;
     crate::integrity::require_match(
@@ -1003,11 +1021,14 @@ pub fn unpack_patched_manual_from_package(
         fs,
         &patch_key,
     )?;
+    let compressed_overlay = fs[0x178..0x1a0].iter().any(|b| *b != 0);
     let base_only = relocation.entries.len() == 1
         && relocation.entries[0].virtual_offset == 0
         && !relocation.entries[0].from_patch
         && relocation.entries[0].source_offset == 0
-        && fs[0x100..0x108].iter().all(|b| *b == 0);
+        && fs[0x100..0x108].iter().all(|b| *b == 0)
+        && !compressed_overlay
+        && section.encryption_type == 4;
     let mixed = fs[0x100..0x108].iter().any(|b| *b != 0)
         && relocation.entries.iter().any(|e| e.from_patch)
         && relocation.entries.iter().any(|e| !e.from_patch);
@@ -1015,6 +1036,13 @@ pub fn unpack_patched_manual_from_package(
         (base_only || mixed) && (0x50..=MAX_MANUAL_BKTR_VIRTUAL).contains(&relocation.virtual_size),
         "Manual BKTR is not a bounded base-only or mixed virtual section"
     );
+    if compressed_overlay {
+        let _ =
+            crate::ops::native_compressed::validate_compressed_bktr_layout_after_verified_patch(
+                fs,
+                relocation.virtual_size,
+            )?;
+    }
     let mut required_base_extent = 0u64;
     for (i, entry) in relocation.entries.iter().enumerate() {
         if !entry.from_patch {
@@ -1104,7 +1132,7 @@ pub fn unpack_patched_manual_from_package(
             || base_section.index!=section.index
             || !(matches!(base_section.encryption_type,1|3)||supports_xts_romfs(base_fs,base_section))
             || (!sparse && validate_standard_storage(base_fs,base_section,&info.decrypted_header[0x280+base_section.index*32..0x2a0+base_section.index*32]).is_err())
-            || base_fs[0x178..0x1a0].iter().any(|b|*b!=0)
+            || (base_only && base_fs[0x178..0x1a0].iter().any(|b|*b!=0))
             || validate_region_for_read(&info,raw_size).is_err()
             // A zero-offset base-only overlay maps the original IVFC root
             // unchanged. This cheap check avoids decrypting every unrelated
@@ -1237,6 +1265,12 @@ pub fn unpack_patched_manual_from_package(
             matched = Some(entry);
             matched_tree = Some((trial, stats));
         }
+    }
+    if mixed && mixed_candidates > 0 && matched.is_none() {
+        crate::integrity::require_match(
+            false,
+            "No qualified mixed Manual base matches the authenticated overlay",
+        )?;
     }
     let base_entry = matched.context("No Manual base NCA matches the full BKTR IVFC hashes")?;
     let (trial, stats) = matched_tree.context("Verified Manual tree is missing")?;
@@ -2542,6 +2576,71 @@ mod tests {
             );
         }
         assert_eq!(fs::read(&patch)?, patch_original);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent compressed Type4/6 Manual fixtures under _qa/stage900"]
+    fn stage835_compressed_manual_overlay_matrix() -> Result<()> {
+        use crate::formats::ncz::{ENC_NONE, NCZ_HEADER_SIZE, NczSection, build_streaming};
+        let root = std::env::current_dir()?.join("_qa/stage900");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let temp = tempfile::tempdir()?;
+        let base = root.join("manual/base.nca");
+        let original = fs::read(&base)?;
+        let raw = &original[NCZ_HEADER_SIZE..];
+        let ncz = build_streaming(
+            &original[..NCZ_HEADER_SIZE],
+            raw,
+            &[NczSection {
+                offset: NCZ_HEADER_SIZE as u64,
+                size: raw.len() as u64,
+                crypto_type: ENC_NONE,
+                crypto_key: [0; 16],
+                crypto_counter: [0; 16],
+            }],
+            3,
+        )?;
+        let compressed = temp.path().join("base.ncz");
+        fs::write(&compressed, &ncz)?;
+        let cancel = AtomicBool::new(false);
+        for typ in [4, 6] {
+            let patch = root.join(format!("manual/patch{typ}.nca"));
+            let patch_before = fs::read(&patch)?;
+            for (name, source) in [("base.nca", &base), ("base.ncz", &compressed)] {
+                let pkg = temp.path().join(format!("{typ}-{name}.nsp"));
+                build_from_paths(
+                    &[
+                        (name.into(), source.clone()),
+                        ("patch.nca".into(), patch.clone()),
+                    ],
+                    &pkg,
+                )?;
+                let entries = container::list_entries(&pkg, true)?;
+                let out = temp.path().join(format!("{typ}-{name}"));
+                let (stats, chosen) = unpack_patched_manual_from_package(
+                    &patch,
+                    &pkg,
+                    &entries,
+                    temp.path(),
+                    &out,
+                    &keys,
+                    &cancel,
+                )?;
+                assert_eq!((stats.romfs_files, stats.pfs0_files), (4, 0));
+                assert_eq!(chosen, name);
+                for f in ["a.txt", "empty.bin", "nested/b.bin", "nested/short.txt"] {
+                    assert_eq!(
+                        fs::read(out.join("romfs").join(f))?,
+                        fs::read(root.join("manual/reference/romfs").join(f))?
+                    );
+                }
+                println!("STAGE835 type={typ} base={name} exact=true");
+            }
+            assert_eq!(fs::read(&patch)?, patch_before);
+        }
+        assert_eq!(fs::read(&base)?, original);
+        assert_eq!(fs::read(&compressed)?, ncz);
         Ok(())
     }
 
