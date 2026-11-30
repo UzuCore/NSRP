@@ -318,6 +318,47 @@ where
     )
 }
 
+/// Exact output length for a known-size HFS0 stream, using the writer's
+/// header/data alignment rules. No output file or payload buffer is created.
+pub(crate) fn planned_stream_length(
+    names: &[String],
+    sizes: &[u64],
+    header_align: u64,
+    data_align: u64,
+) -> Result<u64> {
+    ensure!(
+        !names.is_empty() && names.len() <= 16_384 && names.len() == sizes.len(),
+        "Invalid HFS0 length plan"
+    );
+    let align = |n: u64, a: u64| -> Result<u64> {
+        let a = a.max(1);
+        n.checked_add(a - 1)
+            .map(|v| (v / a) * a)
+            .context("HFS0 alignment overflow")
+    };
+    let mut strings = 0u64;
+    let mut seen = HashSet::new();
+    let mut data = 0u64;
+    for (name, size) in names.iter().zip(sizes) {
+        validate_name(name)?;
+        ensure!(seen.insert(name.to_lowercase()), "Duplicate HFS0 name");
+        strings = strings
+            .checked_add(name.len() as u64 + 1)
+            .context("HFS0 strings overflow")?;
+        ensure!(strings <= 64 * 1024 * 1024, "HFS0 string table too large");
+        data = align(data, data_align)?
+            .checked_add(*size)
+            .context("HFS0 data overflow")?;
+    }
+    let raw = 16 + names.len() as u64 * 64 + strings;
+    let header = align(raw, header_align)?;
+    ensure!(
+        header - raw <= 16 * 1024 * 1024,
+        "HFS0 header padding too large"
+    );
+    header.checked_add(data).context("HFS0 total size overflow")
+}
+
 /// hacbuild XCI entries hash a whole 0x200-byte sector, including alignment
 /// zeros for short files. This is distinct from generic HFS0/NCZ output.
 pub(crate) fn build_xci_to_stream<W, F>(
@@ -912,6 +953,38 @@ mod streaming_tests {
         );
         assert!(result.is_err());
         assert!(cancel.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[test]
+    fn stage4331_hfs0_length_plan_matches_stream_writer_and_large_extents() -> Result<()> {
+        let names = vec!["first.nca".into(), "second.nca".into(), "third.nca".into()];
+        let sizes = [1u64, 513, 19];
+        for ha in [1, 0x200, 4096] {
+            for da in [1, 0x200, 4096] {
+                let want = planned_stream_length(&names, &sizes, ha, da)?;
+                let mut output = std::io::Cursor::new(Vec::new());
+                let got = build_to_stream(
+                    &names,
+                    &mut output,
+                    ha,
+                    da,
+                    &AtomicBool::new(false),
+                    |i, out| {
+                        out.write_all(&vec![i as u8 + 1; sizes[i] as usize])?;
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(got, want);
+                assert_eq!(output.get_ref().len() as u64, want);
+            }
+        }
+        assert_eq!(
+            planned_stream_length(&names, &[1, 4u64 << 30, 7], 512, 512)?,
+            512 + 512 + (4u64 << 30) + 7
+        );
+        assert!(planned_stream_length(&names, &[u64::MAX, 1, 1], 512, 512).is_err());
+        assert!(planned_stream_length(&names, &[1], 512, 1).is_err());
         Ok(())
     }
 

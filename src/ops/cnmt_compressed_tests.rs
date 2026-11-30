@@ -18,6 +18,336 @@ use std::{
     io::{Cursor, Read, Seek},
 };
 
+// Independent streaming comparison of complete encrypted NCA members.
+// Keep only one digest per member; no ROM-sized allocation.
+fn large_nca_snapshot(
+    paths: &[PathBuf],
+) -> Result<std::collections::BTreeMap<String, (u64, [u8; 32])>> {
+    let mut records = std::collections::BTreeMap::new();
+    let mut buffer = vec![0; 4 * 1024 * 1024];
+    for path in paths {
+        let mut reader = File::open(path)?;
+        for entry in crate::ops::container::list_entries(path, true)? {
+            let name = entry.name.to_ascii_lowercase();
+            if !name.ends_with(".nca") {
+                continue;
+            }
+            reader.seek(std::io::SeekFrom::Start(entry.offset))?;
+            let mut left = entry.size;
+            let mut digest = Sha256::new();
+            while left != 0 {
+                let n = left.min(buffer.len() as u64) as usize;
+                reader.read_exact(&mut buffer[..n])?;
+                digest.update(&buffer[..n]);
+                left -= n as u64;
+            }
+            let record = (entry.size, digest.finalize().into());
+            if let Some(old) = records.insert(name, record) {
+                assert_eq!(old, record, "Duplicate NCA content differs");
+            }
+        }
+    }
+    ensure!(!records.is_empty(), "No raw NCA to compare");
+    Ok(records)
+}
+
+#[test]
+#[ignore = "large user-authorized ROM; dedicated empty same-volume QA workspace required"]
+fn stage4280_real_large_container_roundtrip() -> Result<()> {
+    use crate::ops::{
+        compress::CompressOptions,
+        convert::{ConvertOptions, TargetFormat, convert},
+    };
+    let path = |key: &str| -> Result<PathBuf> {
+        Ok(PathBuf::from(
+            std::env::var_os(key).context("Missing isolated QA argument")?,
+        ))
+    };
+    let input = path("NSRP_STAGE4280_INPUT")?;
+    let prod = path("NSRP_STAGE4280_KEYS")?;
+    let root = path("NSRP_STAGE4280_OUTPUT")?;
+    ensure!(!root.exists(), "Refusing to overwrite prior QA workspace");
+    let guard = crate::atomic_file::open_stable_input(&input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+    ensure!(stamp.length > (4u64 << 30), "Real >4 GiB ROM required");
+    fs::create_dir_all(&root)?;
+    let resources = root.join("no-helpers");
+    fs::create_dir(&resources)?;
+    let cancel = AtomicBool::new(false);
+    let mut keys = KeySet::load_with_local_title_keys(&prod)?;
+    let compress = CompressOptions {
+        level: 1,
+        threads: 4,
+        block_mode: true,
+        long_mode: false,
+    };
+    let mut log = |line: String| println!("LARGE_WORKFLOW {line}");
+    let mut run = |source: &Path, dir: &str, target, compress_after| -> Result<PathBuf> {
+        let started = std::time::Instant::now();
+        let mut last = 0u32;
+        let output = convert(
+            source,
+            &root.join(dir),
+            &resources,
+            &prod,
+            &mut keys,
+            &ConvertOptions {
+                target,
+                compress_after,
+                compression: compress.clone(),
+            },
+            &cancel,
+            &mut |p| {
+                let percent = (p.clamp(0.0, 1.0) * 100.0) as u32;
+                if percent >= last + 20 {
+                    last = percent;
+                    println!("LARGE_PROGRESS {dir} {percent}%");
+                }
+            },
+            &mut log,
+        )?;
+        println!(
+            "LARGE_CONVERT step={dir} bytes={} ms={}",
+            fs::metadata(&output)?.len(),
+            started.elapsed().as_millis()
+        );
+        Ok(output)
+    };
+    let nsp = run(&input, "nsp", TargetFormat::Nsp, false)?;
+    let expected = large_nca_snapshot(std::slice::from_ref(&nsp))?;
+    let raw_bytes: u64 = expected.values().map(|(size, _)| size).sum();
+    ensure!(
+        raw_bytes > (4u64 << 30),
+        "Restored payload must exceed 4 GiB"
+    );
+    let xci = run(&input, "xci", TargetFormat::Xci, false)?;
+    assert_eq!(expected, large_nca_snapshot(std::slice::from_ref(&xci))?);
+    println!(
+        "LARGE_XCI_EXACT members={} raw_bytes={raw_bytes}",
+        expected.len()
+    );
+    if std::env::var_os("NSRP_STAGE4280_XCZ").is_some() {
+        let xcz = run(&xci, "xcz", TargetFormat::Xci, true)?;
+        let count = crate::ops::container::list_entries(&xcz, true)?
+            .iter()
+            .filter(|e| e.name.to_ascii_lowercase().ends_with(".ncz"))
+            .count();
+        ensure!(count > 0, "XCZ test did not encode any NCZ member");
+        fs::remove_file(&xci)?;
+        let restored = run(&xcz, "restored-xci", TargetFormat::Xci, false)?;
+        assert_eq!(
+            expected,
+            large_nca_snapshot(std::slice::from_ref(&restored))?
+        );
+        fs::remove_file(restored)?;
+        let back = run(&xcz, "xcz-to-nsp", TargetFormat::Nsp, false)?;
+        assert_eq!(expected, large_nca_snapshot(std::slice::from_ref(&back))?);
+        fs::remove_file(back)?;
+        fs::remove_file(xcz)?;
+        println!("LARGE_XCZ_EXACT ncz={count} members={}", expected.len());
+    } else {
+        let back = run(&xci, "xci-to-nsp", TargetFormat::Nsp, false)?;
+        assert_eq!(expected, large_nca_snapshot(std::slice::from_ref(&back))?);
+        fs::remove_file(back)?;
+        fs::remove_file(xci)?;
+    }
+    if nsp != input {
+        fs::remove_file(nsp)?;
+    }
+    crate::atomic_file::check_stable_input(&input, &guard, &stamp)?;
+    println!(
+        "STAGE4280_LARGE_ROUNDTRIP input_bytes={} raw_bytes={raw_bytes} members={} exact=true",
+        stamp.length,
+        expected.len()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "large user-authorized ROM split/merge; dedicated empty QA workspace required"]
+fn stage4285_real_large_split_merge() -> Result<()> {
+    use crate::ops::{
+        compress::CompressOptions,
+        merge::{MergeFormat, MergeOptions, merge_packages},
+        split::split_package,
+    };
+    let path = |key: &str| -> Result<PathBuf> {
+        Ok(PathBuf::from(
+            std::env::var_os(key).context("Missing isolated QA argument")?,
+        ))
+    };
+    let input = path("NSRP_STAGE4280_INPUT")?;
+    let prod = path("NSRP_STAGE4280_KEYS")?;
+    let root = path("NSRP_STAGE4280_OUTPUT")?;
+    ensure!(!root.exists(), "Refusing to overwrite prior QA workspace");
+    let guard = crate::atomic_file::open_stable_input(&input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+    ensure!(stamp.length > (4u64 << 30), "Real >4 GiB ROM required");
+    fs::create_dir_all(&root)?;
+    let resources = root.join("no-helpers");
+    fs::create_dir(&resources)?;
+    let helper = resources.join("nonexistent");
+    let cancel = AtomicBool::new(false);
+    let mut keys = KeySet::load_with_local_title_keys(&prod)?;
+    let mut log = |line: String| println!("LARGE_SPLIT_MERGE {line}");
+    let started = std::time::Instant::now();
+    let split = split_package(
+        &input,
+        &root.join("split"),
+        &helper,
+        &prod,
+        false,
+        &cancel,
+        &mut |_| {},
+        &mut log,
+    )?;
+    ensure!(split.len() >= 2, "No base/update or DLC split pair");
+    let before = large_nca_snapshot(&split)?;
+    let raw_bytes: u64 = before.values().map(|(size, _)| size).sum();
+    ensure!(
+        raw_bytes > (4u64 << 30),
+        "Split payload did not exceed 4 GiB"
+    );
+    println!(
+        "LARGE_SPLIT count={} raw_bytes={raw_bytes} ms={}",
+        split.len(),
+        started.elapsed().as_millis()
+    );
+    let started = std::time::Instant::now();
+    let outputs = merge_packages(
+        &split,
+        &root.join("merged"),
+        true,
+        &resources,
+        &helper,
+        &prod,
+        &mut keys,
+        &MergeOptions {
+            output_format: MergeFormat::Nsp,
+            compress_after: false,
+            use_game_title: false,
+            decompression_threads: 4,
+            compression: CompressOptions {
+                level: 1,
+                threads: 4,
+                block_mode: true,
+                long_mode: false,
+            },
+        },
+        &cancel,
+        &mut |_| {},
+        &mut log,
+    )?;
+    let after = large_nca_snapshot(&outputs)?;
+    assert_eq!(
+        before, after,
+        "Merged NCA members differ from split members"
+    );
+    crate::atomic_file::check_stable_input(&input, &guard, &stamp)?;
+    println!(
+        "STAGE4285_LARGE_SPLIT_MERGE input_bytes={} split={} merged={} raw_bytes={raw_bytes} members={} ms={} exact=true",
+        stamp.length,
+        split.len(),
+        outputs.len(),
+        after.len(),
+        started.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "real authorized raw NCA encode benchmark; isolated keys and temporary output"]
+fn stage4256_real_ncz_encode_digest_abba() -> Result<()> {
+    use crate::formats::ncz_stream::write_nca_region_to_ncz_unhashed;
+    let input = PathBuf::from(std::env::var_os("NSRP_STAGE4280_INPUT").context("No real sample")?);
+    let prod =
+        PathBuf::from(std::env::var_os("NSRP_STAGE4280_KEYS").context("No isolated key path")?);
+    let mut keys = KeySet::load_with_local_title_keys(&prod)?;
+    keys.add_ticket_keys_from_nsp(&input)?;
+    let guard = crate::atomic_file::open_stable_input(&input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+    let mut reader = std::io::BufReader::with_capacity(2 * 1024 * 1024, guard);
+    let index = crate::formats::pfs0::Pfs0Index::parse_reader(&mut reader, 0, stamp.length)?;
+    let mut eligible = index
+        .entries
+        .iter()
+        .filter(|e| {
+            e.name.to_ascii_lowercase().ends_with(".nca")
+                && e.size >= 8 * 1024 * 1024
+                && e.size <= 1024 * 1024 * 1024
+        })
+        .collect::<Vec<_>>();
+    eligible.sort_by_key(|e| e.size.abs_diff(256 * 1024 * 1024));
+    let mut selected = None;
+    for entry in eligible {
+        let base = index.data_start + entry.offset;
+        reader.seek(std::io::SeekFrom::Start(base))?;
+        let mut header = vec![0; NCZ_HEADER_SIZE];
+        reader.read_exact(&mut header)?;
+        if let Ok(plan) = make_ncz_plan_from_reader(&mut reader, base, entry.size, &header, &keys) {
+            selected = Some((base, entry.size, plan));
+            break;
+        }
+    }
+    let (base, size, plan) = selected.context("No suitable real 8 MiB..1 GiB compressible NCA")?;
+    let cancel = AtomicBool::new(false);
+    for block in [true, false] {
+        let mut reference = None;
+        for (round, hashed) in [true, false, false, true].into_iter().enumerate() {
+            let mut out = tempfile::tempfile()?;
+            let started = std::time::Instant::now();
+            if hashed {
+                write_nca_region_to_ncz(
+                    &mut reader,
+                    base,
+                    size,
+                    &plan,
+                    &mut out,
+                    1,
+                    4,
+                    block,
+                    false,
+                    &cancel,
+                    |_, _| {},
+                )?;
+            } else {
+                write_nca_region_to_ncz_unhashed(
+                    &mut reader,
+                    base,
+                    size,
+                    &plan,
+                    &mut out,
+                    1,
+                    4,
+                    block,
+                    false,
+                    &cancel,
+                    |_, _| {},
+                )?;
+            }
+            let elapsed = started.elapsed();
+            let bytes = out.metadata()?.len();
+            out.seek(std::io::SeekFrom::Start(0))?;
+            let mut hash = Sha256::new();
+            assert_eq!(std::io::copy(&mut out, &mut hash)?, bytes);
+            let digest: [u8; 32] = hash.finalize().into();
+            let pair = (bytes, digest);
+            if let Some(old) = reference {
+                assert_eq!(old, pair);
+            } else {
+                reference = Some(pair);
+            }
+            println!(
+                "NCZ_ENCODE_ABBA block={block} round={} hashed={hashed} input_bytes={size} output_bytes={bytes} us={} exact=true",
+                round + 1,
+                elapsed.as_micros()
+            );
+        }
+    }
+    crate::atomic_file::check_stable_input(&input, reader.get_ref(), &stamp)?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires user-authorized real ROM samples and isolated local keys"]
 fn stage4248_real_control_same_size_edit_matrix() -> Result<()> {

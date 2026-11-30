@@ -1,13 +1,13 @@
 use crate::{
     atomic_file::publish_generated_file,
-    formats::{ncz_stream::decompress_ncz_region_to_nca, pfs0::build_from_streams},
+    formats::{ncz_stream::decompress_ncz_region_to_nca, pfs0::build_from_sized_streams},
     keys::KeySet,
     ops::{
         cnmt::discover_game_metadata,
         compress::{CompressOptions, compress_nsp, decompress_nsz_repaired},
         container::list_entries,
         native_xci::XciSource,
-        ncz_integrity::{ExpectedNcas, expected_ncas, verify_decoded_ncz},
+        ncz_integrity::{ExpectedNcas, expected_ncas, planned_decoded_size, verify_decoded_ncz},
         nsz_xci::try_native_nsz_to_xci,
         nsz_xci_stream::try_streamed_nsz_to_xci,
         xci_output::{
@@ -18,7 +18,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use std::{
-    fs::{self, File},
+    fs,
     io::{BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -330,6 +330,9 @@ pub fn container_to_nsp(
         !crate::atomic_file::same_file(input, output)?,
         "NSP output aliases source"
     );
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let file = crate::atomic_file::open_stable_input(input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let temp = tempfile::Builder::new()
@@ -395,9 +398,21 @@ pub fn container_to_nsp(
         .map(|(name, _)| name.clone())
         .collect::<Vec<_>>();
     let keys = KeySet::load(prod_keys, None).ok();
-    let mut source = BufReader::with_capacity(2 * 1024 * 1024, File::open(input)?);
+    let mut source = BufReader::with_capacity(2 * 1024 * 1024, file);
+    let mut planned = Vec::with_capacity(names.len());
+    for (name, index) in &ordered {
+        let entry = &selected[*index];
+        planned.push(planned_decoded_size(
+            &mut source,
+            entry.offset,
+            entry.size,
+            entry.name.to_ascii_lowercase().ends_with(".ncz"),
+            expected.get(&name.to_ascii_lowercase()),
+            cancel,
+        )?);
+    }
     let mut scratch = vec![0u8; 2 * 1024 * 1024];
-    build_from_streams(&names, output, cancel, |i, out| {
+    build_from_sized_streams(&names, &planned, output, cancel, |i, out| {
         let entry = &selected[ordered[i].1];
         if entry.name.to_ascii_lowercase().ends_with(".ncz") {
             let base = done;
@@ -454,6 +469,9 @@ pub fn container_to_nsp(
         }
         done += entry.size;
         progress(done as f32 / total as f32 * 0.90);
+        if i + 1 == names.len() {
+            crate::atomic_file::check_stable_input(input, source.get_ref(), &stamp)?;
+        }
         Ok(())
     })?;
     log(format!("NSP 생성: {}개 엔트리", names.len()));
@@ -526,6 +544,7 @@ mod tests {
         formats::hfs0::{self, Hfs0Index},
         keys::KeySet,
     };
+    use std::fs::File;
 
     #[test]
     #[ignore = "Requires local authorized ticketless NSZ and dedicated empty QA output folder"]

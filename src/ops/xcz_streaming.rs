@@ -7,7 +7,7 @@ use crate::{
     formats::{
         hfs0::{self, Hfs0Index},
         nca::{NCA_NCZ_HEADER_SIZE, NczPlan, make_ncz_plan_from_reader},
-        ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz},
+        ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz_unhashed},
     },
     keys::KeySet,
     ops::ncz_integrity::{ExpectedNcas, NczVerification, verify_decoded_ncz},
@@ -77,7 +77,14 @@ pub(super) fn transform_xci_streamed(
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<XczStats> {
-    let input_size = fs::metadata(input)?.len();
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    anyhow::ensure!(
+        !crate::atomic_file::same_file(input, output)?,
+        "XCI output aliases source"
+    );
+    let file = crate::atomic_file::open_stable_input(input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+    let input_size = stamp.length;
     let (root, header_base) = hfs0::find_xci_root_with_header_base(input)?;
     let output_parent = output.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(output_parent)?;
@@ -85,7 +92,7 @@ pub(super) fn transform_xci_streamed(
         .prefix("nsrp_xcz_stream_")
         .tempfile_in(output_parent)
         .context("XCI 스트리밍 출력 임시파일 생성 실패")?;
-    let mut source = BufReader::with_capacity(COPY_BUFFER, File::open(input)?);
+    let mut source = BufReader::with_capacity(COPY_BUFFER, file);
     let mut scratch = vec![0u8; COPY_BUFFER];
     if let Some((keys, _)) = compress.as_mut() {
         collect_xci_ticket_keys(&mut source, input_size, &root, keys)?;
@@ -149,6 +156,7 @@ pub(super) fn transform_xci_streamed(
         }
     }
     if !planned_changes {
+        crate::disk_space::ensure_disk_space(output_parent, input_size)?;
         let out = temporary.as_file_mut();
         source.seek(SeekFrom::Start(0))?;
         let mut copied = 0u64;
@@ -169,6 +177,7 @@ pub(super) fn transform_xci_streamed(
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
+        crate::atomic_file::check_stable_input(input, source.get_ref(), &stamp)?;
         temporary
             .persist(output)
             .context("Unchanged XCI atomic output persistence failed")?;
@@ -185,6 +194,64 @@ pub(super) fn transform_xci_streamed(
         .iter()
         .map(|entry| entry.name.clone())
         .collect::<Vec<_>>();
+    // The decoder knows every output extent before it writes. Reserve the
+    // exact nested HFS0 geometry (including the gamecard prefix) without
+    // retaining every block table or allocating any reconstructed payload.
+    let planned_root = if compress.is_none() {
+        let mut partition_sizes = Vec::with_capacity(root.entries.len());
+        for partition in &root.entries {
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            let absolute = root
+                .data_start
+                .checked_add(partition.offset)
+                .context("XCI partition offset overflow")?;
+            let size = match Hfs0Index::read_partition_index(
+                &mut source,
+                absolute,
+                partition.size,
+                input_size,
+            )? {
+                Some(sub) if !sub.entries.is_empty() => {
+                    let mut names = Vec::with_capacity(sub.entries.len());
+                    let mut lengths = Vec::with_capacity(sub.entries.len());
+                    for entry in &sub.entries {
+                        let is_ncz = entry.name.to_ascii_lowercase().ends_with(".ncz");
+                        let name = if is_ncz {
+                            replace_extension(&entry.name, "nca")
+                        } else {
+                            entry.name.clone()
+                        };
+                        let expected =
+                            verification.and_then(|(map, _)| map.get(&name.to_ascii_lowercase()));
+                        lengths.push(crate::ops::ncz_integrity::planned_decoded_size(
+                            &mut source,
+                            sub.data_start
+                                .checked_add(entry.offset)
+                                .context("XCI entry offset overflow")?,
+                            entry.size,
+                            is_ncz,
+                            expected,
+                            cancel,
+                        )?);
+                        names.push(name);
+                    }
+                    hfs0::planned_stream_length(&names, &lengths, 0x200, 1)?
+                }
+                _ => partition.size,
+            };
+            partition_sizes.push(size);
+        }
+        let size = hfs0::planned_stream_length(&root_names, &partition_sizes, 0x200, 1)?;
+        crate::disk_space::ensure_disk_space(
+            output_parent,
+            root.base
+                .checked_add(size)
+                .context("XCI output length overflow")?,
+        )?;
+        Some(size)
+    } else {
+        None
+    };
     let out = temporary.as_file_mut();
     // Keep the gamecard prefix unchanged. Only the root HFS0 and the three
     // gamecard size/hash fields are rewritten, as in the legacy packager.
@@ -261,7 +328,7 @@ pub(super) fn transform_xci_streamed(
                             let (_, options) = compress
                                 .as_ref()
                                 .context("NCZ plan present without compression options")?;
-                            write_nca_region_to_ncz(
+                            write_nca_region_to_ncz_unhashed(
                                 &mut source,
                                 file_abs,
                                 entry.size,
@@ -366,6 +433,10 @@ pub(super) fn transform_xci_streamed(
             Ok(())
         },
     )?;
+    anyhow::ensure!(
+        planned_root.is_none_or(|size| size == root_size),
+        "XCZ decoded HFS0 length differs from plan"
+    );
     let root_hash = sha256_range(out, root.base, root_size, &mut scratch, cancel)?;
     if let Some(base) = header_base {
         out.seek(SeekFrom::Start(base + 0x138))?;
@@ -404,6 +475,8 @@ pub(super) fn transform_xci_streamed(
     // Persist replaces an existing target atomically. Do not remove the old
     // output first: a failed rename (e.g. sharing violation) must leave it
     // intact. Temporary output is deleted automatically on earlier errors.
+    crate::atomic_file::check_stable_input(input, source.get_ref(), &stamp)?;
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     temporary
         .persist(output)
         .context("XCI 결과파일 확정 실패")?;

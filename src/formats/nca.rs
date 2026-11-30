@@ -789,6 +789,14 @@ pub fn make_ncz_plan_from_reader<R: Read + Seek>(
     }
     sections.sort_by_key(|section| section.offset);
     spans.sort_by_key(|span| span.offset);
+    // A plan must describe the complete reconstructible archive extent.
+    // Unsupported trailing data stays raw via the callers' existing fallback.
+    ensure!(
+        crate::formats::ncz::validated_ncz_body_size(&sections)?
+            .checked_add(NCA_NCZ_HEADER_SIZE as u64)
+            == Some(nca_size),
+        "NCA layout has unrepresentable NCZ trailing storage"
+    );
 
     Ok(NczPlan {
         original_bytes,

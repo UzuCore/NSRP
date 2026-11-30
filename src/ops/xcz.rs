@@ -2,7 +2,7 @@ use crate::{
     formats::{
         hfs0::{self, Hfs0Index},
         nca::{NCA_NCZ_HEADER_SIZE, make_ncz_plan_from_reader},
-        ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz},
+        ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz_unhashed},
     },
     keys::KeySet,
     ops::ncz_integrity::{
@@ -287,7 +287,7 @@ fn transform_xci_staged(
                                     BufWriter::with_capacity(8 * 1024 * 1024, File::create(&path)?);
                                 let base_root = root_done;
                                 let base_sub = sub_done;
-                                write_nca_region_to_ncz(
+                                write_nca_region_to_ncz_unhashed(
                                     &mut source,
                                     file_abs,
                                     file_entry.size,

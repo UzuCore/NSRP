@@ -28,8 +28,60 @@ pub fn write_nca_region_to_ncz<R, W, F>(
     block_mode: bool,
     long_mode: bool,
     cancel: &AtomicBool,
-    mut progress: F,
+    progress: F,
 ) -> Result<[u8; 32]>
+where
+    R: Read + Seek,
+    W: Write + Seek,
+    F: FnMut(u64, u64),
+{
+    write_nca_region_to_ncz_inner(
+        reader, nca_base, nca_size, plan, out, level, threads, block_mode, long_mode, cancel,
+        progress, true,
+    )?
+    .context("NCZ plaintext digest missing")
+}
+
+/// Encode the identical NCZ bytes without computing an unused plaintext digest.
+pub(crate) fn write_nca_region_to_ncz_unhashed<R, W, F>(
+    reader: &mut R,
+    nca_base: u64,
+    nca_size: u64,
+    plan: &NczPlan,
+    out: &mut W,
+    level: i32,
+    threads: usize,
+    block_mode: bool,
+    long_mode: bool,
+    cancel: &AtomicBool,
+    progress: F,
+) -> Result<()>
+where
+    R: Read + Seek,
+    W: Write + Seek,
+    F: FnMut(u64, u64),
+{
+    write_nca_region_to_ncz_inner(
+        reader, nca_base, nca_size, plan, out, level, threads, block_mode, long_mode, cancel,
+        progress, false,
+    )?;
+    Ok(())
+}
+
+fn write_nca_region_to_ncz_inner<R, W, F>(
+    reader: &mut R,
+    nca_base: u64,
+    nca_size: u64,
+    plan: &NczPlan,
+    out: &mut W,
+    level: i32,
+    threads: usize,
+    block_mode: bool,
+    long_mode: bool,
+    cancel: &AtomicBool,
+    mut progress: F,
+    calculate_plaintext_digest: bool,
+) -> Result<Option<[u8; 32]>>
 where
     R: Read + Seek,
     W: Write + Seek,
@@ -38,9 +90,20 @@ where
     if nca_size < NCZ_HEADER_SIZE as u64 {
         bail!("NCA가 NCZ 최소 헤더보다 짧습니다");
     }
+    ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
+    let body_total = nca_size - NCZ_HEADER_SIZE as u64;
+    ensure!(
+        plan.original_bytes.len() == NCZ_HEADER_SIZE
+            && validated_ncz_body_size(&plan.sections)? == body_total,
+        "NCZ encode plan size mismatch"
+    );
+    ensure!(!block_mode || body_total != 0, "Empty NCZBLOCK body");
+    ensure!(
+        nca_base.checked_add(nca_size).is_some(),
+        "NCZ source extent overflow"
+    );
     out.write_all(&plan.original_bytes)?;
     write_section_table(&mut *out, &plan.sections)?;
-    let body_total = nca_size - NCZ_HEADER_SIZE as u64;
     if block_mode {
         write_block_body(
             reader,
@@ -53,6 +116,7 @@ where
             long_mode,
             cancel,
             &mut progress,
+            calculate_plaintext_digest,
         )
     } else {
         write_stream_body(
@@ -66,6 +130,7 @@ where
             long_mode,
             cancel,
             &mut progress,
+            calculate_plaintext_digest,
         )
     }
 }
@@ -155,7 +220,9 @@ fn grow_decode_buffer(buffer: &mut Vec<u8>, need: usize) -> Result<()> {
             .try_reserve_exact(need - buffer.len())
             .context("NCZ decode buffer allocation failed")?;
     }
-    buffer.resize(need, 0);
+    if buffer.len() < need {
+        buffer.resize(need, 0);
+    }
     Ok(())
 }
 
@@ -165,6 +232,7 @@ fn grow_decode_buffer(buffer: &mut Vec<u8>, need: usize) -> Result<()> {
 #[derive(Default)]
 struct DecodeSlot {
     encoded: Vec<u8>,
+    encoded_len: usize,
     plain: Vec<u8>,
     decoder: Option<zstd::bulk::Decompressor<'static>>,
     expected: usize,
@@ -172,13 +240,24 @@ struct DecodeSlot {
     raw: bool,
 }
 impl DecodeSlot {
+    // Keep the initialized high-water mark, not the previous payload length.
+    // A short block followed by a larger block does not clear bytes that will
+    // immediately be overwritten by read_exact. Only the active prefix is used.
+    fn read_encoded<R: Read>(&mut self, reader: &mut R, len: usize) -> Result<()> {
+        self.encoded_len = 0;
+        grow_decode_buffer(&mut self.encoded, len)?;
+        reader.read_exact(&mut self.encoded[..len])?;
+        self.encoded_len = len;
+        Ok(())
+    }
+
     fn decode(&mut self) -> Result<&mut [u8]> {
         if self.raw {
             ensure!(
-                self.encoded.len() == self.expected,
+                self.encoded_len == self.expected,
                 "Raw NCZ block size mismatch"
             );
-            return Ok(&mut self.encoded);
+            return Ok(&mut self.encoded[..self.encoded_len]);
         }
         if self.plain.len() < self.expected {
             grow_decode_buffer(&mut self.plain, self.expected)?;
@@ -190,7 +269,10 @@ impl DecodeSlot {
             .decoder
             .as_mut()
             .context("NCZ decoder unavailable")?
-            .decompress_to_buffer(&self.encoded, &mut self.plain[..self.expected])
+            .decompress_to_buffer(
+                &self.encoded[..self.encoded_len],
+                &mut self.plain[..self.expected],
+            )
             .context("NCZBLOCK zstd decode failed")?;
         ensure!(
             written == self.expected,
@@ -269,14 +351,10 @@ where
                 } else {
                     block_size
                 };
-                grow_decode_buffer(
-                    &mut slot.encoded,
-                    block.compressed_sizes[block_index] as usize,
-                )?;
-                reader.read_exact(&mut slot.encoded)?;
+                slot.read_encoded(reader, block.compressed_sizes[block_index] as usize)?;
                 slot.expected = expected;
                 slot.absolute = NCZ_HEADER_SIZE as u64 + (block_index as u64) * block_size as u64;
-                slot.raw = slot.encoded.len() == expected;
+                slot.raw = slot.encoded_len == expected;
             }
             if let Some(started) = started {
                 read_time += started.elapsed();
@@ -307,7 +385,7 @@ where
                     "NCZ reconstruction cancelled"
                 );
                 if slot.raw {
-                    out.write_all(&slot.encoded)?;
+                    out.write_all(&slot.encoded[..slot.encoded_len])?;
                 } else {
                     out.write_all(&slot.plain[..slot.expected])?;
                 }
@@ -755,7 +833,8 @@ fn write_stream_body<R, W, F>(
     long_mode: bool,
     cancel: &AtomicBool,
     progress: &mut F,
-) -> Result<[u8; 32]>
+    calculate_plaintext_digest: bool,
+) -> Result<Option<[u8; 32]>>
 where
     R: Read + Seek,
     W: Write,
@@ -772,7 +851,7 @@ where
     if threads > 1 {
         encoder.multithread(threads.min(u32::MAX as usize) as u32)?;
     }
-    let mut hasher = Sha256::new();
+    let mut hasher = calculate_plaintext_digest.then(Sha256::new);
     let mut processed = 0u64;
     let mut buffer = vec![0u8; 8 * 1024 * 1024];
     while processed < body_total {
@@ -783,13 +862,15 @@ where
         reader.read_exact(&mut buffer[..take])?;
         let absolute = NCZ_HEADER_SIZE as u64 + processed;
         decrypt_chunk_in_place(&mut buffer[..take], absolute, &plan.crypto_spans)?;
-        hasher.update(&buffer[..take]);
+        if let Some(hasher) = &mut hasher {
+            hasher.update(&buffer[..take]);
+        }
         encoder.write_all(&buffer[..take])?;
         processed += take as u64;
         progress(processed, body_total);
     }
     encoder.finish()?;
-    Ok(hasher.finalize().into())
+    Ok(hasher.map(|hash| hash.finalize().into()))
 }
 
 fn write_zero_placeholder<W: Write>(
@@ -829,7 +910,8 @@ fn write_block_body<R, W, F>(
     long_mode: bool,
     cancel: &AtomicBool,
     progress: &mut F,
-) -> Result<[u8; 32]>
+    calculate_plaintext_digest: bool,
+) -> Result<Option<[u8; 32]>>
 where
     R: Read + Seek,
     W: Write + Seek,
@@ -877,6 +959,7 @@ where
         count: usize,
         zstd_elapsed: Duration,
     }
+    let slot_capacity = usize::try_from(body_total.min(BLOCK as u64))?;
     let create_batch = || -> Result<CompressBatch> {
         let slots: Result<Vec<CompressSlot>> = (0..worker_count)
             .map(|_| {
@@ -886,8 +969,8 @@ where
                     compressor.window_log(27)?;
                 }
                 Ok(CompressSlot {
-                    plain: vec![0; BLOCK],
-                    encoded: Vec::with_capacity(zstd::zstd_safe::compress_bound(BLOCK)),
+                    plain: vec![0; slot_capacity],
+                    encoded: Vec::with_capacity(zstd::zstd_safe::compress_bound(slot_capacity)),
                     compressor,
                     length: 0,
                 })
@@ -906,7 +989,7 @@ where
     let allocated_batches = 1 + usize::from(spare_batch.is_some());
 
     let mut compressed_sizes = Vec::with_capacity(block_count);
-    let mut hasher = Sha256::new();
+    let mut hasher = calculate_plaintext_digest.then(Sha256::new);
     let mut processed = 0u64;
     let mut block_index = 0usize;
     let trace = std::env::var_os("NSRP_STAGE14_PROFILE").is_some();
@@ -986,7 +1069,9 @@ where
                     let take = remaining.min(BLOCK as u64) as usize;
                     reader.read_exact(&mut slot.plain[..take])?;
                     decrypt_chunk_in_place(&mut slot.plain[..take], absolute, &plan.crypto_spans)?;
-                    hasher.update(&slot.plain[..take]);
+                    if let Some(hasher) = &mut hasher {
+                        hasher.update(&slot.plain[..take]);
+                    }
                     slot.length = take;
                 }
                 batch.count = batch_count;
@@ -1045,7 +1130,7 @@ where
     out.write_i64::<LittleEndian>(body_total as i64)?;
     write_block_sizes(out, &compressed_sizes, cancel)?;
     out.seek(SeekFrom::Start(eof))?;
-    Ok(hasher.finalize().into())
+    Ok(hasher.map(|hash| hash.finalize().into()))
 }
 
 #[cfg(test)]
@@ -1104,6 +1189,107 @@ mod stage14_tests {
         let expected: [u8; 32] = Sha256::digest(&body).into();
         ensure!(digest == expected);
         Ok((nca, compressed.into_inner()))
+    }
+
+    #[test]
+    fn stage4255_optional_plaintext_digest_preserves_ncz_bytes_and_roundtrip() -> Result<()> {
+        let (nca, _) = fixture_size(3 * 1024 * 1024 + 37, 2)?;
+        let cancel = AtomicBool::new(false);
+        let plan = NczPlan {
+            original_bytes: nca[..NCZ_HEADER_SIZE].to_vec(),
+            decrypted_recrypted_header: Vec::new(),
+            section_key: [0; 16],
+            sections: vec![NczSection {
+                offset: NCZ_HEADER_SIZE as u64,
+                size: (nca.len() - NCZ_HEADER_SIZE) as u64,
+                crypto_type: ENC_NONE,
+                crypto_key: [0; 16],
+                crypto_counter: [0; 16],
+            }],
+            crypto_spans: Vec::new(),
+            content_type: 0,
+        };
+        for block in [false, true] {
+            for long in [false, true] {
+                let mut hashed = Cursor::new(Vec::new());
+                let digest = write_nca_region_to_ncz(
+                    &mut Cursor::new(&nca),
+                    0,
+                    nca.len() as u64,
+                    &plan,
+                    &mut hashed,
+                    3,
+                    2,
+                    block,
+                    long,
+                    &cancel,
+                    |_, _| {},
+                )?;
+                assert_eq!(digest, Sha256::digest(&nca[NCZ_HEADER_SIZE..])[..]);
+                let mut unhashed = Cursor::new(Vec::new());
+                write_nca_region_to_ncz_unhashed(
+                    &mut Cursor::new(&nca),
+                    0,
+                    nca.len() as u64,
+                    &plan,
+                    &mut unhashed,
+                    3,
+                    2,
+                    block,
+                    long,
+                    &cancel,
+                    |_, _| {},
+                )?;
+                assert_eq!(hashed.get_ref(), unhashed.get_ref());
+                let size = unhashed.get_ref().len() as u64;
+                let mut restored = Vec::new();
+                decompress_ncz_region_to_nca(
+                    &mut unhashed,
+                    0,
+                    size,
+                    &mut restored,
+                    &cancel,
+                    |_, _| {},
+                )?;
+                assert_eq!(restored, nca);
+            }
+        }
+        let mut out = Cursor::new(Vec::new());
+        assert!(
+            write_nca_region_to_ncz_unhashed(
+                &mut Cursor::new(&nca),
+                0,
+                nca.len() as u64 - 1,
+                &plan,
+                &mut out,
+                3,
+                2,
+                true,
+                false,
+                &cancel,
+                |_, _| {},
+            )
+            .is_err()
+        );
+        assert!(out.get_ref().is_empty());
+        assert!(
+            write_nca_region_to_ncz_unhashed(
+                &mut Cursor::new(&nca),
+                0,
+                nca.len() as u64,
+                &plan,
+                &mut out,
+                3,
+                2,
+                true,
+                false,
+                &AtomicBool::new(true),
+                |_, _| {},
+            )
+            .is_err()
+        );
+        assert!(out.get_ref().is_empty());
+        Ok(())
     }
 
     #[test]
@@ -1197,6 +1383,7 @@ mod stage14_tests {
     fn stage2910_raw_slots_do_not_allocate_unused_decode_buffers() -> Result<()> {
         let mut slot = DecodeSlot {
             encoded: vec![17; 16384],
+            encoded_len: 16384,
             expected: 16384,
             raw: true,
             ..Default::default()
@@ -1206,7 +1393,8 @@ mod stage14_tests {
         assert!(slot.decoder.is_none());
         for size in [16384, 8192, 32768, 137] {
             let bytes = vec![9; size];
-            slot.encoded = zstd::bulk::compress(&bytes, 3)?;
+            let encoded = zstd::bulk::compress(&bytes, 3)?;
+            slot.read_encoded(&mut &encoded[..], encoded.len())?;
             slot.raw = false;
             slot.expected = size;
             assert_eq!(slot.decode()?, bytes);
@@ -1214,7 +1402,7 @@ mod stage14_tests {
             assert!(slot.decoder.is_some());
         }
         let capacity = slot.plain.capacity();
-        slot.encoded = vec![31; 257];
+        slot.read_encoded(&mut &[31; 257][..], 257)?;
         slot.expected = 257;
         slot.raw = true;
         assert_eq!(slot.decode()?, &[31; 257]);
@@ -1224,6 +1412,28 @@ mod stage14_tests {
         println!(
             "STAGE2910 raw initial plain_bytes=0 decoder_slots=0; mixed and short blocks exact"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stage4291_decode_slot_high_water_mark_ignores_stale_tail() -> Result<()> {
+        let mut slot = DecodeSlot::default();
+        let full = vec![0x71; 32768];
+        slot.read_encoded(&mut &full[..], full.len())?;
+        let allocation = slot.encoded.as_ptr();
+        for len in [13, 1, 16384, 7, 32768] {
+            let bytes = vec![0x38; len];
+            slot.read_encoded(&mut &bytes[..], len)?;
+            slot.raw = true;
+            slot.expected = len;
+            assert_eq!(slot.decode()?, bytes);
+            assert_eq!(slot.encoded.len(), full.len());
+            assert_eq!(slot.encoded.as_ptr(), allocation);
+        }
+        assert!(slot.read_encoded(&mut &[0x55; 3][..], 4).is_err());
+        assert_eq!(slot.encoded_len, 0);
+        slot.expected = 4;
+        assert!(slot.decode().is_err());
         Ok(())
     }
 

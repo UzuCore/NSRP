@@ -179,6 +179,29 @@ pub(crate) fn copy_raw_member_verified<R: Read + Seek>(
     anyhow::bail!("Raw NCA SHA256 does not match CNMT")
 }
 
+/// Validate a decoded member's full length without allocating its payload.
+pub(crate) fn planned_decoded_size<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    encoded_size: u64,
+    is_ncz: bool,
+    expected: Option<&ExpectedNca>,
+    cancel: &AtomicBool,
+) -> Result<u64> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    if !is_ncz {
+        return Ok(encoded_size);
+    }
+    let size = crate::formats::ncz_stream::reconstructed_nca_size(reader, offset, encoded_size)?;
+    if let Some(record) = expected {
+        crate::integrity::require_match(
+            record.size == size && record.hash != [0; 32],
+            "NCZ decoded size or digest differs from CNMT",
+        )?;
+    }
+    Ok(size)
+}
+
 /// Reconstruct a single entry into a private file on the output volume.
 /// If metadata supplies an expected digest, verify it before publication;
 /// unknown entries retain standard decoding. Raw entries are copied without

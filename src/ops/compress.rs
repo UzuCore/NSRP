@@ -1,15 +1,16 @@
 use crate::{
     formats::{
         nca::{NCA_NCZ_HEADER_SIZE, NCA_XTS_HEADER_SIZE, make_ncz_plan_from_reader},
-        ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz},
-        pfs0::{Pfs0Index, build_from_streams},
+        ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz_unhashed},
+        pfs0::{Pfs0Index, build_from_sized_streams, build_from_streams},
     },
     keys::KeySet,
     ops::{
         cnmt::{discover_game_metadata, extract_and_parse_cnmts},
         container::list_entries,
         ncz_integrity::{
-            ExpectedNcas, NczVerification, discover_expected_ncas, verify_decoded_ncz,
+            ExpectedNcas, NczVerification, discover_expected_ncas, planned_decoded_size,
+            verify_decoded_ncz,
         },
     },
 };
@@ -61,14 +62,21 @@ pub fn compress_nsp(
     if !input.is_file() {
         bail!("입력 NSP가 없습니다: {}", input.display());
     }
-    let index = Pfs0Index::parse(input).context("NSP PFS0 파싱 실패")?;
-    let input_size = fs::metadata(input)?.len();
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    anyhow::ensure!(
+        !crate::atomic_file::same_file(input, output)?,
+        "NSZ output aliases source"
+    );
+    let file = crate::atomic_file::open_stable_input(input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+    let input_size = stamp.length;
+    let mut source = BufReader::with_capacity(2 * 1024 * 1024, file);
+    let index = Pfs0Index::parse_reader(&mut source, 0, input_size)?;
     let ticket_count = keys.add_ticket_keys_from_nsp(input)?;
     if ticket_count > 0 {
         log(format!("티켓 {ticket_count}개에서 title key를 읽었습니다"));
     }
     let total_payload = index.entries.iter().map(|e| e.size).sum::<u64>().max(1);
-    let mut source = BufReader::with_capacity(2 * 1024 * 1024, File::open(input)?);
     let mut names = Vec::with_capacity(index.entries.len());
     let mut plans = Vec::with_capacity(index.entries.len());
     let mut stats = CompressStats {
@@ -121,7 +129,7 @@ pub fn compress_nsp(
         let abs = index.data_start + entry.offset;
         if let Some(plan) = plans[i].as_ref() {
             let base_done = done_bytes;
-            write_nca_region_to_ncz(
+            write_nca_region_to_ncz_unhashed(
                 &mut source,
                 abs,
                 entry.size,
@@ -150,6 +158,9 @@ pub fn compress_nsp(
         }
         done_bytes += entry.size;
         progress((done_bytes as f32 / total_payload as f32) * 0.94);
+        if i + 1 == names.len() {
+            crate::atomic_file::check_stable_input(input, source.get_ref(), &stamp)?;
+        }
         Ok(())
     })
     .context("NSZ PFS0 패키징 실패")?;
@@ -190,9 +201,11 @@ pub(crate) fn decompress_nsz_verified(
         !crate::atomic_file::same_file(input, output)?,
         "NSZ output aliases source"
     );
-    let index = Pfs0Index::parse(input).context("NSZ PFS0 파싱 실패")?;
+    let file = crate::atomic_file::open_stable_input(input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+    let mut source = BufReader::with_capacity(2 * 1024 * 1024, file);
+    let index = Pfs0Index::parse_reader(&mut source, 0, stamp.length)?;
     let total_payload = index.entries.iter().map(|e| e.size).sum::<u64>().max(1);
-    let mut source = BufReader::with_capacity(2 * 1024 * 1024, File::open(input)?);
     let names = index
         .entries
         .iter()
@@ -204,9 +217,23 @@ pub(crate) fn decompress_nsz_verified(
             }
         })
         .collect::<Vec<_>>();
+    let mut planned = Vec::with_capacity(names.len());
+    for (entry, name) in index.entries.iter().zip(&names) {
+        planned.push(planned_decoded_size(
+            &mut source,
+            index
+                .data_start
+                .checked_add(entry.offset)
+                .context("NCZ offset overflow")?,
+            entry.size,
+            entry.name.to_ascii_lowercase().ends_with(".ncz"),
+            expected.get(&name.to_ascii_lowercase()),
+            cancel,
+        )?);
+    }
     let mut done_bytes = 0u64;
     let mut scratch = vec![0u8; 2 * 1024 * 1024];
-    build_from_streams(&names, output, cancel, |i, out| {
+    build_from_sized_streams(&names, &planned, output, cancel, |i, out| {
         let entry = &index.entries[i];
         let abs = index.data_start + entry.offset;
         if entry.name.to_ascii_lowercase().ends_with(".ncz") {
@@ -254,6 +281,9 @@ pub(crate) fn decompress_nsz_verified(
         }
         done_bytes += entry.size;
         progress((done_bytes as f32 / total_payload as f32) * 0.94);
+        if i + 1 == names.len() {
+            crate::atomic_file::check_stable_input(input, source.get_ref(), &stamp)?;
+        }
         Ok(())
     })
     .context("NSP PFS0 패키징 실패")?;
@@ -626,6 +656,182 @@ mod tests {
         let entry = idx.entry("program.nca").context("roundtrip NCA 없음")?;
         let restored = idx.read_entry(&nsp2, entry)?;
         assert_eq!(restored, original);
+        Ok(())
+    }
+
+    #[test]
+    fn stage4261_compress_rejects_source_alias_and_preserves_output_on_cancel() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut keys = synthetic_keys();
+        let nca = tmp.path().join("program.nca");
+        synthetic_nca(&nca, &keys)?;
+        let source = tmp.path().join("source.nsp");
+        build_from_paths(&[("program.nca".into(), nca)], &source)?;
+        let before = fs::read(&source)?;
+        let cancel = AtomicBool::new(false);
+        let options = CompressOptions {
+            level: 3,
+            threads: 2,
+            block_mode: true,
+            long_mode: false,
+        };
+        let alias = tmp.path().join("alias.nsz");
+        fs::hard_link(&source, &alias)?;
+        assert!(
+            compress_nsp(
+                &source,
+                &alias,
+                &mut keys,
+                &options,
+                &cancel,
+                &mut |_| {},
+                &mut |_| {}
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&source)?, before);
+        assert_eq!(fs::read(&alias)?, before);
+        let output = tmp.path().join("output.nsz");
+        fs::write(&output, b"old verified output")?;
+        assert!(
+            compress_nsp(
+                &source,
+                &output,
+                &mut keys,
+                &options,
+                &cancel,
+                &mut |_| cancel.store(true, Ordering::Relaxed),
+                &mut |_| {},
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&output)?, b"old verified output");
+        assert_eq!(fs::read(&source)?, before);
+        assert!(fs::read_dir(tmp.path())?.all(|e| {
+            !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("nsrp_pfs0_")
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn stage4262_decoded_size_and_digest_preflight_keeps_old_output() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut keys = synthetic_keys();
+        let nca = tmp.path().join("program.nca");
+        let original = synthetic_nca(&nca, &keys)?;
+        let nsp = tmp.path().join("source.nsp");
+        build_from_paths(&[("program.nca".into(), nca)], &nsp)?;
+        let nsz = tmp.path().join("source.nsz");
+        let output = tmp.path().join("output.nsp");
+        let cancel = AtomicBool::new(false);
+        compress_nsp(
+            &nsp,
+            &nsz,
+            &mut keys,
+            &CompressOptions {
+                level: 3,
+                threads: 2,
+                block_mode: true,
+                long_mode: false,
+            },
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )?;
+        fs::write(&output, b"old output")?;
+        let record = crate::ops::ncz_integrity::ExpectedNca {
+            size: original.len() as u64 + 1,
+            hash: <sha2::Sha256 as sha2::Digest>::digest(&original).into(),
+            title_id: None,
+        };
+        let mut expected = ExpectedNcas::new();
+        expected.insert("program.nca".into(), record);
+        let mut callbacks = 0;
+        assert!(
+            decompress_nsz_verified(
+                &nsz,
+                &output,
+                &expected,
+                Some(&keys),
+                &cancel,
+                &mut |_| callbacks += 1,
+                &mut |_| {},
+            )
+            .is_err()
+        );
+        assert_eq!(callbacks, 0);
+        assert_eq!(fs::read(&output)?, b"old output");
+        let rec = expected.get_mut("program.nca").unwrap();
+        rec.size = original.len() as u64;
+        rec.hash = [0; 32];
+        assert!(
+            decompress_nsz_verified(
+                &nsz,
+                &output,
+                &expected,
+                Some(&keys),
+                &cancel,
+                &mut |_| callbacks += 1,
+                &mut |_| {},
+            )
+            .is_err()
+        );
+        assert_eq!(callbacks, 0);
+        assert_eq!(fs::read(&output)?, b"old output");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stage4263_huge_ncz_claim_rejected_by_real_disk_preflight() -> Result<()> {
+        use crate::formats::ncz::{
+            ENC_NONE, MAX_NCZ_RECONSTRUCTED_NCA, NCZ_HEADER_SIZE, NczSection, write_section_table,
+        };
+        let tmp = tempfile::tempdir()?;
+        let claimed = MAX_NCZ_RECONSTRUCTED_NCA - 1024 * 1024;
+        if crate::disk_space::ensure_disk_space(tmp.path(), claimed).is_ok() {
+            // A volume with more than 1 TiB free cannot exercise this case.
+            return Ok(());
+        }
+        let ncz = tmp.path().join("claimed.ncz");
+        let mut bytes = vec![0; NCZ_HEADER_SIZE];
+        write_section_table(
+            &mut bytes,
+            &[NczSection {
+                offset: NCZ_HEADER_SIZE as u64,
+                size: claimed - NCZ_HEADER_SIZE as u64,
+                crypto_type: ENC_NONE,
+                crypto_key: [0; 16],
+                crypto_counter: [0; 16],
+            }],
+        )?;
+        bytes.extend_from_slice(&zstd::stream::encode_all(&b"tiny payload"[..], 1)?);
+        fs::write(&ncz, bytes)?;
+        let nsz = tmp.path().join("source.nsz");
+        build_from_paths(&[("claimed.ncz".into(), ncz)], &nsz)?;
+        let output = tmp.path().join("output.nsp");
+        fs::write(&output, b"old complete output")?;
+        let mut callbacks = 0;
+        let err = decompress_nsz(
+            &nsz,
+            &output,
+            &AtomicBool::new(false),
+            &mut |_| callbacks += 1,
+            &mut |_| {},
+        )
+        .expect_err("Disk reservation must reject the claimed expansion");
+        assert!(format!("{err:#}").contains("MiB"), "{err:#}");
+        assert_eq!(callbacks, 0);
+        assert_eq!(fs::read(&output)?, b"old complete output");
+        assert!(fs::read_dir(tmp.path())?.all(|e| {
+            !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("nsrp_pfs0_")
+        }));
         Ok(())
     }
 

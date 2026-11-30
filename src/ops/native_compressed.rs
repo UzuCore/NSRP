@@ -823,8 +823,12 @@ impl<R: Read + Seek> Read for CompressedBktrReader<R> {
                     }
                 } else {
                     let started = self.profile.as_ref().map(|_| Instant::now());
-                    let block = &mut self.compressed_scratch;
-                    block.resize(entry.physical_size as usize, 0);
+                    let scratch = &mut self.compressed_scratch;
+                    let size = entry.physical_size as usize;
+                    if scratch.len() < size {
+                        scratch.resize(size, 0);
+                    }
+                    let block = &mut scratch[..size];
                     let physical = self
                         .data_offset
                         .checked_add(entry.physical_offset)
