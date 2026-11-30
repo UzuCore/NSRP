@@ -14,7 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod fonts;
 mod view;
+#[cfg(windows)]
+mod win;
 include!("egui_runtime/contract.rs");
 
 pub type SharedString = String;
@@ -92,33 +95,31 @@ impl<T> std::ops::Deref for ModelRc<T> {
 #[derive(Clone, Default)]
 pub struct Image(Option<Rc<Picture>>);
 struct Picture {
-    pixels: egui::ColorImage,
+    pixels: RefCell<Option<egui::ColorImage>>,
     texture: RefCell<Option<egui::TextureHandle>>,
 }
 impl Image {
     pub fn load_from_path(path: &Path) -> anyhow::Result<Self> {
-        let image = image::open(path)?.to_rgba8();
+        // Preview only; the original file is passed unchanged to the engine.
+        // Bound decoding and upload independently of the original image size.
+        let reader = image::ImageReader::open(path)?.with_guessed_format()?;
+        let image = reader.decode()?.thumbnail(512, 512).to_rgba8();
         Ok(Self(Some(Rc::new(Picture {
-            pixels: egui::ColorImage::from_rgba_unmultiplied(
+            pixels: RefCell::new(Some(egui::ColorImage::from_rgba_unmultiplied(
                 [image.width() as usize, image.height() as usize],
                 image.as_raw(),
-            ),
+            ))),
             texture: RefCell::new(None),
         }))))
     }
     fn texture(&self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
         let pic = self.0.as_ref()?;
         let mut slot = pic.texture.borrow_mut();
-        Some(
-            slot.get_or_insert_with(|| {
-                ctx.load_texture(
-                    "NSRP image",
-                    pic.pixels.clone(),
-                    egui::TextureOptions::LINEAR,
-                )
-            })
-            .clone(),
-        )
+        if slot.is_none() {
+            let pixels = pic.pixels.borrow_mut().take()?;
+            *slot = Some(ctx.load_texture("NSRP image", pixels, egui::TextureOptions::LINEAR));
+        }
+        slot.clone()
     }
 }
 
@@ -300,10 +301,12 @@ pub fn run_event_loop() -> anyhow::Result<()> {
     let title = format!("NSRP  {}", app.state.borrow().app_version);
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
+        system_font_fallback: false,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 760.0])
             .with_min_inner_size([800.0, 520.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(window_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -316,8 +319,55 @@ pub fn run_event_loop() -> anyhow::Result<()> {
             }
             drop(lock);
             cc.egui_ctx.set_visuals(egui::Visuals::light());
-            Ok(Box::new(view::View::new(AppWindow(app), &cc.egui_ctx)))
+            fonts::install(&cc.egui_ctx);
+            let mut view = view::View::new(AppWindow(app), &cc.egui_ctx);
+            #[cfg(windows)]
+            view.attach_windows(cc);
+            Ok(Box::new(view))
         }),
     )
     .map_err(|err| anyhow::anyhow!("egui window: {err}"))
+}
+
+fn window_icon() -> egui::IconData {
+    let Ok(image) = image::load_from_memory_with_format(
+        include_bytes!("../assets/icon.ico"),
+        image::ImageFormat::Ico,
+    ) else {
+        return egui::IconData::default();
+    };
+    let image = image.to_rgba8();
+    egui::IconData {
+        width: image.width(),
+        height: image.height(),
+        rgba: image.into_raw(),
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    #[test]
+    fn preview_bmp_and_png_are_bounded_and_upload_releases_source_pixels() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for ext in ["bmp", "png"] {
+            let path = dir.path().join(format!("large.{ext}"));
+            image::RgbImage::from_pixel(1024, 768, image::Rgb([30, 80, 120])).save(&path)?;
+            let preview = Image::load_from_path(&path)?;
+            let picture = preview.0.as_ref().unwrap();
+            assert_eq!(picture.pixels.borrow().as_ref().unwrap().size, [512, 384]);
+            let ctx = egui::Context::default();
+            let first = preview.texture(&ctx).unwrap();
+            assert!(picture.pixels.borrow().is_none());
+            assert_eq!(preview.texture(&ctx).unwrap().id(), first.id());
+            assert_eq!(image::image_dimensions(&path)?, (1024, 768));
+        }
+        let icon = window_icon();
+        assert!(icon.width > 0 && icon.height > 0);
+        assert_eq!(
+            icon.rgba.len(),
+            icon.width as usize * icon.height as usize * 4
+        );
+        Ok(())
+    }
 }

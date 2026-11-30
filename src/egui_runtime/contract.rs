@@ -232,9 +232,9 @@ struct Callbacks {
 impl AppWindow {
     pub fn get_app_version(&self) -> SharedString { self.0.state.borrow().app_version.clone() }
     pub fn set_app_version(&self, value: SharedString) { self.0.state.borrow_mut().app_version = value; }
-    pub fn get_selected_tab(&self) -> i32 { self.0.state.borrow().selected_tab.clone() }
+    pub fn get_selected_tab(&self) -> i32 { self.0.state.borrow().selected_tab }
     pub fn set_selected_tab(&self, value: i32) { self.0.state.borrow_mut().selected_tab = value; }
-    pub fn get_menu_open(&self) -> i32 { self.0.state.borrow().menu_open.clone() }
+    pub fn get_menu_open(&self) -> i32 { self.0.state.borrow().menu_open }
     pub fn set_menu_open(&self, value: i32) { self.0.state.borrow_mut().menu_open = value; }
     pub fn get_input_paths(&self) -> SharedString { self.0.state.borrow().input_paths.clone() }
     pub fn set_input_paths(&self, value: SharedString) { self.0.state.borrow_mut().input_paths = value; }
@@ -244,9 +244,9 @@ impl AppWindow {
     pub fn set_input_items(&self, value: ModelRc<StandardListViewItem>) { self.0.state.borrow_mut().input_items = value; }
     pub fn get_patch_items(&self) -> ModelRc<StandardListViewItem> { self.0.state.borrow().patch_items.clone() }
     pub fn set_patch_items(&self, value: ModelRc<StandardListViewItem>) { self.0.state.borrow_mut().patch_items = value; }
-    pub fn get_input_current(&self) -> i32 { self.0.state.borrow().input_current.clone() }
+    pub fn get_input_current(&self) -> i32 { self.0.state.borrow().input_current }
     pub fn set_input_current(&self, value: i32) { self.0.state.borrow_mut().input_current = value; }
-    pub fn get_patch_current(&self) -> i32 { self.0.state.borrow().patch_current.clone() }
+    pub fn get_patch_current(&self) -> i32 { self.0.state.borrow().patch_current }
     pub fn set_patch_current(&self, value: i32) { self.0.state.borrow_mut().patch_current = value; }
     pub fn get_output_dir(&self) -> SharedString { self.0.state.borrow().output_dir.clone() }
     pub fn set_output_dir(&self, value: SharedString) { self.0.state.borrow_mut().output_dir = value; }
@@ -258,49 +258,49 @@ impl AppWindow {
     pub fn set_log_rows(&self, value: ModelRc<LogRow>) { self.0.state.borrow_mut().log_rows = value; }
     pub fn get_extract_rows(&self) -> ModelRc<TreeRow> { self.0.state.borrow().extract_rows.clone() }
     pub fn set_extract_rows(&self, value: ModelRc<TreeRow>) { self.0.state.borrow_mut().extract_rows = value; }
-    pub fn get_extract_analyzing(&self) -> bool { self.0.state.borrow().extract_analyzing.clone() }
+    pub fn get_extract_analyzing(&self) -> bool { self.0.state.borrow().extract_analyzing }
     pub fn set_extract_analyzing(&self, value: bool) { self.0.state.borrow_mut().extract_analyzing = value; }
     pub fn get_resource_text(&self) -> SharedString { self.0.state.borrow().resource_text.clone() }
     pub fn set_resource_text(&self, value: SharedString) { self.0.state.borrow_mut().resource_text = value; }
-    pub fn get_resource_char_count(&self) -> i32 { self.0.state.borrow().resource_char_count.clone() }
+    pub fn get_resource_char_count(&self) -> i32 { self.0.state.borrow().resource_char_count }
     pub fn set_resource_char_count(&self, value: i32) { self.0.state.borrow_mut().resource_char_count = value; }
-    pub fn get_progress(&self) -> f32 { self.0.state.borrow().progress.clone() }
+    pub fn get_progress(&self) -> f32 { self.0.state.borrow().progress }
     pub fn set_progress(&self, value: f32) { self.0.state.borrow_mut().progress = value; }
-    pub fn get_compression_level(&self) -> f32 { self.0.state.borrow().compression_level.clone() }
+    pub fn get_compression_level(&self) -> f32 { self.0.state.borrow().compression_level }
     pub fn set_compression_level(&self, value: f32) { self.0.state.borrow_mut().compression_level = value; }
-    pub fn get_thread_count(&self) -> f32 { self.0.state.borrow().thread_count.clone() }
+    pub fn get_thread_count(&self) -> f32 { self.0.state.borrow().thread_count }
     pub fn set_thread_count(&self, value: f32) { self.0.state.borrow_mut().thread_count = value; }
-    pub fn get_core_count(&self) -> i32 { self.0.state.borrow().core_count.clone() }
+    pub fn get_core_count(&self) -> i32 { self.0.state.borrow().core_count }
     pub fn set_core_count(&self, value: i32) { self.0.state.borrow_mut().core_count = value; }
-    pub fn get_remove_source(&self) -> bool { self.0.state.borrow().remove_source.clone() }
+    pub fn get_remove_source(&self) -> bool { self.0.state.borrow().remove_source }
     pub fn set_remove_source(&self, value: bool) { self.0.state.borrow_mut().remove_source = value; }
-    pub fn get_block_mode(&self) -> bool { self.0.state.borrow().block_mode.clone() }
+    pub fn get_block_mode(&self) -> bool { self.0.state.borrow().block_mode }
     pub fn set_block_mode(&self, value: bool) { self.0.state.borrow_mut().block_mode = value; }
-    pub fn get_notify_done(&self) -> bool { self.0.state.borrow().notify_done.clone() }
+    pub fn get_notify_done(&self) -> bool { self.0.state.borrow().notify_done }
     pub fn set_notify_done(&self, value: bool) { self.0.state.borrow_mut().notify_done = value; }
-    pub fn get_save_log(&self) -> bool { self.0.state.borrow().save_log.clone() }
+    pub fn get_save_log(&self) -> bool { self.0.state.borrow().save_log }
     pub fn set_save_log(&self, value: bool) { self.0.state.borrow_mut().save_log = value; }
-    pub fn get_compress_after(&self) -> bool { self.0.state.borrow().compress_after.clone() }
+    pub fn get_compress_after(&self) -> bool { self.0.state.borrow().compress_after }
     pub fn set_compress_after(&self, value: bool) { self.0.state.borrow_mut().compress_after = value; }
-    pub fn get_use_game_title(&self) -> bool { self.0.state.borrow().use_game_title.clone() }
+    pub fn get_use_game_title(&self) -> bool { self.0.state.borrow().use_game_title }
     pub fn set_use_game_title(&self, value: bool) { self.0.state.borrow_mut().use_game_title = value; }
-    pub fn get_unpack_nca(&self) -> bool { self.0.state.borrow().unpack_nca.clone() }
+    pub fn get_unpack_nca(&self) -> bool { self.0.state.borrow().unpack_nca }
     pub fn set_unpack_nca(&self, value: bool) { self.0.state.borrow_mut().unpack_nca = value; }
     pub fn get_patch_analysis_text(&self) -> SharedString { self.0.state.borrow().patch_analysis_text.clone() }
     pub fn set_patch_analysis_text(&self, value: SharedString) { self.0.state.borrow_mut().patch_analysis_text = value; }
-    pub fn get_patch_analysis_ready(&self) -> bool { self.0.state.borrow().patch_analysis_ready.clone() }
+    pub fn get_patch_analysis_ready(&self) -> bool { self.0.state.borrow().patch_analysis_ready }
     pub fn set_patch_analysis_ready(&self, value: bool) { self.0.state.borrow_mut().patch_analysis_ready = value; }
-    pub fn get_patch_analyzing(&self) -> bool { self.0.state.borrow().patch_analyzing.clone() }
+    pub fn get_patch_analyzing(&self) -> bool { self.0.state.borrow().patch_analyzing }
     pub fn set_patch_analyzing(&self, value: bool) { self.0.state.borrow_mut().patch_analyzing = value; }
-    pub fn get_patch_version_enabled(&self) -> bool { self.0.state.borrow().patch_version_enabled.clone() }
+    pub fn get_patch_version_enabled(&self) -> bool { self.0.state.borrow().patch_version_enabled }
     pub fn set_patch_version_enabled(&self, value: bool) { self.0.state.borrow_mut().patch_version_enabled = value; }
-    pub fn get_analyze_result_ready(&self) -> bool { self.0.state.borrow().analyze_result_ready.clone() }
+    pub fn get_analyze_result_ready(&self) -> bool { self.0.state.borrow().analyze_result_ready }
     pub fn set_analyze_result_ready(&self, value: bool) { self.0.state.borrow_mut().analyze_result_ready = value; }
-    pub fn get_analyze_analyzing(&self) -> bool { self.0.state.borrow().analyze_analyzing.clone() }
+    pub fn get_analyze_analyzing(&self) -> bool { self.0.state.borrow().analyze_analyzing }
     pub fn set_analyze_analyzing(&self, value: bool) { self.0.state.borrow_mut().analyze_analyzing = value; }
-    pub fn get_analyze_stop_requested(&self) -> bool { self.0.state.borrow().analyze_stop_requested.clone() }
+    pub fn get_analyze_stop_requested(&self) -> bool { self.0.state.borrow().analyze_stop_requested }
     pub fn set_analyze_stop_requested(&self, value: bool) { self.0.state.borrow_mut().analyze_stop_requested = value; }
-    pub fn get_analyze_inner_tab(&self) -> i32 { self.0.state.borrow().analyze_inner_tab.clone() }
+    pub fn get_analyze_inner_tab(&self) -> i32 { self.0.state.borrow().analyze_inner_tab }
     pub fn set_analyze_inner_tab(&self, value: i32) { self.0.state.borrow_mut().analyze_inner_tab = value; }
     pub fn get_analyze_game_title(&self) -> SharedString { self.0.state.borrow().analyze_game_title.clone() }
     pub fn set_analyze_game_title(&self, value: SharedString) { self.0.state.borrow_mut().analyze_game_title = value; }
@@ -324,7 +324,7 @@ impl AppWindow {
     pub fn set_analyze_language_publishers(&self, value: ModelRc<SharedString>) { self.0.state.borrow_mut().analyze_language_publishers = value; }
     pub fn get_analyze_icon(&self) -> Image { self.0.state.borrow().analyze_icon.clone() }
     pub fn set_analyze_icon(&self, value: Image) { self.0.state.borrow_mut().analyze_icon = value; }
-    pub fn get_analyze_has_icon(&self) -> bool { self.0.state.borrow().analyze_has_icon.clone() }
+    pub fn get_analyze_has_icon(&self) -> bool { self.0.state.borrow().analyze_has_icon }
     pub fn set_analyze_has_icon(&self, value: bool) { self.0.state.borrow_mut().analyze_has_icon = value; }
     pub fn get_analyze_file_rows(&self) -> ModelRc<TreeRow> { self.0.state.borrow().analyze_file_rows.clone() }
     pub fn set_analyze_file_rows(&self, value: ModelRc<TreeRow>) { self.0.state.borrow_mut().analyze_file_rows = value; }
@@ -346,7 +346,7 @@ impl AppWindow {
     pub fn set_patch_current_system_version(&self, value: SharedString) { self.0.state.borrow_mut().patch_current_system_version = value; }
     pub fn get_firmware_choices(&self) -> ModelRc<FirmwareChoice> { self.0.state.borrow().firmware_choices.clone() }
     pub fn set_firmware_choices(&self, value: ModelRc<FirmwareChoice>) { self.0.state.borrow_mut().firmware_choices = value; }
-    pub fn get_firmware_menu_open(&self) -> bool { self.0.state.borrow().firmware_menu_open.clone() }
+    pub fn get_firmware_menu_open(&self) -> bool { self.0.state.borrow().firmware_menu_open }
     pub fn set_firmware_menu_open(&self, value: bool) { self.0.state.borrow_mut().firmware_menu_open = value; }
     pub fn get_title_english(&self) -> SharedString { self.0.state.borrow().title_english.clone() }
     pub fn set_title_english(&self, value: SharedString) { self.0.state.borrow_mut().title_english = value; }
@@ -360,37 +360,37 @@ impl AppWindow {
     pub fn set_title_current_image(&self, value: Image) { self.0.state.borrow_mut().title_current_image = value; }
     pub fn get_title_new_image(&self) -> Image { self.0.state.borrow().title_new_image.clone() }
     pub fn set_title_new_image(&self, value: Image) { self.0.state.borrow_mut().title_new_image = value; }
-    pub fn get_title_has_current_image(&self) -> bool { self.0.state.borrow().title_has_current_image.clone() }
+    pub fn get_title_has_current_image(&self) -> bool { self.0.state.borrow().title_has_current_image }
     pub fn set_title_has_current_image(&self, value: bool) { self.0.state.borrow_mut().title_has_current_image = value; }
-    pub fn get_title_has_new_image(&self) -> bool { self.0.state.borrow().title_has_new_image.clone() }
+    pub fn get_title_has_new_image(&self) -> bool { self.0.state.borrow().title_has_new_image }
     pub fn set_title_has_new_image(&self, value: bool) { self.0.state.borrow_mut().title_has_new_image = value; }
-    pub fn get_title_analyzing(&self) -> bool { self.0.state.borrow().title_analyzing.clone() }
+    pub fn get_title_analyzing(&self) -> bool { self.0.state.borrow().title_analyzing }
     pub fn set_title_analyzing(&self, value: bool) { self.0.state.borrow_mut().title_analyzing = value; }
-    pub fn get_title_analysis_done(&self) -> bool { self.0.state.borrow().title_analysis_done.clone() }
+    pub fn get_title_analysis_done(&self) -> bool { self.0.state.borrow().title_analysis_done }
     pub fn set_title_analysis_done(&self, value: bool) { self.0.state.borrow_mut().title_analysis_done = value; }
-    pub fn get_busy(&self) -> bool { self.0.state.borrow().busy.clone() }
+    pub fn get_busy(&self) -> bool { self.0.state.borrow().busy }
     pub fn set_busy(&self, value: bool) { self.0.state.borrow_mut().busy = value; }
-    pub fn get_stop_requested(&self) -> bool { self.0.state.borrow().stop_requested.clone() }
+    pub fn get_stop_requested(&self) -> bool { self.0.state.borrow().stop_requested }
     pub fn set_stop_requested(&self, value: bool) { self.0.state.borrow_mut().stop_requested = value; }
-    pub fn get_about_open(&self) -> bool { self.0.state.borrow().about_open.clone() }
+    pub fn get_about_open(&self) -> bool { self.0.state.borrow().about_open }
     pub fn set_about_open(&self, value: bool) { self.0.state.borrow_mut().about_open = value; }
     pub fn get_about_details(&self) -> SharedString { self.0.state.borrow().about_details.clone() }
     pub fn set_about_details(&self, value: SharedString) { self.0.state.borrow_mut().about_details = value; }
-    pub fn get_popup_open(&self) -> bool { self.0.state.borrow().popup_open.clone() }
+    pub fn get_popup_open(&self) -> bool { self.0.state.borrow().popup_open }
     pub fn set_popup_open(&self, value: bool) { self.0.state.borrow_mut().popup_open = value; }
     pub fn get_popup_title(&self) -> SharedString { self.0.state.borrow().popup_title.clone() }
     pub fn set_popup_title(&self, value: SharedString) { self.0.state.borrow_mut().popup_title = value; }
     pub fn get_popup_message(&self) -> SharedString { self.0.state.borrow().popup_message.clone() }
     pub fn set_popup_message(&self, value: SharedString) { self.0.state.borrow_mut().popup_message = value; }
-    pub fn get_popup_confirm(&self) -> bool { self.0.state.borrow().popup_confirm.clone() }
+    pub fn get_popup_confirm(&self) -> bool { self.0.state.borrow().popup_confirm }
     pub fn set_popup_confirm(&self, value: bool) { self.0.state.borrow_mut().popup_confirm = value; }
-    pub fn get_recovery_open(&self) -> bool { self.0.state.borrow().recovery_open.clone() }
+    pub fn get_recovery_open(&self) -> bool { self.0.state.borrow().recovery_open }
     pub fn set_recovery_open(&self, value: bool) { self.0.state.borrow_mut().recovery_open = value; }
-    pub fn get_recovery_loading(&self) -> bool { self.0.state.borrow().recovery_loading.clone() }
+    pub fn get_recovery_loading(&self) -> bool { self.0.state.borrow().recovery_loading }
     pub fn set_recovery_loading(&self, value: bool) { self.0.state.borrow_mut().recovery_loading = value; }
     pub fn get_recovery_root(&self) -> SharedString { self.0.state.borrow().recovery_root.clone() }
     pub fn set_recovery_root(&self, value: SharedString) { self.0.state.borrow_mut().recovery_root = value; }
-    pub fn get_recovery_count(&self) -> i32 { self.0.state.borrow().recovery_count.clone() }
+    pub fn get_recovery_count(&self) -> i32 { self.0.state.borrow().recovery_count }
     pub fn set_recovery_count(&self, value: i32) { self.0.state.borrow_mut().recovery_count = value; }
     pub fn get_recovery_lines(&self) -> ModelRc<SharedString> { self.0.state.borrow().recovery_lines.clone() }
     pub fn set_recovery_lines(&self, value: ModelRc<SharedString>) { self.0.state.borrow_mut().recovery_lines = value; }

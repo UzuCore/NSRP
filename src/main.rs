@@ -1,4 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+// Shared callbacks convert Rust String to Slint SharedString in the legacy
+// build. These conversions intentionally become identity in the egui build.
+#![cfg_attr(feature = "egui-ui", allow(clippy::useless_conversion))]
 
 #[cfg(feature = "egui-ui")]
 mod egui_runtime;
@@ -24,7 +27,11 @@ mod updater;
 use anyhow::{Context, Result, bail};
 #[cfg(all(windows, not(feature = "egui-ui")))]
 use drop_support::bounded_client_physical_to_logical;
-use drop_support::{DropDestination, classify_drop, sort_package_paths};
+#[cfg(not(feature = "egui-ui"))]
+use drop_support::classify_drop;
+#[cfg(feature = "egui-ui")]
+use drop_support::classify_egui_drop as classify_drop;
+use drop_support::{DropDestination, sort_package_paths};
 use nsrp::{
     config::AppConfig,
     keys::{KeySet, merge_ticket_keys_from_nsp_file},
@@ -339,6 +346,38 @@ fn main() -> Result<()> {
         });
     }
 
+    wire_operation_actions(
+        &window,
+        paths.clone(),
+        cancel.clone(),
+        busy.clone(),
+        config.clone(),
+        tab_states.clone(),
+    );
+
+    #[cfg(not(feature = "egui-ui"))]
+    let _drop_timer = start_native_file_drop_bridge(&window);
+    window.show()?;
+    #[cfg(not(feature = "egui-ui"))]
+    slint::Timer::single_shot(Duration::from_millis(100), force_light_title_bar);
+    // Retry only on the owned Slint event loop until the native HWND is
+    // realized. A single hard-coded 250ms attempt can fail on slow systems,
+    // permanently disabling legacy Shell drop handling and the DPI guard.
+    #[cfg(all(windows, not(feature = "egui-ui")))]
+    schedule_native_file_drop_subclass(window.as_weak(), 40);
+    slint::run_event_loop()?;
+    window.hide()?;
+    Ok(())
+}
+
+fn wire_operation_actions(
+    window: &AppWindow,
+    paths: AppPaths,
+    cancel: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
+    config: Arc<Mutex<AppConfig>>,
+    tab_states: Arc<Mutex<Vec<TabUiState>>>,
+) {
     {
         let weak = window.as_weak();
         let cancel = cancel.clone();
@@ -462,20 +501,6 @@ fn main() -> Result<()> {
             });
         });
     }
-
-    #[cfg(not(feature = "egui-ui"))]
-    let _drop_timer = start_native_file_drop_bridge(&window);
-    window.show()?;
-    #[cfg(not(feature = "egui-ui"))]
-    slint::Timer::single_shot(Duration::from_millis(100), force_light_title_bar);
-    // Retry only on the owned Slint event loop until the native HWND is
-    // realized. A single hard-coded 250ms attempt can fail on slow systems,
-    // permanently disabling legacy Shell drop handling and the DPI guard.
-    #[cfg(all(windows, not(feature = "egui-ui")))]
-    schedule_native_file_drop_subclass(window.as_weak(), 40);
-    slint::run_event_loop()?;
-    window.hide()?;
-    Ok(())
 }
 
 #[cfg(all(windows, not(feature = "egui-ui")))]

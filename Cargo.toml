@@ -12,7 +12,7 @@ build = "build.rs"
 default = ["legacy-hactoolnet", "slint-ui"]
 gui = []
 slint-ui = ["gui", "dep:slint", "dep:slint-build"]
-egui-ui = ["gui", "dep:eframe"]
+egui-ui = ["gui", "dep:eframe", "dep:egui_system_font_provider", "dep:skrifa", "dep:raw-window-handle", "dep:memmap2", "image/bmp", "image/ico"]
 legacy-nca-tools = ["legacy-hactoolnet"]
 legacy-hactoolnet = []
 legacy-xci-builder = []
@@ -51,6 +51,10 @@ byteorder = "1"
 cipher = "0.5.2"
 ctr = "0.10.1"
 eframe = { version = "=0.37.0", optional = true, default-features = false, features = ["glow", "default_fonts", "clipboard", "accesskit", "system_fonts"] }
+egui_system_font_provider = { version = "=0.37.0", optional = true }
+skrifa = { version = "=0.44.0", optional = true, default-features = false, features = ["std"] }
+raw-window-handle = { version = "0.6.2", optional = true }
+memmap2 = { version = "=0.9.11", optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 getrandom = "0.4"
 hex = "0.4"

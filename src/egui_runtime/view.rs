@@ -28,6 +28,8 @@ pub(super) struct View {
     last_input: String,
     #[cfg(windows)]
     last_drop_frame: Option<u64>,
+    #[cfg(windows)]
+    shell: Option<win::ShellBridge>,
 }
 impl View {
     pub(super) fn new(app: AppWindow, ctx: &egui::Context) -> Self {
@@ -54,6 +56,8 @@ impl View {
             last_input: String::new(),
             #[cfg(windows)]
             last_drop_frame: None,
+            #[cfg(windows)]
+            shell: None,
         }
     }
     fn draw(&mut self, ui: &mut Ui) {
@@ -90,10 +94,12 @@ impl View {
         let tab = app.get_selected_tab().clamp(0, 8);
         let locked = app.get_busy() || crate::ui_has_background_analysis(&app);
         let base = pos2(o.x + 12., o.y + 57.);
-        let input = app.get_input_paths();
-        if self.last_input != input {
-            self.language = 0;
-            self.last_input = input;
+        {
+            let state = app.0.state.borrow();
+            if self.last_input != state.input_paths {
+                self.language = 0;
+                self.last_input.clone_from(&state.input_paths);
+            }
         }
         let mut form = child(
             &mut background,
@@ -134,10 +140,6 @@ impl View {
                 if ui.button("업데이트 확인").clicked() {
                     ui.close();
                     app.invoke_open_updates();
-                }
-                if ui.button("복구 이력 (읽기 전용)").clicked() {
-                    ui.close();
-                    app.invoke_show_recovery();
                 }
                 if ui.button("NSRP 정보").clicked() {
                     ui.close();
@@ -715,6 +717,9 @@ impl View {
         text(ui, o, 1148., 737., 240., &app.get_resource_text(), false);
     }
     fn dialogs(&self, ctx: &egui::Context, app: &AppWindow) {
+        if !(app.get_popup_open() || app.get_about_open() || app.get_recovery_open()) {
+            return;
+        }
         let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         // Only the topmost dialog receives Escape or a response. A confirmation
         // may immediately enqueue another; no outside click implies consent.
@@ -803,8 +808,31 @@ impl View {
         }
     }
     #[cfg(windows)]
+    pub(super) fn attach_windows(&mut self, cc: &eframe::CreationContext<'_>) {
+        self.shell = win::ShellBridge::attach(cc, &cc.egui_ctx);
+    }
+    #[cfg(windows)]
+    fn drop_payload(&self, payload: crate::NativeDropPayload) {
+        if self.app.get_popup_open() || self.app.get_about_open() || self.app.get_recovery_open() {
+            return;
+        }
+        crate::apply_native_drop(&self.app, payload);
+    }
+    #[cfg(windows)]
     fn drops(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+        if self.shell.is_none() {
+            self.shell = win::ShellBridge::attach(frame, ctx);
+        }
+        if let Some(shell) = &self.shell {
+            let (payloads, rejected) = shell.drain(ctx.pixels_per_point());
+            if rejected {
+                self.app
+                    .set_status_text("드롭 위치 또는 목록을 확인할 수 없습니다.".into());
+            }
+            for payload in payloads {
+                self.drop_payload(payload);
+            }
+        }
         let frame_nr = ctx.cumulative_frame_nr();
         if self.last_drop_frame == Some(frame_nr) {
             return;
@@ -820,52 +848,13 @@ impl View {
             return;
         }
         self.last_drop_frame = Some(frame_nr);
-        if self.app.get_popup_open() || self.app.get_about_open() || self.app.get_recovery_open() {
-            return;
-        }
-        // Use physical cursor position relative to this window only, never
-        // the last mouse move (OLE drag does not always send move events).
-        let position = frame.winit_window().and_then(|window| {
-            let origin = window.inner_position().ok()?;
-            let size = window.inner_size();
-            let mut point = POINT::default();
-            unsafe {
-                GetCursorPos(&mut point).ok()?;
-            }
-            let x = point.x.checked_sub(origin.x)?;
-            let y = point.y.checked_sub(origin.y)?;
-            crate::drop_support::bounded_client_physical_to_logical(
+        if let Some((x, y)) = win::cursor_position(frame, ctx.pixels_per_point()) {
+            self.drop_payload(crate::NativeDropPayload {
+                paths,
                 x,
                 y,
-                size.width.try_into().ok()?,
-                size.height.try_into().ok()?,
-                ctx.pixels_per_point(),
-            )
-        });
-        if let Some((mut x, mut y)) =
-            position.filter(|(x, y)| (0..1400).contains(x) && (0..760).contains(y))
-        {
-            if self.app.get_selected_tab() == 3 && (592..=646).contains(&y) {
-                y = 200;
-            }
-            if self.app.get_selected_tab() == 1
-                && (285..=460).contains(&x)
-                && (275..=450).contains(&y)
-            {
-                x = 320;
-                y = 350;
-            }
-            crate::apply_native_drop(
-                &self.app,
-                crate::NativeDropPayload {
-                    paths,
-                    x,
-                    y,
-                    context_generation: crate::DROP_CONTEXT_GENERATION.load(Ordering::SeqCst),
-                    #[cfg(not(feature = "egui-ui"))]
-                    source: crate::NativeDropSource::Ole,
-                },
-            );
+                context_generation: crate::DROP_CONTEXT_GENERATION.load(Ordering::SeqCst),
+            });
         } else {
             self.app
                 .set_status_text("드롭 위치를 확인할 수 없습니다.".into());
@@ -1251,6 +1240,170 @@ mod tests {
         let task = app.0.receiver.borrow().try_recv()?;
         task();
         assert_eq!(app.get_status_text(), "worker-complete");
+        Ok(())
+    }
+    // Optional real-package integration: the environment selects a user-owned
+    // sample and its keys. All mutable data, outputs and settings are private.
+    #[test]
+    #[ignore = "requires explicitly supplied local ROM sample and key directory"]
+    fn egui_real_sample_operation_callback_roundtrip() -> anyhow::Result<()> {
+        use crate::{AppConfig, AppPaths, AtomicBool, Mutex as AppMutex};
+        use nsrp::formats::pfs0::Pfs0Index;
+        use sha2::{Digest, Sha256};
+        use std::{
+            fs,
+            io::{Read, Seek, SeekFrom},
+            path::{Path, PathBuf},
+        };
+
+        fn hash(path: &Path) -> anyhow::Result<[u8; 32]> {
+            let mut input = fs::File::open(path)?;
+            let mut hash = Sha256::new();
+            std::io::copy(&mut input, &mut hash)?;
+            Ok(hash.finalize().into())
+        }
+        fn contents(
+            path: &Path,
+        ) -> anyhow::Result<std::collections::BTreeMap<String, (u64, [u8; 32])>> {
+            let index = Pfs0Index::parse(path)?;
+            let mut input = fs::File::open(path)?;
+            let mut out = std::collections::BTreeMap::new();
+            for entry in index.entries {
+                input.seek(SeekFrom::Start(
+                    index
+                        .data_start
+                        .checked_add(entry.offset)
+                        .ok_or_else(|| anyhow::anyhow!("entry offset overflow"))?,
+                ))?;
+                let mut h = Sha256::new();
+                let n = std::io::copy(&mut (&mut input).take(entry.size), &mut h)?;
+                anyhow::ensure!(n == entry.size, "truncated entry");
+                anyhow::ensure!(
+                    out.insert(entry.name, (entry.size, h.finalize().into()))
+                        .is_none(),
+                    "duplicate entry"
+                );
+            }
+            Ok(out)
+        }
+        let sample = PathBuf::from(
+            std::env::var_os("NSRP_GUI_SAMPLE")
+                .ok_or_else(|| anyhow::anyhow!("missing sample path"))?,
+        );
+        let keydir = PathBuf::from(
+            std::env::var_os("NSRP_GUI_KEYS_DIR")
+                .ok_or_else(|| anyhow::anyhow!("missing key directory"))?,
+        );
+        anyhow::ensure!(
+            sample
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("nsz")),
+            "expected NSZ sample"
+        );
+        let original_hash = hash(&sample)?;
+        let qa = tempfile::tempdir()?;
+        let root = qa.path();
+        for dir in [
+            "keys",
+            "resources",
+            "work",
+            "unpacked",
+            "repacked",
+            "roundtrip",
+            "extracted",
+        ] {
+            fs::create_dir(root.join(dir))?;
+        }
+        for name in ["prod.keys", "title.keys"] {
+            let from = keydir.join(name);
+            if from.is_file() {
+                fs::copy(from, root.join("keys").join(name))?;
+            }
+        }
+        let paths = AppPaths {
+            app_dir: root.to_path_buf(),
+            data_dir: root.join("keys"),
+            resource_dir: root.join("resources"),
+            workspace_root: root.join("work"),
+            config_path: root.join("nsrp_config.json"),
+        };
+        let config = std::sync::Arc::new(AppMutex::new(AppConfig::default()));
+        let states = std::sync::Arc::new(AppMutex::new(crate::build_tab_states(&config.lock())));
+        let busy = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let app = AppWindow::new()?;
+        crate::popup_ui::wire(&app);
+        crate::wire_operation_actions(
+            &app,
+            paths.clone(),
+            cancel.clone(),
+            busy.clone(),
+            config.clone(),
+            states,
+        );
+        app.set_core_count(2);
+        app.set_notify_done(false);
+        let ctx = egui::Context::default();
+        let mut view = View::new(AppWindow(app.0.clone()), &ctx);
+        let stem = sample.file_stem().unwrap().to_string_lossy().into_owned();
+        let first = root.join("unpacked").join(format!("{stem}.nsp"));
+        let compressed = root.join("repacked").join(format!("{stem}.nsz"));
+        let second = root.join("roundtrip").join(format!("{stem}.nsp"));
+        let execute =
+            |tab: i32, input: &Path, output: &Path, view: &mut View| -> anyhow::Result<()> {
+                app.set_selected_tab(tab);
+                crate::sync_input_ui(&app, &[input.to_path_buf()]);
+                app.set_output_dir(output.to_string_lossy().into_owned());
+                app.set_thread_count(2.);
+                app.set_compression_level(5.);
+                app.set_block_mode(true);
+                app.set_remove_source(false);
+                app.set_notify_done(false);
+                app.set_save_log(false);
+                frame(&ctx, view, vec![]);
+                click(&ctx, view, 400., 695.);
+                anyhow::ensure!(app.get_busy(), "actual operation callback was not invoked");
+                let limit = Instant::now() + Duration::from_secs(180);
+                while app.get_busy() {
+                    loop {
+                        let task = app.0.receiver.borrow().try_recv();
+                        match task {
+                            Ok(task) => task(),
+                            Err(_) => break,
+                        }
+                    }
+                    if Instant::now() >= limit {
+                        cancel.store(true, Ordering::Relaxed);
+                        anyhow::bail!("operation exceeded QA timeout");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                anyhow::ensure!(
+                    !app.get_popup_open(),
+                    "operation error: {}",
+                    app.get_popup_message()
+                );
+                anyhow::ensure!(!busy.load(Ordering::Relaxed), "worker still busy");
+                println!(
+                    "GUI_ACTUAL_OPERATION tab={tab} status={}",
+                    app.get_status_text()
+                );
+                Ok(())
+            };
+        execute(6, &sample, &root.join("unpacked"), &mut view)?;
+        anyhow::ensure!(first.is_file(), "decompression output missing");
+        execute(5, &first, &root.join("repacked"), &mut view)?;
+        anyhow::ensure!(compressed.is_file(), "compression output missing");
+        execute(6, &compressed, &root.join("roundtrip"), &mut view)?;
+        anyhow::ensure!(second.is_file(), "roundtrip output missing");
+        let original = contents(&first)?;
+        let restored = contents(&second)?;
+        anyhow::ensure!(original == restored, "roundtrip package entries differ");
+        anyhow::ensure!(hash(&sample)? == original_hash, "original NSZ changed");
+        println!(
+            "GUI_ACTUAL_ROUNDTRIP entries={} source_preserved=true",
+            original.len()
+        );
         Ok(())
     }
 }

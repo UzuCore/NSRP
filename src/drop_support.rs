@@ -51,7 +51,35 @@ pub fn bounded_client_physical_to_logical(
     Some(client_physical_to_logical(x, y, scale))
 }
 
+#[cfg(any(test, not(feature = "egui-ui")))]
 pub fn classify_drop(tab: i32, path: &Path, x: i32, y: i32) -> DropDestination {
+    classify_drop_regions(
+        tab,
+        path,
+        (25..=825).contains(&x) && (592..=646).contains(&y),
+        ((27..=212).contains(&x) && (270..=455).contains(&y))
+            || ((280..=465).contains(&x) && (282..=467).contains(&y)),
+        (25..=825).contains(&x) && (251..=413).contains(&y),
+    )
+}
+#[cfg(feature = "egui-ui")]
+pub fn classify_egui_drop(tab: i32, path: &Path, x: i32, y: i32) -> DropDestination {
+    // The actual new GUI regions, not the legacy hit rectangles or remapped coordinates.
+    classify_drop_regions(
+        tab,
+        path,
+        tab != 3 && (32..=821).contains(&x) && (605..=635).contains(&y),
+        ((32..=207).contains(&x) || (285..=460).contains(&x)) && (275..=450).contains(&y),
+        (32..=737).contains(&x) && (263..=399).contains(&y),
+    )
+}
+fn classify_drop_regions(
+    tab: i32,
+    path: &Path,
+    on_output: bool,
+    on_title_preview: bool,
+    in_patch_region: bool,
+) -> DropDestination {
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -61,15 +89,13 @@ pub fn classify_drop(tab: i32, path: &Path, x: i32, y: i32) -> DropDestination {
 
     // The output row is common to every tab. It is below the main list and
     // above the action buttons (with a little room for DPI rounding).
-    if is_dir && (25..=825).contains(&x) && (592..=646).contains(&y) {
+    if is_dir && on_output {
         return DropDestination::OutputDirectory;
     }
     // The title editor accepts images on its logo previews only, not
     // on its unrelated language fields. Tab content starts at client
     // x=12/y=57; the preview bounds are Slint-local (20,218)..(195,393)
     // and (273,230)..(448,405). Allow small border/DPI rounding.
-    let on_title_preview = ((27..=212).contains(&x) && (270..=455).contains(&y))
-        || ((280..=465).contains(&x) && (282..=467).contains(&y));
     if tab == 1
         && on_title_preview
         && path.is_file()
@@ -78,7 +104,6 @@ pub fn classify_drop(tab: i32, path: &Path, x: i32, y: i32) -> DropDestination {
         return DropDestination::TitleIcon;
     }
     if tab == 0 {
-        let in_patch_region = (25..=825).contains(&x) && (251..=413).contains(&y);
         // ZIP/7z archives are patch sources, not package files, regardless of landing
         // point. A folder is a patch only when dropped on the patch panel.
         if path.is_file() && matches!(extension.as_str(), "zip" | "7z") || is_dir && in_patch_region
@@ -272,6 +297,68 @@ mod tests {
         assert_eq!(
             bounded_client_physical_to_logical(400, 120, 1400, -1, 1.0),
             None
+        );
+    }
+}
+
+#[cfg(all(test, feature = "egui-ui"))]
+mod egui_drop_tests {
+    use super::*;
+    #[test]
+    fn egui_targets_match_the_visible_form_at_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("folder");
+        std::fs::create_dir(&dir).unwrap();
+        let icon = root.path().join("icon.bmp");
+        let file = root.path().join("sample.nsp");
+        let patch = root.path().join("patch.7z");
+        for p in [&icon, &file, &patch] {
+            std::fs::write(p, b"test").unwrap();
+        }
+        for tab in 0..=8 {
+            assert_eq!(
+                classify_egui_drop(tab, &dir, 400, 620),
+                if tab == 3 {
+                    DropDestination::InputDirectory
+                } else {
+                    DropDestination::OutputDirectory
+                }
+            );
+        }
+        for (x, y) in [(32, 275), (207, 450), (285, 275), (460, 450)] {
+            assert_eq!(
+                classify_egui_drop(1, &icon, x, y),
+                DropDestination::TitleIcon
+            );
+        }
+        for (x, y) in [
+            (31, 275),
+            (208, 450),
+            (284, 275),
+            (461, 450),
+            (300, 451),
+            (300, 274),
+        ] {
+            assert_eq!(
+                classify_egui_drop(1, &icon, x, y),
+                DropDestination::Unsupported
+            );
+        }
+        assert_eq!(
+            classify_egui_drop(0, &dir, 400, 330),
+            DropDestination::Patch
+        );
+        assert_eq!(
+            classify_egui_drop(0, &patch, 30, 100),
+            DropDestination::Patch
+        );
+        assert_eq!(
+            classify_egui_drop(5, &file, 400, 100),
+            DropDestination::InputFile
+        );
+        assert_eq!(
+            classify_egui_drop(6, &file, 400, 100),
+            DropDestination::Unsupported
         );
     }
 }
