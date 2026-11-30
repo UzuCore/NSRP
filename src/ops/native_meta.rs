@@ -818,7 +818,13 @@ impl<R: Read + Seek> Read for SectionReader<'_, R> {
             .checked_add(nca_position)
             .ok_or_else(|| std::io::Error::other("NCA read offset overflow"))?;
         let actual = if let Some(map) = self.sparse.as_ref() {
-            map.read_raw(self.file, self.nca_base, self.position, &mut buf[..count])?
+            map.read_raw(
+                self.file,
+                &mut self.file_at,
+                self.nca_base,
+                self.position,
+                &mut buf[..count],
+            )?
         } else {
             let contiguous = self.file_at.take() == Some(file_position);
             if !contiguous {

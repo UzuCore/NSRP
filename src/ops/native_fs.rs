@@ -246,7 +246,7 @@ fn unpack_nca_region_selected(
     }
     let selected_exefs = if want_exefs && multiple_pfs && !indexed_partitions {
         Some(select_verified_program_exefs(
-            &mut file, nca_base, &info, keys, cancel,
+            &mut file, nca_base, nca_size, &info, keys, cancel,
         )?)
     } else {
         None
@@ -336,11 +336,12 @@ fn unpack_nca_region_selected(
 }
 
 /// Primary Program ExeFS is always slot zero. Authenticate every
-/// candidate PFS0, including XTS and compressed logical partitions, before
+/// candidate PFS0, including XTS, sparse and compressed logical partitions, before
 /// selecting it. Companions must not claim any executable filenames.
-fn select_verified_program_exefs<R: Read + Seek>(
+pub(crate) fn select_verified_program_exefs<R: Read + Seek>(
     file: &mut R,
     base: u64,
+    nca_size: u64,
     info: &NcaInfo,
     keys: &KeySet,
     cancel: &AtomicBool,
@@ -365,20 +366,20 @@ fn select_verified_program_exefs<R: Read + Seek>(
         let at = 0x400 + section.index * 0x200;
         let fs = &info.decrypted_header[at..at + 0x200];
         let hash_at = 0x280 + section.index * 32;
-        validate_standard_storage(fs, section, &info.decrypted_header[hash_at..hash_at + 32])?;
+        let sparse = supports_sparse(fs, section, info, nca_size);
+        if !sparse {
+            validate_standard_storage(fs, section, &info.decrypted_header[hash_at..hash_at + 32])?;
+        }
         ensure!(
             fs[2..6] == [1, 2, section.encryption_type, 0]
-                && fs[0x148..0x178].iter().all(|b| *b == 0)
+                && (sparse || fs[0x148..0x178].iter().all(|b| *b == 0))
                 && fs[0x1a0..0x200].iter().all(|b| *b == 0)
                 && partitionfs_integrity_required(
                     fs,
                     &info.decrypted_header[hash_at..hash_at + 32]
                 )?,
-            "Program companion selection requires authenticated ordinary PartitionFS"
+            "Program companion selection requires authenticated PartitionFS"
         );
-        let key = (section.encryption_type == 3)
-            .then(|| derive_section_key(info, keys))
-            .transpose()?;
         let mut reader = if section.encryption_type == 2 {
             SectionReader::new_verified_xts_partition(
                 &mut *file,
@@ -389,7 +390,22 @@ fn select_verified_program_exefs<R: Read + Seek>(
                 Some(cancel),
             )?
         } else {
-            let mut reader = SectionReader::new(&mut *file, base, section, key);
+            let mut reader = if sparse {
+                SectionReader::new_sparse(
+                    &mut *file,
+                    base,
+                    nca_size,
+                    section,
+                    info,
+                    keys,
+                    Some(cancel),
+                )?
+            } else {
+                let key = (section.encryption_type == 3)
+                    .then(|| derive_section_key(info, keys))
+                    .transpose()?;
+                SectionReader::new(&mut *file, base, section, key)
+            };
             verify_partitionfs_hashes(&mut reader, fs, section.size, Some(cancel))?;
             reader
         };
@@ -686,6 +702,7 @@ fn unpack_patched_nca_impl(
         Some(select_verified_program_exefs(
             &mut patch,
             0,
+            patch_size,
             &patch_info,
             keys,
             cancel,
@@ -2067,6 +2084,139 @@ mod tests {
     use std::collections::HashMap;
     use std::io::Cursor;
     use std::sync::Arc;
+
+    #[test]
+    #[ignore = "independently verified Stage2000 sparse companion fixtures"]
+    fn stage1830_sparse_program_primary_and_companion_selection() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage2000/sparse_exefs_qualified");
+        let keys = KeySet::load(&root.join("synthetic.keys"), None)?;
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        for case in ["primary", "companion", "both", "both-ctr", "relocated"] {
+            let source = root.join(format!("{case}.nca"));
+            let original = fs::read(&source)?;
+            let selected = temp.path().join(format!("{case}-selected"));
+            let stats = unpack_nca_selected(&source, &selected, &keys, &cancel, false, true)?;
+            assert_eq!(stats.pfs0_files, 3);
+            assert!(!selected.join("section2").exists());
+            let generic = temp.path().join(format!("{case}-generic"));
+            assert_eq!(unpack_nca(&source, &generic, &keys, &cancel)?.pfs0_files, 5);
+            for (section, files) in [
+                ("section0", &["main", "main.npdm", "rtld"][..]),
+                ("section2", &["NintendoLogo.png", "StartupMovie.gif"][..]),
+            ] {
+                for name in files {
+                    let expected = fs::read(root.join(case).join(section).join(name))?;
+                    assert_eq!(fs::read(generic.join(section).join(name))?, expected);
+                    if section == "section0" {
+                        assert_eq!(fs::read(selected.join("exefs").join(name))?, expected);
+                    }
+                }
+            }
+            // An unselected companion must still be fully authenticated.
+            let info = read_extraction_header(&original, &keys)?;
+            let companion = info.sections.iter().find(|s| s.index == 2).unwrap();
+            let header = &info.decrypted_header[0x800..0xa00];
+            let physical = if supports_sparse(header, companion, &info, original.len() as u64) {
+                read_u64(header, 0x168)?
+            } else {
+                companion.offset
+            };
+            let mut bad = original.clone();
+            bad[physical as usize + 16] ^= 1;
+            let badpath = temp.path().join(format!("{case}-bad.nca"));
+            fs::write(&badpath, bad)?;
+            let out = temp.path().join(format!("{case}-bad"));
+            let error =
+                unpack_nca_selected(&badpath, &out, &keys, &cancel, false, true).unwrap_err();
+            assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+            assert!(!out.exists());
+            let edited = temp.path().join(format!("{case}-edited.nca"));
+            fs::write(
+                selected.join("exefs/main"),
+                b"Stage2000 sparse Program edit",
+            )?;
+            crate::ops::native_nca_builder::repack_nca(
+                &source,
+                None,
+                Some(&selected.join("exefs")),
+                &edited,
+                &keys,
+                &cancel,
+            )?;
+            let rebuilt = temp.path().join(format!("{case}-rebuilt"));
+            assert_eq!(unpack_nca(&edited, &rebuilt, &keys, &cancel)?.pfs0_files, 5);
+            assert_eq!(
+                fs::read(rebuilt.join("section0/main"))?,
+                b"Stage2000 sparse Program edit"
+            );
+            for (section, names) in [
+                ("section0", &["main.npdm", "rtld"][..]),
+                ("section2", &["NintendoLogo.png", "StartupMovie.gif"][..]),
+            ] {
+                for name in names {
+                    assert_eq!(
+                        fs::read(rebuilt.join(section).join(name))?,
+                        fs::read(root.join(case).join(section).join(name))?
+                    );
+                }
+            }
+            let header = read_extraction_header(&fs::read(&edited)?, &keys)?;
+            assert!(header.sections.iter().all(|s| {
+                header.decrypted_header[0x548 + s.index * 0x200..0x578 + s.index * 0x200]
+                    .iter()
+                    .all(|&b| b == 0)
+            }));
+            let failed = temp.path().join(format!("{case}-bad-edit.nca"));
+            assert!(
+                crate::ops::native_nca_builder::repack_nca(
+                    &badpath,
+                    None,
+                    Some(&selected.join("exefs")),
+                    &failed,
+                    &keys,
+                    &cancel
+                )
+                .is_err()
+            );
+            assert!(!failed.exists());
+            if let Some(path) = std::env::var_os("NSRP_STAGE1830_OUTPUT") {
+                let dst = PathBuf::from(path).join(format!("{case}.nca"));
+                assert!(!dst.exists());
+                fs::copy(&edited, dst)?;
+            }
+            assert_eq!(fs::read(&source)?, original);
+            println!(
+                "STAGE1830 {case} selected_exact=true generic_exact=true rebuilt_exact=true corrupt_companion_rejected=true"
+            );
+        }
+        let out = temp.path().join("ambiguous");
+        let error = unpack_nca_selected(
+            &root.join("ambiguous.nca"),
+            &out,
+            &keys,
+            &cancel,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+        assert!(!out.exists());
+        let out = temp.path().join("cancelled");
+        assert!(
+            unpack_nca_selected(
+                &root.join("both-ctr.nca"),
+                &out,
+                &keys,
+                &AtomicBool::new(true),
+                false,
+                true
+            )
+            .is_err()
+        );
+        assert!(!out.exists());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "local synthetic primary ExeFS and verified companion fixture"]

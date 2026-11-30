@@ -39,16 +39,36 @@ const SYSTEM_FILL_BYTES: usize = 0x8000;
 const GAMECARD_DEFAULT_INFO: &[u8; 0x70] = include_bytes!("default_xci_gamecard_info.bin");
 const GAME_INFO_PRESET: &[u8] = include_bytes!("../../bin/game_info_preset.ini");
 
-/// Accept only the bundled preset's exact values. A harmless UTF-8 BOM,
-/// LF/CRLF conversion, key ordering or outer whitespace must not require
-/// an external builder. Reject conflicting duplicates and unknown keys.
+/// Normalize only independently qualified INI representations. Windows
+/// profile APIs also accept UTF-16LE BOM, quoted fields, positive decimal
+/// signs and compact or partially separated hex strings. Reject ambiguous
+/// duplicates, invalid lengths and unreviewed fields.
 fn preset_fields(bytes: &[u8]) -> Option<BTreeMap<(String, String), String>> {
     if bytes.len() > 16 * 1024 {
         return None;
     }
-    let text = std::str::from_utf8(bytes)
-        .ok()?
-        .trim_start_matches('\u{feff}');
+    let wide;
+    let text = if let Some(utf16) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        let (words, remainder) = utf16.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return None;
+        }
+        wide = String::from_utf16(
+            &words
+                .iter()
+                .map(|b| u16::from_le_bytes(*b))
+                .collect::<Vec<_>>(),
+        )
+        .ok()?;
+        wide.as_str()
+    } else {
+        std::str::from_utf8(bytes)
+            .ok()?
+            .trim_start_matches('\u{feff}')
+    };
+    if text.contains('\0') {
+        return None;
+    }
     let mut fields = BTreeMap::new();
     let mut sections = HashSet::new();
     let mut section: Option<String> = None;
@@ -61,7 +81,7 @@ fn preset_fields(bytes: &[u8]) -> Option<BTreeMap<(String, String), String>> {
             continue;
         }
         if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let name = name.to_ascii_lowercase();
+            let name = name.trim().to_ascii_lowercase();
             if !matches!(name.as_str(), "xci_header" | "gamecard_info")
                 || !sections.insert(name.clone())
             {
@@ -73,17 +93,32 @@ fn preset_fields(bytes: &[u8]) -> Option<BTreeMap<(String, String), String>> {
         let (name, value) = line.split_once('=')?;
         let name = name.trim().to_ascii_lowercase();
         let mut value = value.trim();
-        if let Some(quoted) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-            if quoted.is_empty() || !quoted.bytes().all(|b| b.is_ascii_digit()) {
+        let quoted = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')));
+        if let Some(inner) = quoted {
+            value = inner;
+        }
+        let digits = value.strip_prefix('+').unwrap_or(value);
+        let normalized = if matches!(name.as_str(), "gamecardiv" | "initialdatahash") {
+            let digits = value.replace('-', "");
+            let expected = if name == "gamecardiv" { 32 } else { 64 };
+            if digits.len() != expected || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
-            value = quoted;
-        }
-        let normalized = if matches!(name.as_str(), "gamecardiv" | "initialdatahash") {
-            value.to_ascii_uppercase()
-        } else if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
-            value.parse::<u64>().ok()?.to_string()
+            hex::decode(digits)
+                .ok()?
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join("-")
+        } else if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            digits.parse::<u64>().ok()?.to_string()
         } else {
+            if quoted.is_some() {
+                return None;
+            }
             value.to_owned()
         };
         if name.is_empty() || value.is_empty() {
@@ -429,11 +464,7 @@ fn inspect_partition_sources(
     }
     // Up to the independently observed 32 GiB tier is permitted only for
     // the verified default card layout.
-    files.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-    });
+    files.sort_by_cached_key(|source| source.name.to_ascii_lowercase());
     Ok(Some(files))
 }
 
@@ -572,7 +603,7 @@ fn inspect_virtual_sources(
         return Ok(None);
     }
     let mut order = (0..sources.len()).collect::<Vec<_>>();
-    order.sort_by_key(|i| sources[*i].0.to_ascii_lowercase());
+    order.sort_by_cached_key(|i| sources[*i].0.to_ascii_lowercase());
     let total = default_layout_size(order.iter().map(|&i| (sources[i].0.as_str(), sources[i].1)))?;
     if verified_card_tier(total).is_none() {
         return Ok(None);
@@ -2212,6 +2243,112 @@ mod tests {
         assert!(!is_default_game_info(
             default
                 .replace("KEKIndex=0", "KEKIndex=0\nKEKIndex=1")
+                .as_bytes()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent Stage2000 independent equivalent preset references"]
+    fn stage1890_extended_preset_reference_three_paths() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage2000/preset");
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let name = "00000000000000000000000000000001.nca";
+        let data = (0..=255u8).chain(0..=255u8).chain([1]).collect::<Vec<_>>();
+        for case in [
+            "compact_hex",
+            "double_hex",
+            "single_hex",
+            "mixed_hex",
+            "positive_decimal",
+            "single_numeric",
+            "utf16le",
+            "quoted_plus_hex",
+            "section_space",
+        ] {
+            let work = root.join(case);
+            let preset = fs::read(work.join("game_info.ini"))?;
+            assert!(is_default_game_info(&preset));
+            let expected = fs::read(root.join(format!("{case}.xci")))?;
+            let source = [XciSource {
+                name: name.into(),
+                path: work.join("secure").join(name),
+                offset: 0,
+                length: data.len() as u64,
+            }];
+            let entries = [(name.to_owned(), data.len() as u64)];
+            let staged = temp.path().join(format!("{case}-staged.xci"));
+            let direct = temp.path().join(format!("{case}-direct.xci"));
+            let stream = temp.path().join(format!("{case}-stream.xci"));
+            build_verified_xci(&staged, &work, &preset, &cancel)?;
+            build_default_xci_from_sources(&direct, &source, &preset, &cancel)?;
+            build_default_xci_from_virtual_sources(
+                &stream,
+                &entries,
+                &preset,
+                &cancel,
+                |_, out| {
+                    out.write_all(&data)?;
+                    Ok(())
+                },
+            )?;
+            for p in [staged, direct, stream] {
+                assert_eq!(fs::read(p)?[0x100..], expected[0x100..]);
+            }
+            println!("STAGE1890_PRESET case={case} exact_paths=3");
+        }
+        let p = fs::read(root.join("utf16be/game_info.ini"))?;
+        assert!(!is_default_game_info(&p));
+        let default = std::str::from_utf8(GAME_INFO_PRESET)?;
+        assert!(!is_default_game_info(
+            default
+                .replace("KEKIndex=0", "KEKIndex=0\nKEKIndex=1")
+                .as_bytes()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn stage1880_preset_normalization_preserves_values_and_rejects_invalid_encoding() -> Result<()>
+    {
+        let text = std::str::from_utf8(GAME_INFO_PRESET)?;
+        let equivalent = text
+            .lines()
+            .map(|line| {
+                if let Some((name, value)) = line.split_once('=') {
+                    if matches!(name, "GamecardIV" | "InitialDataHash") {
+                        format!("{name}='{}'", value.replace('-', ""))
+                    } else {
+                        format!("{name}=\"+{value}\"")
+                    }
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        assert!(is_default_game_info(equivalent.as_bytes()));
+        let mut wide = vec![0xff, 0xfe];
+        wide.extend(equivalent.encode_utf16().flat_map(u16::to_le_bytes));
+        assert!(is_default_game_info(&wide));
+        wide.push(0);
+        assert!(!supports_preset(&wide));
+        assert!(!supports_preset(&[0xff, 0xfe, 0, 0xd8]));
+        let mut nul = equivalent.as_bytes().to_vec();
+        nul.push(0);
+        assert!(!supports_preset(&nul));
+        assert!(!supports_preset(
+            format!("{equivalent}\nCUPID=1").as_bytes()
+        ));
+        assert!(!supports_preset(
+            equivalent
+                .replace("KEKIndex=\"+0\"", "KEKIndex=\"+256\"")
+                .as_bytes()
+        ));
+        assert!(!supports_preset(
+            equivalent
+                .replace("GamecardIV='", "GamecardIV='F")
                 .as_bytes()
         ));
         Ok(())

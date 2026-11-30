@@ -141,6 +141,23 @@ pub(crate) fn supports_sparse(
     layout(fs, section, info, nca_size).is_some()
 }
 
+/// Physical extent of a qualified sparse descriptor, including its map.
+/// Virtual section offsets cannot be used for raw-file copying.
+pub(crate) fn sparse_physical_extent(
+    fs: &[u8],
+    section: &NcaSection,
+    info: &NcaInfo,
+    nca_size: u64,
+) -> Option<(u64, u64)> {
+    let l = layout(fs, section, info, nca_size)?;
+    Some((
+        l.physical_base,
+        l.physical_base
+            .checked_add(l.offset)?
+            .checked_add(l.bytes as u64)?,
+    ))
+}
+
 /// A single authenticated sparse section can be rebuilt without moving
 /// unknown companion data. Require an exact physical end and common base.
 pub(crate) fn supports_sparse_rebuild(
@@ -385,6 +402,7 @@ impl SparseMap {
     pub(crate) fn read_raw<R: Read + Seek>(
         &self,
         reader: &mut R,
+        reader_at: &mut Option<u64>,
         nca_base: u64,
         position: u64,
         buf: &mut [u8],
@@ -410,8 +428,13 @@ impl SparseMap {
                 .and_then(|v| v.checked_add(p))
                 .and_then(|v| v.checked_add(position - span.start))
                 .ok_or_else(|| io::Error::other("Sparse read overflow"))?;
-            reader.seek(SeekFrom::Start(at))?;
+            // The caller owns this physical reader exclusively. Invalidate
+            // on partial reads/errors, but do not seek for contiguous spans.
+            if reader_at.take() != Some(at) {
+                reader.seek(SeekFrom::Start(at))?;
+            }
             reader.read_exact(&mut buf[..n])?;
+            *reader_at = at.checked_add(n as u64);
         } else {
             buf[..n].fill(0);
         }
@@ -476,9 +499,10 @@ mod tests {
         let mut source = Cursor::new(b"abcdefghi");
         let mut actual = Vec::new();
         let mut pos = 0;
+        let mut reader_at = None;
         while pos < 12 {
             let mut buf = [0u8; 5];
-            let n = map.read_raw(&mut source, 0, pos, &mut buf)?;
+            let n = map.read_raw(&mut source, &mut reader_at, 0, pos, &mut buf)?;
             actual.extend_from_slice(&buf[..n]);
             pos += n as u64;
         }

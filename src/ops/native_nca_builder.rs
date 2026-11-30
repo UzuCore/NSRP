@@ -32,13 +32,16 @@ use crate::{
             validate_compressed_bktr_layout_after_verified_patch,
             validate_standalone_compressed_layout,
         },
+        native_fs::select_verified_program_exefs,
         native_meta::{
             SectionReader, partitionfs_integrity_required, skip_hash_romfs_prefix,
             supports_xts_partition, supports_xts_romfs, verify_partitionfs_hashes,
         },
         native_repack::{IvfcLevel, ivfc_levels, verify_ivfc_reader},
         native_romfs::build_romfs,
-        native_sparse::{supports_sparse_rebuild, validate_region_for_read},
+        native_sparse::{
+            sparse_physical_extent, supports_sparse_rebuild, validate_region_for_read,
+        },
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -703,6 +706,28 @@ fn repack_nca_impl(
             );
         }
     }
+    // Qualified two-PFS Program layout: flatten mapped primary and companion
+    // only after all logical data and the slot-0 identity are authenticated.
+    let sparse_program = info.content_type == 0
+        && modified_exefs.is_some()
+        && modified_romfs.is_none()
+        && indexed_root.is_none()
+        && sections.len() == 2
+        && sections.iter().map(|s| s.index).collect::<HashSet<_>>() == HashSet::from([0, 2])
+        && sections.iter().all(|s| {
+            let at = 0x400 + s.index * 0x200;
+            info.decrypted_header[at + 2..at + 4] == [1, 2]
+                && matches!(s.encryption_type, 1 | 3)
+                && info.decrypted_header[at + 0x178..at + 0x200]
+                    .iter()
+                    .all(|&b| b == 0)
+        })
+        && sections.iter().any(|s| {
+            let at = 0x400 + s.index * 0x200;
+            sparse_physical_extent(&info.decrypted_header[at..at + 0x200], s, &info, nca_size)
+                .is_some()
+        });
+    let mut physical_extents = Vec::with_capacity(sections.len());
     let mut prior_end = NCA_XTS_HEADER_SIZE as u64;
     let mut bktr_logical_sizes = [None::<u64>; 4];
     for section in &sections {
@@ -712,11 +737,22 @@ fn repack_nca_impl(
             && modified_romfs.is_some()
             && (fs[2], fs[3]) == (0, 3)
             && supports_sparse_rebuild(fs, section, &info, nca_size);
+        let mapped =
+            sparse_program && sparse_physical_extent(fs, section, &info, nca_size).is_some();
+        if sparse_program {
+            physical_extents.push(if mapped {
+                sparse_physical_extent(fs, section, &info, nca_size)
+                    .context("Sparse PFS extent unavailable")?
+            } else {
+                (section.offset, section.offset + section.size)
+            });
+        }
         ensure!(
             section.offset >= prior_end
                 && section.offset.is_multiple_of(SECTOR)
                 && section.size.is_multiple_of(SECTOR)
                 && (sparse_control
+                    || mapped
                     || section
                         .offset
                         .checked_add(section.size)
@@ -775,6 +811,7 @@ fn repack_nca_impl(
                 || compressed_control
                 || compressed_program_pfs
                 || sparse_control
+                || mapped
                 || skip_standalone)
                 && section.encryption_type == fs[4]
                 && metadata_type_supported,
@@ -829,10 +866,24 @@ fn repack_nca_impl(
             }
         }
     }
-    ensure!(
-        prior_end == nca_size,
-        "NCA contains unknown trailing storage"
-    );
+    let first_start = if sparse_program {
+        physical_extents.sort_unstable();
+        ensure!(
+            physical_extents[0].0 >= NCA_XTS_HEADER_SIZE as u64
+                && physical_extents.last().is_some_and(|e| e.1 == nca_size)
+                && physical_extents.windows(2).all(|w| w[0].1 <= w[1].0)
+                && u64::from_le_bytes(info.decrypted_header[0x208..0x210].try_into()?) == nca_size,
+            "Sparse Program physical extents invalid"
+        );
+        select_verified_program_exefs(&mut input, 0, nca_size, &info, keys, cancel)?;
+        physical_extents[0].0
+    } else {
+        ensure!(
+            prior_end == nca_size,
+            "NCA contains unknown trailing storage"
+        );
+        sections[0].offset
+    };
     let section_key = if sections.iter().any(|s| matches!(s.encryption_type, 3..=6)) {
         Some(derive_section_key(&info, keys)?)
     } else {
@@ -957,8 +1008,12 @@ fn repack_nca_impl(
         } else {
             None
         };
-        let is_exefs = fs_header[2] == 1
-            && original_is_exefs(&mut input, section, fs_header, key, &info, keys, cancel)?;
+        let is_exefs = if sparse_program {
+            section.index == 0
+        } else {
+            fs_header[2] == 1
+                && original_is_exefs(&mut input, section, fs_header, key, &info, keys, cancel)?
+        };
         let indexed_dir =
             indexed_root.map(|root| root.join(format!("romfs-section{}", section.index)));
         if let Some(romfs_dir) = modified_romfs
@@ -1061,7 +1116,39 @@ fn repack_nca_impl(
             // A stale physical CompressionStorage descriptor would
             // address the old compressed stream.
             normalized[0x178..0x1a0].fill(0);
+            normalized[0x148..0x178].fill(0);
             let header = rebuild_exefs_section(&normalized, &image, &dest, cancel)?;
+            images.push(RebuiltSection {
+                index: section.index,
+                image: dest,
+                fs_header: header,
+            });
+        } else if sparse_program
+            && sparse_physical_extent(fs_header, section, &info, nca_size).is_some()
+        {
+            // The untouched companion keeps its complete logical bytes and
+            // hashes. Only the physical sparse mapping is normalized.
+            ensure!(
+                section.size <= MAX_OUTPUT,
+                "Sparse companion exceeds output limit"
+            );
+            let dest = scratch
+                .path()
+                .join(format!("section_{}.bin", section.index));
+            let mut reader = SectionReader::new_sparse(
+                &mut input,
+                0,
+                nca_size,
+                section,
+                &info,
+                keys,
+                Some(cancel),
+            )?;
+            let mut logical = File::create_new(&dest)?;
+            stream_copy(&mut reader, &mut logical, section.size, cancel)?;
+            logical.flush()?;
+            let mut header = fs_header.to_vec();
+            header[0x148..0x178].fill(0);
             images.push(RebuiltSection {
                 index: section.index,
                 image: dest,
@@ -1080,7 +1167,6 @@ fn repack_nca_impl(
     let mut new_header = info.decrypted_header.clone();
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     let out = staged.as_file_mut();
-    let first_start = sections[0].offset;
     input.seek(SeekFrom::Start(0))?;
     stream_copy(&mut input, out, first_start, cancel)?;
     let mut next = first_start;

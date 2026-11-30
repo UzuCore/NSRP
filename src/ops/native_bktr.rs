@@ -549,7 +549,16 @@ impl Read for BktrVirtualReader {
                 .ok_or_else(|| io::Error::other("BKTR base physical offset overflow"))?;
             let started = self.profile.as_ref().map(|_| Instant::now());
             let count = if let Some(map) = self.base_sparse.as_ref() {
-                let actual = map.read_raw(&mut self.base, 0, source, &mut output[..count])?;
+                if self.always_seek {
+                    self.base_reader_at = None;
+                }
+                let actual = map.read_raw(
+                    &mut self.base,
+                    &mut self.base_reader_at,
+                    0,
+                    source,
+                    &mut output[..count],
+                )?;
                 if actual == 0 {
                     return Err(io::Error::other("Sparse base mapping made no progress"));
                 }
