@@ -7,7 +7,9 @@
 //! when the preset fields match. Independently verified update/normal/logo
 //! partitions are supported. Independently verified public PackageID and
 //! InitialDataHash overrides preserve the bundled encrypted GameCard_Info.
-//! Other presets or capacity gaps retain fallback.
+//! Full bounded public INI presets also reproduce the historical unsigned
+//! placeholder-encrypted GameCard_Info. Unqualified capacity/layout gaps
+//! retain the explicitly enabled compatibility fallback.
 //!
 //! Just like hacbuild, this creates a *non-retail-signed* card header. It
 //! does not forge a valid Nintendo RSA signature.
@@ -181,9 +183,8 @@ struct VerifiedHeaderPreset {
     encrypted_info: [u8; 0x70],
 }
 
-/// Independently compared public header fields and byte-sized KEK index may
-/// differ. Changing the IV or encrypted GameCard_Info remains unsupported.
-fn verified_header_preset(bytes: &[u8]) -> Option<VerifiedHeaderPreset> {
+/// Fast path for the default and its independently compared public fields.
+fn fixed_header_preset(bytes: &[u8]) -> Option<VerifiedHeaderPreset> {
     if is_default_game_info(bytes) {
         return Some(VerifiedHeaderPreset {
             package_id: PACKAGE_ID,
@@ -327,13 +328,22 @@ fn keyed_header_preset(
     Some(preset)
 }
 
-pub(crate) fn supports_preset(bytes: &[u8]) -> bool {
-    verified_header_preset(bytes).is_some()
+// hacbuild v1.1 uses a publicly documented all-FF compatibility placeholder,
+// NOT a retail gamecard key. Its LoadKeys function is not invoked by xci_auto.
+// The shipped binary was independently checked with no keys.txt and with two
+// artificial keys.txt variants: all produced identical unsigned card bytes.
+// Bind the serialization to the existing reference before using the constant.
+// No configured production key is read or copied by the native writer.
+const HACBUILD_PUBLIC_PLACEHOLDER: [u8; 16] = [0xff; 16];
+
+fn verified_header_preset(bytes: &[u8]) -> Option<VerifiedHeaderPreset> {
+    fixed_header_preset(bytes)
+        .or_else(|| keyed_header_preset(bytes, &HACBUILD_PUBLIC_PLACEHOLDER, GAMECARD_DEFAULT_INFO))
 }
 
-fn resolve_header_preset(bytes: &[u8], key: Option<&[u8]>) -> Option<VerifiedHeaderPreset> {
-    verified_header_preset(bytes)
-        .or_else(|| keyed_header_preset(bytes, key?, GAMECARD_DEFAULT_INFO))
+#[cfg(test)]
+fn supports_preset(bytes: &[u8]) -> bool {
+    verified_header_preset(bytes).is_some()
 }
 
 // Account for the root table, empty partitions, secure index and every
@@ -481,9 +491,8 @@ type PartitionSources = Vec<(String, Vec<XciSource>)>;
 fn inspect_supported_layout(
     work_root: &Path,
     game_info: &[u8],
-    key: Option<&[u8]>,
 ) -> Result<Option<PartitionSources>> {
-    if resolve_header_preset(game_info, key).is_none() {
+    if verified_header_preset(game_info).is_none() {
         return Ok(None);
     }
     let mut partitions = Vec::new();
@@ -546,23 +555,14 @@ fn inspect_supported_layout(
 /// before attempting to publish; unsupported inputs use hacbuild unchanged.
 #[cfg(test)]
 pub(crate) fn supports_layout(work_root: &Path, game_info: &[u8]) -> Result<bool> {
-    Ok(inspect_supported_layout(work_root, game_info, None)?.is_some())
+    Ok(inspect_supported_layout(work_root, game_info)?.is_some())
 }
 
-#[cfg(test)]
 pub(crate) fn planned_partitioned_layout_size(
     work_root: &Path,
     game_info: &[u8],
 ) -> Result<Option<u64>> {
-    planned_partitioned_layout_size_with_key(work_root, game_info, None)
-}
-
-pub(crate) fn planned_partitioned_layout_size_with_key(
-    work_root: &Path,
-    game_info: &[u8],
-    key: Option<&[u8]>,
-) -> Result<Option<u64>> {
-    let Some(parts) = inspect_supported_layout(work_root, game_info, key)? else {
+    let Some(parts) = inspect_supported_layout(work_root, game_info)? else {
         return Ok(None);
     };
     Ok(Some(parts.iter().try_fold(
@@ -884,27 +884,15 @@ pub(crate) fn build_default_xci(
     build_verified_xci(staged, work_root, GAME_INFO_PRESET, cancel)
 }
 
-#[cfg(test)]
 pub(crate) fn build_verified_xci(
     staged: &Path,
     work_root: &Path,
     game_info: &[u8],
     cancel: &AtomicBool,
 ) -> Result<()> {
-    build_verified_xci_with_key(staged, work_root, game_info, None, cancel)
-}
-
-pub(crate) fn build_verified_xci_with_key(
-    staged: &Path,
-    work_root: &Path,
-    game_info: &[u8],
-    key: Option<&[u8]>,
-    cancel: &AtomicBool,
-) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-    let preset =
-        resolve_header_preset(game_info, key).context("Native XCI preset not supported")?;
-    let parts = inspect_supported_layout(work_root, game_info, key)?
+    let preset = verified_header_preset(game_info).context("Native XCI preset not supported")?;
+    let parts = inspect_supported_layout(work_root, game_info)?
         .context("Native XCI layout not supported")?;
     let names = parts
         .iter()
@@ -1242,6 +1230,123 @@ mod tests {
     }
 
     #[test]
+    fn stage2441_custom_public_preset_matches_independent_full_card_digest() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let preset = std::str::from_utf8(GAME_INFO_PRESET)?
+            .replace("Version=4778801821143285351", "Version=12345");
+        let bytes = (0..=255u8).chain(0..=255u8).chain([1]).collect::<Vec<_>>();
+        let entries = vec![(
+            "00000000000000000000000000000001.nca".to_owned(),
+            bytes.len() as u64,
+        )];
+        let out = temp.path().join("custom.xci");
+        build_default_xci_from_virtual_sources(
+            &out,
+            &entries,
+            preset.as_bytes(),
+            &AtomicBool::new(false),
+            |_, f| {
+                f.write_all(&bytes)?;
+                Ok(())
+            },
+        )?;
+        let raw = fs::read(out)?;
+        assert_eq!(raw.len(), 64512);
+        assert_eq!(
+            hex::encode(Sha256::digest(&raw[256..])),
+            "dcf0d5019b5b2464bffb1c5377cecbe763c64166c8fdfca12f6472b134cf9dc6"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "independent Stage2600 hacbuild full-card custom-preset references"]
+    fn stage2440_custom_preset_native_three_paths() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage2600/xci_matrix");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(root.join("results.json"))?)?;
+        let tmp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        assert_eq!(rows.len(), 10);
+        for row in rows {
+            assert_eq!(row["exit"], 0);
+            let name = row["case"].as_str().context("missing case")?;
+            let work = root.join(name);
+            let preset = fs::read(work.join("game_info.ini"))?;
+            let reference = fs::read(root.join(format!("{name}.xci")))?;
+            let mut sources = Vec::new();
+            for item in fs::read_dir(work.join("secure"))? {
+                let item = item?;
+                let path = item.path();
+                sources.push(XciSource {
+                    name: item.file_name().into_string().unwrap(),
+                    length: fs::metadata(&path)?.len(),
+                    path,
+                    offset: 0,
+                });
+            }
+            let expected = sources
+                .iter()
+                .map(|x| (x.name.clone(), x.length))
+                .collect::<Vec<_>>();
+            let dest = tmp.path().join(format!("{name}.xci"));
+            let planned = planned_partitioned_layout_size(&work, &preset)?
+                .context("custom preset rejected")?;
+            assert_eq!(planned, reference.len() as u64);
+            let engine = crate::ops::xci_output::build_xci_auto_verified(
+                &dest,
+                &expected,
+                &work,
+                tmp.path(),
+                &tmp.path().join("missing-tools"),
+                &tmp.path().join("missing-prod.keys"),
+                &preset,
+                &cancel,
+            )?;
+            assert_eq!(engine, crate::ops::xci_output::XciBuilder::NativeRust);
+            assert_eq!(
+                &fs::read(&dest)?[256..],
+                &reference[256..],
+                "{name} partitioned"
+            );
+            let mut paths = 1;
+            if row["partitioned"] == false {
+                let direct = tmp.path().join(format!("{name}-direct.xci"));
+                assert!(crate::ops::xci_output::build_xci_native_sources_verified(
+                    &direct, &expected, &sources, &preset, &cancel
+                )?);
+                assert_eq!(
+                    &fs::read(direct)?[256..],
+                    &reference[256..],
+                    "{name} direct"
+                );
+                let virtual_out = tmp.path().join(format!("{name}-virtual.xci"));
+                assert!(crate::ops::xci_output::build_xci_virtual_verified(
+                    &virtual_out,
+                    &expected,
+                    &expected,
+                    &preset,
+                    &cancel,
+                    |i, file, _| {
+                        file.write_all(&fs::read(&sources[i].path)?)?;
+                        Ok(())
+                    }
+                )?);
+                assert_eq!(
+                    &fs::read(virtual_out)?[256..],
+                    &reference[256..],
+                    "{name} virtual"
+                );
+                paths += 2;
+            }
+            println!("STAGE2440_XCI {name} exact_paths={paths} key_and_helper_required=false");
+        }
+        assert!(!tmp.path().join("tools").exists());
+        assert!(!tmp.path().join("missing-prod.keys").exists());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "independent synthetic AES-CBC GameCard_Info reference vectors"]
     fn stage551_keyed_custom_gamecard_preset_checks_reference() -> Result<()> {
         let root = std::env::current_dir()?.join("_qa/stage560/keyed_xci");
@@ -1256,8 +1361,11 @@ mod tests {
         assert_eq!(preset.encrypted_info.as_slice(), expected);
         assert!(keyed_header_preset(&custom, &[0xff; 16], &reference).is_none());
         assert!(keyed_header_preset(&custom, &key[..15], &reference).is_none());
-        assert!(resolve_header_preset(&custom, Some(&key)).is_none());
-        assert!(resolve_header_preset(&custom, None).is_none());
+        // The synthetic key must not reproduce the production-compatible
+        // public reference. The public placeholder does, without user keys.
+        assert!(keyed_header_preset(&custom, &key, GAMECARD_DEFAULT_INFO).is_none());
+        let public = verified_header_preset(&custom).context("Public placeholder mismatch")?;
+        assert_ne!(public.encrypted_info, preset.encrypted_info);
         let invalid = String::from_utf8(custom.clone())?
             .replace("ReadWaitTime=123456", "ReadWaitTime=4294967296");
         assert!(keyed_header_preset(invalid.as_bytes(), &key, &reference).is_none());
@@ -2283,7 +2391,7 @@ mod tests {
             &entries,
             default.replace("KEKIndex=0", "KEKIndex=255").as_bytes()
         )?);
-        assert!(!supports_virtual_sources(
+        assert!(supports_virtual_sources(
             &entries,
             default
                 .replace("Version=4778801821143285351", "Version=0")
@@ -2514,8 +2622,11 @@ mod tests {
         let entries = vec![("test.nca".to_owned(), 513)];
         for (from, to) in [
             ("KEKIndex=0", "KEKIndex=256"),
-            ("6A-6C-CA-77", "01-02-03-04"),
-            ("Version=4778801821143285351", "Version=0"),
+            ("6A-6C-CA-77", "01-02-03"),
+            (
+                "Version=4778801821143285351",
+                "Version=18446744073709551616",
+            ),
             ("10492310773436918493", "18446744073709551616"),
             ("10492310773436918493", "-1"),
             ("09-47-C7-9D", "09-47-C7"),

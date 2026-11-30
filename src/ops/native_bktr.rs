@@ -31,6 +31,79 @@ use std::{
 
 type CachedCtr = Ctr128BE<Aes128>;
 
+// A BKTR crypto generation usually persists across many consecutive
+// storage reads. Keep that schedule and cursor directly accessible and
+// store the other generations together, not in two independent maps.
+// A worker owns this cache; no synchronization or cross-reader reuse.
+struct PatchCipherState {
+    generation: u32,
+    cipher: CachedCtr,
+    at: Option<u64>,
+}
+
+#[derive(Default)]
+struct PatchCipherCache {
+    hot: Option<PatchCipherState>,
+    inactive: HashMap<u32, PatchCipherState>,
+    #[cfg(test)]
+    cold_lookups: usize,
+}
+
+impl PatchCipherCache {
+    fn apply(
+        &mut self,
+        key: &[u8; 16],
+        secure: u32,
+        generation: u32,
+        absolute: u64,
+        bytes: &mut [u8],
+    ) -> io::Result<()> {
+        let end = absolute
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| io::Error::other("BKTR cipher position overflow"))?;
+        if self
+            .hot
+            .as_ref()
+            .is_none_or(|state| state.generation != generation)
+        {
+            #[cfg(test)]
+            {
+                self.cold_lookups += 1;
+            }
+            let state = match self.inactive.remove(&generation) {
+                Some(state) => state,
+                None => {
+                    // A hostile index cannot force unbounded key schedules.
+                    // One hot state plus at most 63 inactive states.
+                    if self.inactive.len() >= 63 {
+                        self.inactive.clear();
+                    }
+                    let counter = aes_ctr_ex_counter(secure, generation);
+                    PatchCipherState {
+                        generation,
+                        cipher: make_ctr(key, &counter)
+                            .map_err(|error| io::Error::other(error.to_string()))?,
+                        at: None,
+                    }
+                }
+            };
+            if let Some(old) = self.hot.replace(state) {
+                self.inactive.insert(old.generation, old);
+            }
+        }
+        let state = self
+            .hot
+            .as_mut()
+            .ok_or_else(|| io::Error::other("BKTR cipher unavailable"))?;
+        if state.at != Some(absolute) {
+            state.cipher.seek(absolute);
+        }
+        state.cipher.apply_keystream(bytes);
+        state.at = Some(end);
+        Ok(())
+    }
+}
+
 /// Sequential filesystem reads usually remain in the current mapping or
 /// move to its immediate successor. Random/backward seeks still use the
 /// validated sorted table. Hints are local to each reader/worker.
@@ -94,8 +167,7 @@ pub(crate) struct BktrVirtualReader {
     base_xts: Option<Box<XtsSectionState>>,
     base_cipher: Option<CachedCtr>,
     base_cipher_at: Option<u64>,
-    patch_ciphers: HashMap<u32, CachedCtr>,
-    patch_cipher_at: HashMap<u32, u64>,
+    patch_ciphers: PatchCipherCache,
     base_reader_at: Option<u64>,
     patch_reader_at: Option<u64>,
     always_seek: bool,
@@ -196,8 +268,7 @@ impl BktrVirtualReader {
                 .map(Box::new),
             base_cipher,
             base_cipher_at: None,
-            patch_ciphers: HashMap::new(),
-            patch_cipher_at: HashMap::new(),
+            patch_ciphers: PatchCipherCache::default(),
             base_reader_at: None,
             patch_reader_at: None,
             always_seek: std::env::var("NSRP_BKTR_BENCH_IO_CURSOR").ok().as_deref()
@@ -514,28 +585,13 @@ impl Read for BktrVirtualReader {
             }
             if crypt.encrypted {
                 let started = self.profile.as_ref().map(|_| Instant::now());
-                if !self.patch_ciphers.contains_key(&crypt.generation) {
-                    // Malformed update files may supply arbitrarily many
-                    // generation IDs. Avoid unbounded cached key schedules.
-                    if self.patch_ciphers.len() >= 64 {
-                        self.patch_ciphers.clear();
-                        self.patch_cipher_at.clear();
-                    }
-                    let counter = aes_ctr_ex_counter(self.crypto.secure_value, crypt.generation);
-                    let cipher = make_ctr(&self.patch_key, &counter)
-                        .map_err(|error| io::Error::other(error.to_string()))?;
-                    self.patch_ciphers.insert(crypt.generation, cipher);
-                }
-                let cipher = self
-                    .patch_ciphers
-                    .get_mut(&crypt.generation)
-                    .ok_or_else(|| io::Error::other("BKTR cipher unavailable"))?;
-                if self.patch_cipher_at.get(&crypt.generation).copied() != Some(absolute) {
-                    cipher.seek(absolute);
-                }
-                cipher.apply_keystream(&mut output[..take]);
-                self.patch_cipher_at
-                    .insert(crypt.generation, absolute + take as u64);
+                self.patch_ciphers.apply(
+                    &self.patch_key,
+                    self.crypto.secure_value,
+                    crypt.generation,
+                    absolute,
+                    &mut output[..take],
+                )?;
                 if let (Some(at), Some(p)) = (started, self.profile.as_mut()) {
                     p.aes += at.elapsed();
                 }
@@ -1092,6 +1148,43 @@ mod tests {
     }
 
     #[test]
+    fn stage2520_hot_patch_cipher_cache_preserves_all_generations() -> Result<()> {
+        let key = [0x34; 16];
+        let secure = 0x12345678u32;
+        let mut cache = PatchCipherCache::default();
+        let check = |cache: &mut PatchCipherCache,
+                     generation: u32,
+                     offset: u64,
+                     size: usize|
+         -> Result<()> {
+            let mut got = vec![0x6a; size];
+            let mut expected = got.clone();
+            let counter = aes_ctr_ex_counter(secure, generation);
+            crate::crypto::nca_ctr_xcrypt_range(&mut expected, &key, &counter, offset)?;
+            cache.apply(&key, secure, generation, offset, &mut got)?;
+            assert_eq!(got, expected);
+            assert!(cache.inactive.len() + usize::from(cache.hot.is_some()) <= 64);
+            Ok(())
+        };
+        for i in 0..4096 {
+            check(&mut cache, 7, i * 31, 31)?;
+        }
+        assert_eq!(cache.cold_lookups, 1);
+        println!(
+            "STAGE2520_BKTR reads=4096 cold_lookup_paths={} former_multi_map_access_per_read=true",
+            cache.cold_lookups
+        );
+        for i in 0..200 {
+            check(&mut cache, i, 32768 + i as u64 * 19, 37)?;
+            check(&mut cache, 7, 200 - i as u64, 53)?;
+        }
+        for i in (0..64).rev() {
+            check(&mut cache, i, 5, 41)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn stage168_mapping_hints_match_binary_search_for_sequential_and_random_reads() -> Result<()> {
         let entries = (0..32768u64).map(|i| i * 4096).collect::<Vec<_>>();
         let limit = 32768 * 4096;
@@ -1403,8 +1496,7 @@ mod tests {
             base_xts: None,
             base_cipher: None,
             base_cipher_at: None,
-            patch_ciphers: HashMap::new(),
-            patch_cipher_at: HashMap::new(),
+            patch_ciphers: PatchCipherCache::default(),
             base_reader_at: None,
             patch_reader_at: None,
             always_seek: false,

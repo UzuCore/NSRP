@@ -715,6 +715,7 @@ fn repack_nca_impl(
     let sparse_program = info.content_type == 0
         && indexed_root.is_none()
         && ((slots == HashSet::from([0, 2]) && modified_romfs.is_none())
+            || slots == HashSet::from([0, 1])
             || slots == HashSet::from([0, 1, 2]))
         && sections.iter().all(|s| {
             let at = 0x400 + s.index * 0x200;
@@ -730,7 +731,7 @@ fn repack_nca_impl(
                 && fs[0x100..0x140].iter().all(|&b| b == 0)
                 && fs[0x1a0..0x200].iter().all(|&b| b == 0)
                 && (fs[0x178..0x1a0].iter().all(|&b| b == 0)
-                    || (fs[2] == 1 && sparse_physical_extent(fs, s, &info, nca_size).is_some()))
+                    || sparse_physical_extent(fs, s, &info, nca_size).is_some())
         })
         && sections.iter().any(|s| {
             let at = 0x400 + s.index * 0x200;
@@ -780,8 +781,10 @@ fn repack_nca_impl(
             && fs[0x148..0x200].iter().all(|value| *value == 0);
         let xts_normal = (supports_xts_partition(fs, section) || supports_xts_romfs(fs, section))
             && fs[0x178..0x1a0].iter().all(|b| *b == 0);
-        let compressed_control = info.content_type == 2
-            && modified_romfs.is_some()
+        let compressed_standalone_romfs = ((info.content_type == 2 && modified_romfs.is_some())
+            || (info.content_type == 0
+                && section.index == 1
+                && (slots == HashSet::from([0, 1]) || slots == HashSet::from([0, 1, 2]))))
             && (fs[2], fs[3]) == (0, 3)
             && fs[0x178..0x1a0].iter().any(|b| *b != 0)
             && matches!(section.encryption_type, 1..=3)
@@ -818,7 +821,7 @@ fn repack_nca_impl(
             (normal
                 || flatten_bktr
                 || xts_normal
-                || compressed_control
+                || compressed_standalone_romfs
                 || compressed_program_pfs
                 || sparse_control
                 || mapped
@@ -853,16 +856,18 @@ fn repack_nca_impl(
                 Some(cancel),
             )?;
             verify_ivfc_reader(&mut reader, fs, section.size, cancel)?;
-            if sparse_control && fs[0x178..0x1a0].iter().any(|&b| b != 0) {
+            if fs[0x178..0x1a0].iter().any(|&b| b != 0) {
                 let normalized = header_after_sparse(fs);
                 let compressed =
                     CompressedBktrReader::open_standalone(reader, &normalized, section.size)?;
                 ensure!(
                     compressed.logical_size() <= MAX_OUTPUT,
-                    "Compound sparse Control exceeds logical size limit"
+                    "Compound sparse RomFS exceeds logical size limit"
                 );
             }
-        } else if compressed_control || (xts_normal && fs[2] == 0) || (sparse_program && fs[2] == 0)
+        } else if compressed_standalone_romfs
+            || (xts_normal && fs[2] == 0)
+            || (sparse_program && fs[2] == 0)
         {
             let mut reader = if section.encryption_type == 2 {
                 SectionReader::new_xts_romfs(&mut input, 0, section, &info, keys)?
@@ -877,11 +882,11 @@ fn repack_nca_impl(
                 )
             };
             verify_ivfc_reader(&mut reader, fs, section.size, cancel)?;
-            if compressed_control {
+            if compressed_standalone_romfs {
                 let compressed = CompressedBktrReader::open_standalone(reader, fs, section.size)?;
                 ensure!(
                     compressed.logical_size() <= MAX_OUTPUT,
-                    "Compressed Control exceeds logical size limit"
+                    "Compressed RomFS exceeds logical size limit"
                 );
             }
         }

@@ -357,7 +357,7 @@ pub(crate) fn select_verified_program_exefs<R: Read + Seek>(
         .collect::<Vec<_>>();
     ensure!(
         info.content_type == 0
-            && (2..=3).contains(&partitions.len())
+            && (1..=3).contains(&partitions.len())
             && partitions.iter().all(|s| s.index <= 2)
             && partitions.iter().any(|s| s.index == 0)
             && partitions

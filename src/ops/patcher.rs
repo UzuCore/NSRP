@@ -2016,6 +2016,61 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "independently extracted Stage2600 all-layer Program fixtures"]
+    fn stage2481_all_layer_program_wrapper_without_helper() -> Result<()> {
+        let root = std::env::current_dir()?.join("_qa/stage2600/compound");
+        let prod = root.join("synthetic.keys");
+        let keys = KeySet::load(&prod, Some(&root.join("title.keys")))?;
+        let cancel = AtomicBool::new(false);
+        let temp = tempfile::tempdir()?;
+        let helper = temp.path().join("hactoolnet.exe");
+        fs::write(&helper, b"inert helper - native must succeed")?;
+        let tree =
+            |path: &Path| -> Result<std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>> {
+                let mut files = std::collections::BTreeMap::new();
+                for item in walkdir::WalkDir::new(path) {
+                    let entry = item?;
+                    if entry.file_type().is_file() {
+                        files.insert(
+                            entry.path().strip_prefix(path)?.to_path_buf(),
+                            fs::read(entry.path())?,
+                        );
+                    }
+                }
+                Ok(files)
+            };
+        for case in [
+            "program-2-free-plain",
+            "program-2-free-ctr",
+            "program-2-rights-plain",
+            "program-2-rights-ctr",
+            "program-3-free-plain",
+            "program-3-free-ctr",
+            "program-3-rights-plain",
+            "program-3-rights-ctr",
+        ] {
+            let source = root.join(format!("{case}.nca"));
+            let rom = temp.path().join(format!("{case}-rom"));
+            let exe = temp.path().join(format!("{case}-exe"));
+            extract_program(
+                &source,
+                None,
+                Some(&rom),
+                Some(&exe),
+                &helper,
+                &prod,
+                &keys,
+                &cancel,
+            )?;
+            assert_eq!(tree(&rom)?, tree(&root.join(case).join("romfs"))?);
+            assert_eq!(tree(&exe)?, tree(&root.join(case).join("section0"))?);
+            println!("STAGE2481_PROGRAM_WRAPPER {case} exact=true helper_required=false");
+        }
+        assert_eq!(fs::read(helper)?, b"inert helper - native must succeed");
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "independently extracted Stage2400 compound Program fixtures"]
     fn stage2280_compound_program_wrapper_without_helper() -> Result<()> {
         let root = std::env::current_dir()?.join("_qa/stage2400/compound");
