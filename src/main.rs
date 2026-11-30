@@ -1189,13 +1189,7 @@ fn wire_extract_selection(window: &AppWindow) {
         if index < 0 || index as usize >= model.row_count() {
             return;
         }
-        let mut rows = (0..model.row_count())
-            .filter_map(|row| model.row_data(row))
-            .collect::<Vec<_>>();
-        if let Some(row) = rows.get_mut(index as usize) {
-            row.selected = !row.selected;
-        }
-        ui.set_extract_rows(ModelRc::new(VecModel::from(rows)));
+        model.update_row(index as usize, |row| row.selected = !row.selected);
     });
 }
 
@@ -2240,7 +2234,7 @@ fn set_progress(weak: &egui_runtime::Weak<AppWindow>, value: f32) {
     let value = value.clamp(0.0, 1.0);
     let bucket = (value * 200.0).round() as u32;
     // At most 201 distinct visible updates per operation, instead of
-    // posting thousands of per-buffer callbacks into Slint's event loop.
+    // posting thousands of per-buffer callbacks into the egui event loop.
     if LAST_PROGRESS_BUCKET.swap(bucket, Ordering::Relaxed) == bucket {
         return;
     }
@@ -2296,18 +2290,7 @@ fn append_log_direct_with_tone(ui: &AppWindow, line: &str, tone: i32) {
             tone,
         });
     }
-    if let Some(model) = existing.as_any().downcast_ref::<VecModel<LogRow>>() {
-        model.extend(new_rows);
-        if model.row_count() > 3000 {
-            let start = model.row_count().saturating_sub(2500);
-            let retained = (start..model.row_count())
-                .filter_map(|index| model.row_data(index))
-                .collect::<Vec<_>>();
-            model.set_vec(retained);
-        }
-    } else {
-        ui.set_log_rows(ModelRc::new(VecModel::from(new_rows)));
-    }
+    existing.extend_history(new_rows, 3000, 2500);
 
     let formatted = if leading_blank {
         format!("\n[{time}] {}", line.trim_start_matches('\n'))

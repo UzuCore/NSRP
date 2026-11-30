@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{BufReader, BufWriter, Read, Write},
+    io::{Read, Write},
     path::Path,
     sync::{
         Mutex,
@@ -159,6 +159,39 @@ pub(crate) fn check_stable_input(path: &Path, file: &File, stamp: &SourceStamp) 
     Ok(())
 }
 
+/// Stream exactly the declared source extent and compute a digest without
+/// reading unbounded trailing bytes. Extra data, short reads, or cancellation
+/// cannot yield a valid result. A shared scratch buffer keeps the fallback
+/// copy/readback memory independent of archive size.
+fn copy_exact_digest<R: Read, W: Write>(
+    input: &mut R,
+    output: &mut W,
+    length: u64,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+) -> Result<[u8; 32]> {
+    ensure!(!buf.is_empty(), "Empty publication buffer");
+    let mut remaining = length;
+    let mut digest = Sha256::new();
+    while remaining != 0 {
+        ensure!(!cancel.load(Ordering::Relaxed), "Publication cancelled");
+        let n = remaining.min(buf.len() as u64) as usize;
+        input
+            .read_exact(&mut buf[..n])
+            .context("Generated source shortened while copying")?;
+        output.write_all(&buf[..n])?;
+        digest.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    ensure!(!cancel.load(Ordering::Relaxed), "Publication cancelled");
+    ensure!(
+        input.read(&mut buf[..1])? == 0,
+        "Generated source grew while copying"
+    );
+    output.flush()?;
+    Ok(digest.finalize().into())
+}
+
 /// Move a generated file into place. First try a same-volume rename; on
 /// cross-volume/locked-destination failure, copy into a *private sibling*,
 /// checksum the complete copy and atomically persist it. Never truncate a
@@ -185,56 +218,59 @@ pub(crate) fn publish_generated_file(
         return Ok(());
     }
 
-    let expected_len = fs::metadata(source)?.len();
+    // Hold the generated source read-only through staging and verification.
+    // On Windows this denies concurrent writes/deletion. On other systems
+    // recheck the identity/mtime before publishing. One scratch buffer serves
+    // both copy and readback; do not allocate redundant reader/writer buffers.
+    let mut input = open_stable_input(source)?;
+    let stamp = SourceStamp::capture(&input)?;
+    let expected_len = stamp.length;
     ensure_disk_space(parent, expected_len)?;
     let mut stage = tempfile::Builder::new()
         .prefix("nsrp_atomic_publish_")
         .tempfile_in(parent)?;
-    let mut input = BufReader::with_capacity(2 * 1024 * 1024, File::open(source)?);
-    let mut digest = Sha256::new();
-    let mut written = 0u64;
-    let mut buf = vec![0u8; 2 * 1024 * 1024];
-    {
-        let mut output = BufWriter::with_capacity(2 * 1024 * 1024, stage.as_file_mut());
-        loop {
-            ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-            let n = input.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            output.write_all(&buf[..n])?;
-            digest.update(&buf[..n]);
-            written = written
-                .checked_add(n as u64)
-                .context("출력 파일 크기 오버플로")?;
-        }
-        output.flush()?;
-    }
-    ensure!(
-        written == expected_len && stage.as_file().metadata()?.len() == expected_len,
-        "출력 파일 복사 중 원본 크기가 변경되었습니다"
-    );
+    let mut buf = vec![0u8; (2 * 1024 * 1024u64).min(expected_len.max(1)) as usize];
+    let expected_hash = copy_exact_digest(
+        &mut input,
+        stage.as_file_mut(),
+        expected_len,
+        &mut buf,
+        cancel,
+    )?;
     stage.as_file_mut().sync_all()?;
-    let expected_hash: [u8; 32] = digest.finalize().into();
-    let mut verify = Sha256::new();
-    let mut check_file = BufReader::with_capacity(2 * 1024 * 1024, stage.reopen()?);
-    loop {
-        ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-        let n = check_file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        verify.update(&buf[..n]);
-    }
     ensure!(
-        verify.finalize().as_slice() == expected_hash,
-        "출력 파일 복사 SHA-256 검증 실패"
+        stage.as_file().metadata()?.len() == expected_len,
+        "Staged output size mismatch"
     );
-    ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    let mut check_file = stage.reopen()?;
+    let actual_hash = copy_exact_digest(
+        &mut check_file,
+        &mut std::io::sink(),
+        expected_len,
+        &mut buf,
+        cancel,
+    )?;
+    drop(check_file);
+    ensure!(
+        actual_hash == expected_hash,
+        "Output copy SHA-256 verification failed"
+    );
+    check_stable_input(source, &input, &stamp)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "Publication cancelled");
     stage
         .persist(destination)
         .map_err(|err| err.error)
         .with_context(|| format!("출력 파일 확정 실패: {}", destination.display()))?;
+    // The source is a private generated path, not the user's input.
+    // Close the read lock before deletion; if a replacement is detectable,
+    // leave it intact rather than deleting a different file.
+    drop(input);
+    let observed = File::open(source)?;
+    ensure!(
+        SourceStamp::capture(&observed)? == stamp,
+        "Generated source changed; preserving source"
+    );
+    drop(observed);
     fs::remove_file(source)
         .with_context(|| format!("임시 원본 정리 실패: {}", source.display()))?;
     Ok(())
@@ -243,6 +279,70 @@ pub(crate) fn publish_generated_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage3520_bounded_digest_copy_handles_short_extra_and_cancelled_inputs() -> Result<()> {
+        use std::io::Cursor;
+        let data = (0..524_391).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let mut scratch = [0u8; 4093];
+        let mut output = Vec::new();
+        let cancel = AtomicBool::new(false);
+        let digest = copy_exact_digest(
+            &mut Cursor::new(&data),
+            &mut output,
+            data.len() as u64,
+            &mut scratch,
+            &cancel,
+        )?;
+        assert_eq!(output, data);
+        assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&data)));
+        for len in [0, 1, data.len() as u64 - 1, data.len() as u64 + 1] {
+            let mut dst = Vec::new();
+            assert!(
+                copy_exact_digest(
+                    &mut Cursor::new(&data),
+                    &mut dst,
+                    len,
+                    &mut scratch,
+                    &cancel
+                )
+                .is_err()
+            );
+            assert!(dst.len() as u64 <= len);
+        }
+        cancel.store(true, Ordering::Relaxed);
+        let mut dst = Vec::new();
+        assert!(
+            copy_exact_digest(
+                &mut Cursor::new(&data),
+                &mut dst,
+                data.len() as u64,
+                &mut scratch,
+                &cancel
+            )
+            .is_err()
+        );
+        assert!(dst.is_empty());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stage3521_locked_destination_preserves_source_and_does_not_leak_staging() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("candidate.bin");
+        let old = root.path().join("completed.bin");
+        fs::write(&source, vec![0x25; 32769])?;
+        fs::write(&old, b"previous complete file")?;
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&old)?;
+        assert!(publish_generated_file(&source, &old, &AtomicBool::new(false)).is_err());
+        drop(lock);
+        assert_eq!(fs::read(&source)?, vec![0x25; 32769]);
+        assert_eq!(fs::read(&old)?, b"previous complete file");
+        assert_eq!(fs::read_dir(root.path())?.count(), 2);
+        Ok(())
+    }
 
     #[test]
     fn stage73_atomic_config_saves_never_leave_half_written_json() -> Result<()> {

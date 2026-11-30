@@ -1,7 +1,6 @@
 use eframe::egui;
 use language::StandardListViewItem;
 use std::{
-    any::Any,
     cell::{Cell, RefCell},
     collections::HashMap,
     marker::PhantomData,
@@ -9,7 +8,7 @@ use std::{
     rc::{Rc, Weak as RcWeak},
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -38,7 +37,6 @@ pub mod language {
 pub trait Model<T> {
     fn row_count(&self) -> usize;
     fn row_data(&self, index: usize) -> Option<T>;
-    fn as_any(&self) -> &dyn Any;
 }
 pub struct VecModel<T>(RefCell<Vec<T>>);
 impl<T> Default for VecModel<T> {
@@ -58,16 +56,30 @@ impl<T: Clone + 'static> Model<T> for VecModel<T> {
     fn row_data(&self, index: usize) -> Option<T> {
         self.0.borrow().get(index).cloned()
     }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 impl<T> VecModel<T> {
-    pub fn extend(&self, rows: impl IntoIterator<Item = T>) {
-        self.0.borrow_mut().extend(rows);
+    pub fn update_row(&self, index: usize, update: impl FnOnce(&mut T)) -> bool {
+        let mut rows = self.0.borrow_mut();
+        if let Some(row) = rows.get_mut(index) {
+            update(row);
+            true
+        } else {
+            false
+        }
     }
-    pub fn set_vec(&self, rows: Vec<T>) {
-        *self.0.borrow_mut() = rows;
+    /// Retain recent log rows without cloning their strings.
+    pub fn extend_history(
+        &self,
+        incoming: impl IntoIterator<Item = T>,
+        high_water: usize,
+        retain: usize,
+    ) {
+        let mut rows = self.0.borrow_mut();
+        rows.extend(incoming);
+        if rows.len() > high_water {
+            let remove = rows.len().saturating_sub(retain.min(high_water));
+            rows.drain(..remove);
+        }
     }
 }
 pub struct ModelRc<T>(Rc<VecModel<T>>);
@@ -103,8 +115,26 @@ impl Image {
     pub fn load_from_path(path: &Path) -> anyhow::Result<Self> {
         // Preview only; the original file is passed unchanged to the engine.
         // Bound decoding and upload independently of the original image size.
-        let reader = image::ImageReader::open(path)?.with_guessed_format()?;
-        let image = reader.decode()?.thumbnail(512, 512).to_rgba8();
+        let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        reader.limits(limits);
+        use image::ImageDecoder;
+        let decoder = reader.into_decoder()?;
+        let (width, height) = decoder.dimensions();
+        anyhow::ensure!(
+            u64::from(width) * u64::from(height) <= 16 * 1024 * 1024,
+            "Preview image exceeds 16 Mi pixels"
+        );
+        anyhow::ensure!(
+            decoder.total_bytes() <= 128 * 1024 * 1024,
+            "Preview raster exceeds decode budget"
+        );
+        let image = image::DynamicImage::from_decoder(decoder)?
+            .thumbnail(512, 512)
+            .to_rgba8();
         Ok(Self(Some(Rc::new(Picture {
             pixels: RefCell::new(Some(egui::ColorImage::from_rgba_unmultiplied(
                 [image.width() as usize, image.height() as usize],
@@ -128,6 +158,7 @@ type Task = Box<dyn FnOnce() + Send>;
 struct EventBridge {
     sender: mpsc::Sender<Task>,
     context: Option<egui::Context>,
+    wake_pending: std::sync::Arc<AtomicBool>,
 }
 static EVENT_BRIDGE: OnceLock<Mutex<HashMap<u64, EventBridge>>> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -143,6 +174,7 @@ struct WindowInner {
     state: RefCell<UiState>,
     callbacks: RefCell<Callbacks>,
     receiver: RefCell<mpsc::Receiver<Task>>,
+    wake_pending: std::sync::Arc<AtomicBool>,
     hidden: Cell<bool>,
 }
 impl Drop for WindowInner {
@@ -158,11 +190,13 @@ impl AppWindow {
     pub fn new() -> anyhow::Result<Self> {
         let (sender, receiver) = mpsc::channel();
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let wake_pending = std::sync::Arc::new(AtomicBool::new(false));
         let inner = Rc::new(WindowInner {
             id,
             state: RefCell::new(UiState::default()),
             callbacks: RefCell::new(Callbacks::default()),
             receiver: RefCell::new(receiver),
+            wake_pending: wake_pending.clone(),
             hidden: Cell::new(false),
         });
         CURRENT.with(|current| *current.borrow_mut() = Rc::downgrade(&inner));
@@ -171,6 +205,7 @@ impl AppWindow {
             EventBridge {
                 sender,
                 context: None,
+                wake_pending,
             },
         );
         Ok(Self(inner))
@@ -184,6 +219,27 @@ impl AppWindow {
     fn close_requested(&self) -> bool {
         let f = self.0.callbacks.borrow().close_requested.clone();
         f.is_none_or(|f| matches!(f(), CloseRequestResponse::HideWindow))
+    }
+    // Producers wake once per pending burst; clear before receiving so
+    // concurrent arrivals cannot lose a repaint. Time-bound each drain
+    // as well as its callback count, and never discard a queued callback.
+    fn drain_events(&self, ctx: &egui::Context, max_count: usize, budget: Duration) -> usize {
+        self.0.wake_pending.store(false, Ordering::Release);
+        let start = Instant::now();
+        let mut count = 0;
+        while count < max_count {
+            let task = self.0.receiver.borrow().try_recv();
+            let Ok(task) = task else {
+                return count;
+            };
+            task();
+            count += 1;
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
+        ctx.request_repaint();
+        count
     }
 }
 pub enum CloseRequestResponse {
@@ -246,7 +302,11 @@ pub fn invoke_from_event_loop(
         .sender
         .send(Box::new(f))
         .map_err(|_| anyhow::anyhow!("UI is closed"))?;
-    let context = event.context.clone();
+    let context = if event.wake_pending.swap(true, Ordering::AcqRel) {
+        None
+    } else {
+        event.context.clone()
+    };
     drop(lock);
     if let Some(ctx) = context {
         ctx.request_repaint();
@@ -272,7 +332,14 @@ impl Timer {
             .deadline
             .set(Some(Instant::now() + self.0.interval.get()));
         *self.0.callback.borrow_mut() = Some(Rc::new(f));
-        TIMERS.with(|timers| timers.borrow_mut().push(Rc::downgrade(&self.0)));
+        TIMERS.with(|timers| {
+            let mut timers = timers.borrow_mut();
+            timers.retain(|t| t.strong_count() > 0);
+            let weak = Rc::downgrade(&self.0);
+            if !timers.iter().any(|t| t.ptr_eq(&weak)) {
+                timers.push(weak);
+            }
+        });
     }
 }
 fn pump_timers(ctx: &egui::Context) {
@@ -325,6 +392,7 @@ pub fn run_event_loop() -> anyhow::Result<()> {
                 event.context = Some(cc.egui_ctx.clone());
             }
             drop(lock);
+            cc.egui_ctx.request_repaint();
             cc.egui_ctx.set_visuals(egui::Visuals::light());
             fonts::install(&cc.egui_ctx);
             let mut view = view::View::new(AppWindow(app), &cc.egui_ctx);
@@ -396,6 +464,90 @@ mod preview_tests {
         assert!(first.0.receiver.borrow().try_recv().is_ok());
         Ok(())
     }
+    #[test]
+    fn stage3260_event_burst_order_budget_and_timer_restart() -> anyhow::Result<()> {
+        let app = AppWindow::new()?;
+        let ctx = egui::Context::default();
+        let weak = app.as_weak();
+        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let worker_order = order.clone();
+        std::thread::spawn(move || -> anyhow::Result<()> {
+            for i in 0..2048 {
+                let order = worker_order.clone();
+                invoke_from_event_loop(weak.clone(), move || order.lock().unwrap().push(i))?;
+            }
+            Ok(())
+        })
+        .join()
+        .unwrap()?;
+        assert!(app.0.wake_pending.load(Ordering::Acquire));
+        assert_eq!(app.drain_events(&ctx, 512, Duration::ZERO), 1);
+        assert_eq!(app.drain_events(&ctx, 100, Duration::from_secs(1)), 100);
+        while app.drain_events(&ctx, 512, Duration::from_secs(1)) != 0 {}
+        assert_eq!(*order.lock().unwrap(), (0..2048).collect::<Vec<_>>());
+        let timer = Timer::default();
+        let hits = Rc::new(Cell::new(0));
+        for _ in 0..100 {
+            let h = hits.clone();
+            timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+                h.set(h.get() + 1)
+            });
+        }
+        TIMERS.with(|timers| {
+            assert_eq!(
+                timers
+                    .borrow()
+                    .iter()
+                    .filter(|t| t.ptr_eq(&Rc::downgrade(&timer.0)))
+                    .count(),
+                1
+            )
+        });
+        timer.0.deadline.set(Some(Instant::now()));
+        pump_timers(&ctx);
+        assert_eq!(hits.get(), 1);
+        println!("STAGE3260 events=2048 ordered=true time_budget=true timer_registrations=1");
+        Ok(())
+    }
+
+    #[test]
+    fn stage3261_row_mutation_and_history_retention_are_in_place() {
+        let rows = VecModel::from((0..3000).map(|i| Box::new(i)).collect::<Vec<_>>());
+        let ptr = {
+            let data = rows.0.borrow();
+            &*data[501] as *const i32
+        };
+        rows.extend_history([Box::new(3000)], 3000, 2500);
+        assert_eq!(rows.row_count(), 2500);
+        assert_eq!(&*rows.0.borrow()[0] as *const i32, ptr);
+        assert!(rows.update_row(0, |r| **r = 9999));
+        assert!(!rows.update_row(2500, |_| panic!("invalid index")));
+        assert_eq!(*rows.0.borrow()[0], 9999);
+        assert_eq!(*rows.0.borrow()[2499], 3000);
+    }
+
+    #[test]
+    fn stage3262_oversized_preview_header_rejected_without_full_raster() -> anyhow::Result<()> {
+        // A tiny BMP with an oversized declared raster must be rejected
+        // before the decoder attempts a large allocation. No real image or
+        // installed icon is changed.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("oversized.bmp");
+        let mut header = vec![0u8; 54];
+        header[0..2].copy_from_slice(b"BM");
+        header[2..6].copy_from_slice(&54u32.to_le_bytes());
+        header[10..14].copy_from_slice(&54u32.to_le_bytes());
+        header[14..18].copy_from_slice(&40u32.to_le_bytes());
+        header[18..22].copy_from_slice(&32768i32.to_le_bytes());
+        header[22..26].copy_from_slice(&32768i32.to_le_bytes());
+        header[26..28].copy_from_slice(&1u16.to_le_bytes());
+        header[28..30].copy_from_slice(&24u16.to_le_bytes());
+        std::fs::write(&path, &header)?;
+        assert!(Image::load_from_path(&path).is_err());
+        assert_eq!(std::fs::read(&path)?, header);
+        Ok(())
+    }
+
     #[test]
     fn preview_bmp_and_png_are_bounded_and_upload_releases_source_pixels() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;

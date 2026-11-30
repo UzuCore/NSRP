@@ -139,6 +139,26 @@ where
     restore_prepared_ncz_region(reader, prepared, out, cancel, progress)
 }
 
+// Bound the aggregate encoded + decoded payload buffers independently
+// of the caller's thread preference. Zstd context overhead is additional.
+const DECODE_PAYLOAD_BUDGET: usize = 128 * 1024 * 1024;
+fn decode_worker_count(requested: usize, block_size: usize, count: usize) -> usize {
+    let per_slot = block_size.saturating_add(zstd::zstd_safe::compress_bound(block_size));
+    requested
+        .clamp(1, 8)
+        .min(count)
+        .min((DECODE_PAYLOAD_BUDGET / per_slot.max(1)).max(1))
+}
+fn grow_decode_buffer(buffer: &mut Vec<u8>, need: usize) -> Result<()> {
+    if need > buffer.capacity() {
+        buffer
+            .try_reserve_exact(need - buffer.len())
+            .context("NCZ decode buffer allocation failed")?;
+    }
+    buffer.resize(need, 0);
+    Ok(())
+}
+
 // Raw blocks do not need a decompression context or a second buffer.
 // Allocate these only for slots that encounter a compressed block, and
 // retain their capacity for the rest of this operation.
@@ -161,7 +181,7 @@ impl DecodeSlot {
             return Ok(&mut self.encoded);
         }
         if self.plain.len() < self.expected {
-            self.plain.resize(self.expected, 0);
+            grow_decode_buffer(&mut self.plain, self.expected)?;
         }
         if self.decoder.is_none() {
             self.decoder = Some(zstd::bulk::Decompressor::new()?);
@@ -216,15 +236,15 @@ where
         // Independent blocks can be decoded and encrypted concurrently,
         // while the shared input and output remain strictly ordered.
         // Reuse the bounded set of buffers and zstd contexts for all blocks.
-        let workers = std::env::var("NSRP_NCZ_DECODE_WORKERS")
+        let requested_workers = std::env::var("NSRP_NCZ_DECODE_WORKERS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|n| (1..=8).contains(n))
-            .unwrap_or_else(|| num_cpus::get().clamp(1, 4))
-            .min(count);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .build()
+            .unwrap_or_else(|| num_cpus::get().clamp(1, 4));
+        let workers = decode_worker_count(requested_workers, block_size, count);
+        let pool = (workers > 1)
+            .then(|| rayon::ThreadPoolBuilder::new().num_threads(workers).build())
+            .transpose()
             .context("NCZBLOCK 복원 작업자 생성 실패")?;
         let mut slots: Vec<DecodeSlot> = (0..workers).map(|_| DecodeSlot::default()).collect();
         let trace = std::env::var_os("NSRP_STAGE14_PROFILE").is_some();
@@ -249,8 +269,10 @@ where
                 } else {
                     block_size
                 };
-                slot.encoded
-                    .resize(block.compressed_sizes[block_index] as usize, 0);
+                grow_decode_buffer(
+                    &mut slot.encoded,
+                    block.compressed_sizes[block_index] as usize,
+                )?;
                 reader.read_exact(&mut slot.encoded)?;
                 slot.expected = expected;
                 slot.absolute = NCZ_HEADER_SIZE as u64 + (block_index as u64) * block_size as u64;
@@ -260,20 +282,21 @@ where
                 read_time += started.elapsed();
             }
             let started = trace.then(Instant::now);
-            pool.install(|| {
-                slots[..batch]
-                    .par_iter_mut()
-                    .try_for_each(|slot| -> Result<()> {
-                        ensure!(
-                            !cancel.load(Ordering::Relaxed),
-                            "NCZ reconstruction cancelled"
-                        );
-                        let absolute = slot.absolute;
-                        let decoded = slot.decode()?;
-                        crypt_sections_in_place(decoded, absolute, &header.sections)?;
-                        Ok(())
-                    })
-            })?;
+            let decode = |slot: &mut DecodeSlot| -> Result<()> {
+                ensure!(
+                    !cancel.load(Ordering::Relaxed),
+                    "NCZ reconstruction cancelled"
+                );
+                let absolute = slot.absolute;
+                let decoded = slot.decode()?;
+                crypt_sections_in_place(decoded, absolute, &header.sections)?;
+                Ok(())
+            };
+            if let Some(pool) = &pool {
+                pool.install(|| slots[..batch].par_iter_mut().try_for_each(decode))?;
+            } else {
+                slots[..batch].iter_mut().try_for_each(decode)?;
+            }
             if let Some(started) = started {
                 decode_time += started.elapsed();
             }
@@ -769,6 +792,32 @@ where
     Ok(hasher.finalize().into())
 }
 
+fn write_zero_placeholder<W: Write>(
+    out: &mut W,
+    mut bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let zeros = [0u8; 64 * 1024];
+    while bytes > 0 {
+        ensure!(!cancel.load(Ordering::Relaxed), "NCZ table write cancelled");
+        let n = bytes.min(zeros.len());
+        out.write_all(&zeros[..n])?;
+        bytes -= n;
+    }
+    Ok(())
+}
+fn write_block_sizes<W: Write>(out: &mut W, sizes: &[u32], cancel: &AtomicBool) -> Result<()> {
+    let mut bytes = [0u8; 64 * 1024];
+    for chunk in sizes.chunks(bytes.len() / 4) {
+        ensure!(!cancel.load(Ordering::Relaxed), "NCZ table write cancelled");
+        for (dst, size) in bytes.chunks_exact_mut(4).zip(chunk) {
+            dst.copy_from_slice(&size.to_le_bytes());
+        }
+        out.write_all(&bytes[..chunk.len() * 4])?;
+    }
+    Ok(())
+}
+
 fn write_block_body<R, W, F>(
     reader: &mut R,
     nca_base: u64,
@@ -788,13 +837,15 @@ where
 {
     const EXP: u8 = 20;
     const BLOCK: usize = 1 << EXP;
-    let block_count = body_total.div_ceil(BLOCK as u64) as usize;
-    if block_count > i32::MAX as usize {
-        bail!("NCZBLOCK 블록 수가 너무 많습니다");
-    }
+    let block_count = u64::div_ceil(body_total, BLOCK as u64);
+    ensure!(
+        (1..=4_000_000).contains(&block_count),
+        "NCZBLOCK invalid block count"
+    );
+    let block_count = usize::try_from(block_count)?;
     out.write_all(BLOCK_MAGIC)?;
     let header_pos = out.stream_position()?;
-    out.write_all(&vec![0u8; 16 + block_count * 4])?;
+    write_zero_placeholder(out, 16 + block_count * 4, cancel)?;
 
     reader.seek(SeekFrom::Start(nca_base + NCZ_HEADER_SIZE as u64))?;
     // Two batches are in flight, so cap their aggregate buffers and zstd
@@ -802,9 +853,13 @@ where
     // matching uses much larger dictionaries, so bound it more conservatively.
     let max_workers = if long_mode { 2 } else { 16 };
     let worker_count = threads.clamp(1, max_workers).min(block_count.max(1));
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(worker_count)
-        .build()
+    let pool = (worker_count > 1)
+        .then(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(worker_count)
+                .build()
+        })
+        .transpose()
         .context("NCZBLOCK 작업자 생성 실패")?;
 
     // Persist zstd contexts and buffers across every block. Two bounded
@@ -845,14 +900,17 @@ where
         })
     };
     let first_batch = create_batch()?;
-    let spare_batch = create_batch()?;
+    let spare_batch = (block_count > worker_count)
+        .then(create_batch)
+        .transpose()?;
+    let allocated_batches = 1 + usize::from(spare_batch.is_some());
 
     let mut compressed_sizes = Vec::with_capacity(block_count);
     let mut hasher = Sha256::new();
     let mut processed = 0u64;
     let mut block_index = 0usize;
     let trace = std::env::var_os("NSRP_STAGE14_PROFILE").is_some();
-    let total_start = Instant::now();
+    let total_start = trace.then(Instant::now);
     let (mut prepare_time, mut zstd_time, mut write_time) =
         (Duration::ZERO, Duration::ZERO, Duration::ZERO);
 
@@ -861,24 +919,28 @@ where
     std::thread::scope(|scope| -> Result<()> {
         let compressor_thread = scope.spawn(move || {
             while let Ok(mut batch) = recv_task.recv() {
-                let start = Instant::now();
-                let result = pool.install(|| {
-                    batch.slots[..batch.count]
-                        .par_iter_mut()
-                        .try_for_each(|slot| -> Result<()> {
-                            slot.encoded.clear();
-                            slot.compressor.compress_to_buffer(
-                                &slot.plain[..slot.length],
-                                &mut slot.encoded,
-                            )?;
-                            Ok(())
-                        })
-                });
+                let start = trace.then(Instant::now);
+                let compress = |slot: &mut CompressSlot| -> Result<()> {
+                    ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
+                    slot.encoded.clear();
+                    slot.compressor
+                        .compress_to_buffer(&slot.plain[..slot.length], &mut slot.encoded)?;
+                    Ok(())
+                };
+                let result = if let Some(pool) = &pool {
+                    pool.install(|| {
+                        batch.slots[..batch.count]
+                            .par_iter_mut()
+                            .try_for_each(compress)
+                    })
+                } else {
+                    batch.slots[..batch.count].iter_mut().try_for_each(compress)
+                };
                 if let Err(error) = result {
                     let _ = send_done.send(Err(error));
                     break;
                 }
-                batch.zstd_elapsed = start.elapsed();
+                batch.zstd_elapsed = start.map(|s| s.elapsed()).unwrap_or_default();
                 if send_done.send(Ok(batch)).is_err() {
                     break;
                 }
@@ -886,8 +948,9 @@ where
         });
 
         let mut flush_batch = |batch: &CompressBatch| -> Result<()> {
-            let started = Instant::now();
+            let started = trace.then(Instant::now);
             for slot in batch.slots.iter().take(batch.count) {
+                ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
                 let data = if slot.encoded.len() < slot.length {
                     &slot.encoded[..]
                 } else {
@@ -898,21 +961,25 @@ where
                 processed += slot.length as u64;
                 progress(processed, body_total);
             }
-            write_time += started.elapsed();
+            if let Some(started) = started {
+                write_time += started.elapsed();
+            }
             Ok(())
         };
 
         let pipeline_result = (|| -> Result<()> {
-            let mut available = first_batch;
-            let mut spare = Some(spare_batch);
+            let mut available = Some(first_batch);
+            let mut spare = spare_batch;
             let mut pending = false;
             while block_index < block_count {
                 if cancel.load(Ordering::Relaxed) {
                     bail!("작업이 중단되었습니다");
                 }
                 let batch_count = worker_count.min(block_count - block_index);
-                let started = Instant::now();
-                for (local, slot) in available.slots.iter_mut().take(batch_count).enumerate() {
+                let started = trace.then(Instant::now);
+                let mut batch = available.take().context("NCZ block batch missing")?;
+                for (local, slot) in batch.slots.iter_mut().take(batch_count).enumerate() {
+                    ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
                     let index = block_index + local;
                     let absolute = NCZ_HEADER_SIZE as u64 + index as u64 * BLOCK as u64;
                     let remaining = body_total.saturating_sub(index as u64 * BLOCK as u64);
@@ -922,8 +989,10 @@ where
                     hasher.update(&slot.plain[..take]);
                     slot.length = take;
                 }
-                available.count = batch_count;
-                prepare_time += started.elapsed();
+                batch.count = batch_count;
+                if let Some(started) = started {
+                    prepare_time += started.elapsed();
+                }
 
                 if pending {
                     let finished = recv_done
@@ -934,11 +1003,13 @@ where
                     spare = Some(finished);
                 }
                 send_task
-                    .send(available)
+                    .send(batch)
                     .map_err(|_| anyhow::anyhow!("NCZBLOCK 작업 전송 실패"))?;
                 pending = true;
-                available = spare.take().context("NCZBLOCK 예비 버퍼 없음")?;
                 block_index += batch_count;
+                if block_index < block_count {
+                    available = Some(spare.take().context("NCZBLOCK spare buffer missing")?);
+                }
             }
             if pending {
                 let finished = recv_done
@@ -957,9 +1028,9 @@ where
         pipeline_result
     })?;
 
-    if trace {
+    if let Some(total_start) = total_start {
         eprintln!(
-            "STAGE14_NCZ_COMPRESS_PROFILE blocks={block_count} workers={worker_count} total_ms={} read_decrypt_hash_ms={} zstd_ms={} write_ms={}",
+            "STAGE14_NCZ_COMPRESS_PROFILE blocks={block_count} workers={worker_count} allocated_batches={allocated_batches} total_ms={} read_decrypt_hash_ms={} zstd_ms={} write_ms={}",
             total_start.elapsed().as_millis(),
             prepare_time.as_millis(),
             zstd_time.as_millis(),
@@ -972,9 +1043,7 @@ where
     out.write_all(&[2, 2, 0, EXP])?;
     out.write_i32::<LittleEndian>(block_count as i32)?;
     out.write_i64::<LittleEndian>(body_total as i64)?;
-    for size in compressed_sizes {
-        out.write_u32::<LittleEndian>(size)?;
-    }
+    write_block_sizes(out, &compressed_sizes, cancel)?;
     out.seek(SeekFrom::Start(eof))?;
     Ok(hasher.finalize().into())
 }
@@ -987,9 +1056,12 @@ mod stage14_tests {
     use std::io::Cursor;
 
     fn fixture() -> Result<(Vec<u8>, Vec<u8>)> {
+        fixture_size(4 * (1 << 20) + 2533, 4)
+    }
+    fn fixture_size(body_size: usize, workers: usize) -> Result<(Vec<u8>, Vec<u8>)> {
         const BLOCK: usize = 1 << 20;
         let mut nca = vec![0x5a; NCZ_HEADER_SIZE];
-        let mut body = vec![0u8; 4 * BLOCK + 2_533];
+        let mut body = vec![0u8; body_size];
         for (i, b) in body.iter_mut().enumerate() {
             *b = match i / BLOCK {
                 0 => (i % 31) as u8,
@@ -1023,7 +1095,7 @@ mod stage14_tests {
             &plan,
             &mut compressed,
             3,
-            4,
+            workers,
             true,
             false,
             &AtomicBool::new(false),
@@ -1032,6 +1104,93 @@ mod stage14_tests {
         let expected: [u8; 32] = Sha256::digest(&body).into();
         ensure!(digest == expected);
         Ok((nca, compressed.into_inner()))
+    }
+
+    #[test]
+    fn stage3801_single_and_multi_batch_roundtrip_exact() -> Result<()> {
+        let cancel = AtomicBool::new(false);
+        for bytes in [
+            173,
+            1 << 20,
+            (1 << 20) + 137,
+            4 * (1 << 20),
+            4 * (1 << 20) + 2533,
+        ] {
+            let (plain, one) = fixture_size(bytes, 1)?;
+            let (_, four) = fixture_size(bytes, 4)?;
+            assert_eq!(one, four, "different worker counts changed block encoding");
+            let mut restored = Vec::new();
+            let mut progress_values = Vec::new();
+            decompress_ncz_region_to_nca(
+                &mut Cursor::new(&four),
+                0,
+                four.len() as u64,
+                &mut restored,
+                &cancel,
+                |done, total| {
+                    assert!(done <= total);
+                    progress_values.push(done);
+                },
+            )?;
+            assert_eq!(plain, restored);
+            assert_eq!(progress_values.last().copied(), Some(bytes as u64));
+            assert!(progress_values.windows(2).all(|w| w[0] < w[1]));
+        }
+        println!("STAGE3801 five payload sizes, one/four workers bit-identical and restored");
+        Ok(())
+    }
+
+    #[test]
+    fn stage3800_ncz_budget_and_batched_table_writer() -> Result<()> {
+        assert_eq!(decode_worker_count(8, 1 << 20, 100), 8);
+        assert_eq!(decode_worker_count(8, 1 << 24, 100), 3);
+        assert_eq!(decode_worker_count(4, 1 << 20, 1), 1);
+        for exp in 14..=24 {
+            let block = 1usize << exp;
+            assert!(
+                decode_worker_count(8, block, 100)
+                    * (block + zstd::zstd_safe::compress_bound(block))
+                    <= DECODE_PAYLOAD_BUDGET
+            );
+        }
+        struct Counter {
+            bytes: Vec<u8>,
+            writes: usize,
+        }
+        impl Write for Counter {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let sizes = (0..50_003).map(|i| i * 31 + 1).collect::<Vec<u32>>();
+        let mut c = Counter {
+            bytes: Vec::new(),
+            writes: 0,
+        };
+        write_block_sizes(&mut c, &sizes, &cancel)?;
+        assert_eq!(c.writes, 4);
+        assert_eq!(
+            c.bytes,
+            sizes
+                .iter()
+                .flat_map(|n| n.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+        c.bytes.clear();
+        c.writes = 0;
+        write_zero_placeholder(&mut c, 200_012, &cancel)?;
+        assert_eq!(c.writes, 4);
+        assert_eq!(c.bytes, vec![0; 200_012]);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(write_block_sizes(&mut c, &sizes, &cancel).is_err());
+        println!("STAGE3800 50003 table values: 4 writes; payload buffer budget 128MiB");
+        Ok(())
     }
 
     #[test]

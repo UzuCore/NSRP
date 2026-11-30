@@ -34,12 +34,7 @@ const DESIGN_HEIGHT: f32 = 760.;
 
 fn fit_zoom(native_size: egui::Vec2) -> f32 {
     let height_fit = (native_size.y / DESIGN_HEIGHT).clamp(0.5, 1.);
-    let width = if native_size.x / height_fit >= SPLIT_MIN_WIDTH {
-        SPLIT_MIN_WIDTH
-    } else {
-        FORM_WIDTH
-    };
-    (native_size.x / width).min(height_fit).clamp(0.5, 1.)
+    (native_size.x / FORM_WIDTH).min(height_fit).clamp(0.5, 1.)
 }
 
 fn compact_layout(logical_width: f32) -> bool {
@@ -833,7 +828,18 @@ impl View {
         panel(ui, p, PANEL);
         ui.painter()
             .rect_filled(rect(o, x + 1., 33., width - 2., 24.), 0., HEADER);
-        text(ui, o, x + 10., 34., width - 104., "작업 로그", true);
+        text(
+            ui,
+            o,
+            x + 10.,
+            34.,
+            (width - 188.).max(40.),
+            "작업 로그",
+            true,
+        );
+        if btn(ui, o, x + width - 174., 33., 80., 23., "로그 복사") {
+            ui.ctx().copy_text(crate::log_snapshot());
+        }
         if btn(ui, o, x + width - 90., 33., 80., 23., "로그 지우기") {
             app.invoke_clear_log();
         }
@@ -869,7 +875,12 @@ impl View {
         let bar_x = width - 416.;
         text(ui, o, 12., 737., bar_x - 24., &app.get_status_text(), false);
         let bar = rect(o, bar_x, 741., 180., 14.);
-        let progress = app.get_progress().clamp(0., 1.);
+        let raw = app.get_progress();
+        let progress = if raw.is_finite() {
+            raw.clamp(0., 1.)
+        } else {
+            0.
+        };
         panel(ui, bar, Color32::from_gray(226));
         if progress > 0. {
             let fill = Rect::from_min_size(
@@ -1039,18 +1050,7 @@ impl eframe::App for View {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Never hold the receiver or callback borrows while invoking a task.
         // Bound per-frame work so a large log burst cannot starve input.
-        for index in 0..512 {
-            let task = self.app.0.receiver.borrow().try_recv();
-            match task {
-                Ok(task) => {
-                    task();
-                    if index == 511 {
-                        ctx.request_repaint();
-                    }
-                }
-                Err(_) => break,
-            }
-        }
+        self.app.drain_events(ctx, 512, Duration::from_millis(5));
         pump_timers(ctx);
         #[cfg(windows)]
         self.drops(ctx, frame);
@@ -1202,53 +1202,107 @@ fn path_list(
     c.spacing_mut().item_spacing.y = 0.;
     // Full-row interaction with left-aligned paths. A center-aligned
     // button hides the informative beginning of every long path.
-    if *selected >= 0 && (*selected as usize) >= rows.row_count() {
+    let count = rows.row_count().min(i32::MAX as usize);
+    if *selected >= 0 && (*selected as usize) >= count {
         *selected = -1;
     }
-    ScrollArea::vertical()
+    let focus_id = c.make_persistent_id("path-keyboard");
+    let focused = c.interact(r.shrink(3.), focus_id, Sense::focusable_noninteractive());
+    let mut scroll = ScrollArea::vertical()
         .auto_shrink([false, false])
-        .id_salt(id)
-        .show_rows(&mut c, 22., rows.row_count(), |ui, range| {
-            for i in range {
-                if let Some(row) = rows.row_data(i) {
-                    ui.push_id(i, |ui| {
-                        let (r, res) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::click());
-                        let chosen = *selected == i as i32;
-                        let fill = if chosen {
-                            ROW_SELECT
-                        } else if res.hovered() {
-                            Color32::from_rgb(239, 246, 255)
-                        } else if i % 2 == 1 {
-                            Color32::from_gray(249)
-                        } else {
-                            Color32::WHITE
-                        };
-                        ui.painter().rect_filled(r, 2., fill);
-                        let mut label = child(
-                            ui,
-                            Rect::from_min_max(r.min + vec2(6., 0.), r.max - vec2(5., 0.)),
-                            "path",
-                        );
-                        label.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(Label::new(&row.text).truncate().selectable(false));
-                        });
-                        res.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::Role::Button,
-                                ui.is_enabled(),
-                                chosen,
-                                &row.text,
-                            )
-                        });
-                        if res.clicked() {
-                            *selected = i as i32;
-                        }
-                        res.on_hover_text(row.text);
-                    });
+        .id_salt(id);
+    if focused.has_focus() && c.is_enabled() && count > 0 {
+        c.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                focus_id,
+                egui::EventFilter {
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            )
+        });
+        let page = (r.height() / 22.).floor().max(1.) as i32;
+        let before = *selected;
+        let next = c.input_mut(|input| {
+            let mut next = before;
+            for (key, value) in [
+                (egui::Key::ArrowDown, before.saturating_add(1)),
+                (egui::Key::ArrowUp, before.saturating_sub(1)),
+                (egui::Key::Home, 0),
+                (egui::Key::End, count as i32 - 1),
+                (egui::Key::PageDown, before.max(0).saturating_add(page)),
+                (egui::Key::PageUp, before.max(0).saturating_sub(page)),
+            ] {
+                if input.consume_key(egui::Modifiers::NONE, key) {
+                    next = value.clamp(0, count as i32 - 1);
                 }
             }
+            next
         });
+        if next != before {
+            *selected = next;
+            scroll = scroll.vertical_scroll_offset((next as f32 * 22. - r.height() / 2.).max(0.));
+        }
+        if c.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C))
+            && let Some(row) = usize::try_from(*selected)
+                .ok()
+                .and_then(|i| rows.row_data(i))
+        {
+            c.ctx().copy_text(row.text);
+        }
+    }
+    if focused.has_focus() {
+        ui.painter()
+            .rect_stroke(r, 3., Stroke::new(1., BLUE), StrokeKind::Inside);
+    }
+    scroll.show_rows(&mut c, 22., count, |ui, range| {
+        for i in range {
+            if let Some(row) = rows.row_data(i) {
+                ui.push_id(i, |ui| {
+                    let (r, res) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::CLICK);
+                    let chosen = *selected == i as i32;
+                    let fill = if chosen {
+                        ROW_SELECT
+                    } else if res.hovered() {
+                        Color32::from_rgb(239, 246, 255)
+                    } else if i % 2 == 1 {
+                        Color32::from_gray(249)
+                    } else {
+                        Color32::WHITE
+                    };
+                    ui.painter().rect_filled(r, 2., fill);
+                    let mut label = child(
+                        ui,
+                        Rect::from_min_max(r.min + vec2(6., 0.), r.max - vec2(5., 0.)),
+                        "path",
+                    );
+                    label.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(Label::new(&row.text).truncate().selectable(false));
+                    });
+                    res.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Button,
+                            ui.is_enabled(),
+                            chosen,
+                            &row.text,
+                        )
+                    });
+                    if res.clicked() {
+                        *selected = i as i32;
+                        ui.memory_mut(|m| m.request_focus(focus_id));
+                    }
+                    res.context_menu(|ui| {
+                        if ui.button("경로 복사").clicked() {
+                            ui.ctx().copy_text(row.text.clone());
+                            ui.close();
+                        }
+                    });
+                    res.on_hover_text(row.text);
+                });
+            }
+        }
+    });
 }
 
 fn scroll_text(ui: &mut Ui, r: Rect, id: &str, s: &str) {
@@ -1704,6 +1758,53 @@ mod tests {
         let task = app.0.receiver.borrow().try_recv()?;
         task();
         assert_eq!(app.get_status_text(), "worker-complete");
+        Ok(())
+    }
+
+    #[test]
+    fn stage3180_keyboard_selection_tracks_virtualized_rows_and_busy_state() -> anyhow::Result<()> {
+        let app = AppWindow::new()?;
+        app.set_selected_tab(5);
+        app.set_input_items(ModelRc::new(VecModel::from(
+            (0..1000)
+                .map(|i| StandardListViewItem::from(format!("D:/Library/Package {i:04}.nsp")))
+                .collect::<Vec<_>>(),
+        )));
+        let ctx = egui::Context::default();
+        super::super::fonts::install(&ctx);
+        let mut view = View::new(AppWindow(app.0.clone()), &ctx);
+        frame(&ctx, &mut view, vec![]);
+        click(&ctx, &mut view, 690., 125.);
+        assert_eq!(app.get_input_current(), 1);
+        let key = |view: &mut View, key: egui::Key| {
+            for pressed in [true, false] {
+                frame(
+                    &ctx,
+                    view,
+                    vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+        key(&mut view, egui::Key::ArrowDown);
+        assert_eq!(app.get_input_current(), 2);
+        key(&mut view, egui::Key::End);
+        assert_eq!(app.get_input_current(), 999);
+        key(&mut view, egui::Key::PageUp);
+        assert!(app.get_input_current() < 999 && app.get_input_current() > 900);
+        key(&mut view, egui::Key::Home);
+        assert_eq!(app.get_input_current(), 0);
+        app.set_busy(true);
+        frame(&ctx, &mut view, vec![]);
+        key(&mut view, egui::Key::End);
+        assert_eq!(app.get_input_current(), 0);
+        assert_eq!(app.get_input_items().row_count(), 1000);
+        println!("STAGE3180 keyboard navigation, virtualized 1000-row list, busy input guard PASS");
         Ok(())
     }
 

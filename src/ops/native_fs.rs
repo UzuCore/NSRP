@@ -2202,10 +2202,23 @@ fn copy_exact<R: Read, W: Write>(
     mut size: u64,
     cancel: &AtomicBool,
 ) -> Result<()> {
+    ensure_not_cancelled(cancel)?;
+    if size == 0 {
+        writer.flush()?;
+        return Ok(());
+    }
     COPY_SCRATCH.with(|scratch| -> Result<()> {
         let mut buf = scratch.borrow_mut();
-        if buf.len() < COPY_BUFFER {
-            buf.resize(COPY_BUFFER, 0);
+        // A worker handling tiny/empty files should not allocate a full
+        // 2 MiB buffer. Grow on demand and reuse for subsequent tasks.
+        let wanted = size.min(COPY_BUFFER as u64) as usize;
+        if buf.len() < wanted {
+            let additional = wanted - buf.len();
+            if buf.capacity() < wanted {
+                buf.try_reserve_exact(additional)
+                    .context("File copy buffer allocation failed")?;
+            }
+            buf.resize(wanted, 0);
         }
         while size > 0 {
             ensure_not_cancelled(cancel)?;
@@ -2216,6 +2229,7 @@ fn copy_exact<R: Read, W: Write>(
         }
         Ok(())
     })?;
+    ensure_not_cancelled(cancel)?;
     writer.flush()?;
     Ok(())
 }
@@ -2232,6 +2246,32 @@ mod tests {
     use std::collections::HashMap;
     use std::io::Cursor;
     use std::sync::Arc;
+
+    #[test]
+    fn stage3700_copy_scratch_grows_only_for_actual_payload() -> Result<()> {
+        std::thread::spawn(|| -> Result<()> {
+            let cancel = AtomicBool::new(false);
+            let mut out = Vec::new();
+            copy_exact(&mut Cursor::new([]), &mut out, 0, &cancel)?;
+            COPY_SCRATCH.with(|b| assert_eq!(b.borrow().capacity(), 0));
+            for size in [17, 8192, 1, 256 * 1024, 3 * 1024 * 1024, 31] {
+                let source = (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+                out.clear();
+                copy_exact(&mut Cursor::new(&source), &mut out, size as u64, &cancel)?;
+                assert_eq!(out, source);
+                COPY_SCRATCH.with(|b| assert!(b.borrow().len() <= COPY_BUFFER));
+                if size == 17 {
+                    COPY_SCRATCH.with(|b| assert_eq!(b.borrow().len(), 17));
+                }
+            }
+            cancel.store(true, Ordering::Relaxed);
+            assert!(copy_exact(&mut Cursor::new([]), &mut out, 0, &cancel).is_err());
+            Ok(())
+        })
+        .join()
+        .expect("worker test")?;
+        Ok(())
+    }
 
     #[test]
     #[ignore = "independently verified Stage2000 sparse companion fixtures"]
