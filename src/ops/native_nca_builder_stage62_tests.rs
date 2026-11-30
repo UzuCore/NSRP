@@ -1960,6 +1960,75 @@ fn stage62_native_control_rebuild_add_delete_resize_icon_and_nacp() -> Result<()
 }
 
 #[test]
+fn stage4247_same_size_control_streamed_edit_and_rollback() -> Result<()> {
+    use crate::ops::native_repack::repack_control_same_size;
+
+    let tmp = tempfile::tempdir()?;
+    let original = tmp.path().join("original");
+    let modified = tmp.path().join("modified");
+    fs::create_dir(&original)?;
+    fs::create_dir(&modified)?;
+    let size = 1024 * 1024 + 17;
+    fs::write(original.join("icon.dat"), vec![0x62; size])?;
+    fs::write(modified.join("icon.dat"), vec![0x37; size])?;
+    for dir in [&original, &modified] {
+        fs::write(dir.join("control.nacp"), b"unchanged")?;
+    }
+    let keys = keys();
+    let source = tmp.path().join("source.nca");
+    // The small fixture helper has only 16 hash slots. Build a valid
+    // larger IVFC using 128 KiB blocks to exercise the 64 KiB edit buffer.
+    let image_path = tmp.path().join("large-romfs.bin");
+    build_romfs(&original, &image_path, &AtomicBool::new(false))?;
+    let image = fs::read(&image_path)?;
+    let mut fs_header = vec![0u8; 0x200];
+    fs_header[2..5].copy_from_slice(&[0, 3, 3]);
+    fs_header[8..12].copy_from_slice(b"IVFC");
+    fs_header[0x14..0x18].copy_from_slice(&3u32.to_le_bytes());
+    set64(&mut fs_header, 0x18, 0);
+    set64(&mut fs_header, 0x20, 0x200);
+    fs_header[0x28..0x2c].copy_from_slice(&9u32.to_le_bytes());
+    set64(&mut fs_header, 0x30, 0x200);
+    set64(&mut fs_header, 0x38, image.len() as u64);
+    fs_header[0x40..0x44].copy_from_slice(&17u32.to_le_bytes());
+    let total = aligned(0x200 + image.len() as u64, SECTOR)?;
+    let mut section = vec![0u8; usize::try_from(total)?];
+    section[0x200..0x200 + image.len()].copy_from_slice(&image);
+    let levels = ivfc_levels(&fs_header, total)?;
+    rebuild_ivfc(
+        &mut section,
+        &mut fs_header,
+        &levels,
+        &AtomicBool::new(false),
+    )?;
+    synthetic_nca(&source, &keys, 2, &[(fs_header, section)])?;
+    let before = Sha256::digest(fs::read(&source)?);
+    let cancel = AtomicBool::new(false);
+    let output = tmp.path().join("edited.nca");
+    assert_eq!(
+        repack_control_same_size(&source, &modified, &output, &keys, &cancel)?,
+        1
+    );
+    assert_eq!(fs::metadata(&source)?.len(), fs::metadata(&output)?.len());
+    verify_rebuilt_romfs(&output, &keys, &modified)?;
+    let output_hash = Sha256::digest(fs::read(&output)?);
+    fs::write(modified.join("icon.dat"), b"wrong size")?;
+    let rejected = tmp.path().join("rejected.nca");
+    assert!(repack_control_same_size(&source, &modified, &rejected, &keys, &cancel).is_err());
+    assert!(!rejected.exists());
+    assert!(repack_control_same_size(&source, &modified, &output, &keys, &cancel).is_err());
+    assert_eq!(Sha256::digest(fs::read(&output)?), output_hash);
+    fs::write(modified.join("icon.dat"), vec![0x37; size])?;
+    assert!(
+        repack_control_same_size(&source, &modified, &rejected, &keys, &AtomicBool::new(true))
+            .is_err()
+    );
+    assert!(!rejected.exists());
+    assert_eq!(Sha256::digest(fs::read(&source)?), before);
+    Ok(())
+}
+
+#[test]
 fn stage62_native_program_rebuild_romfs_and_exefs_without_packer() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let romfs = tmp.path().join("romfs");

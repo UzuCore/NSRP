@@ -19,6 +19,148 @@ use std::{
 };
 
 #[test]
+#[ignore = "requires user-authorized real ROM samples and isolated local keys"]
+fn stage4248_real_control_same_size_edit_matrix() -> Result<()> {
+    use crate::formats::nca::decrypt_header;
+    use crate::ops::native_repack::repack_control_same_size;
+    let root =
+        PathBuf::from(std::env::var_os("NSRP_STAGE89_SAMPLE_ROOT").context("Missing sample root")?);
+    let prod = PathBuf::from(
+        std::env::var_os("NSRP_STAGE89_PROD_KEYS").context("Missing local key path")?,
+    );
+    let keys = KeySet::load_with_local_title_keys(&prod)?;
+    let cancel = AtomicBool::new(false);
+    let mut count = 0usize;
+    let mut unsupported = 0usize;
+    let mut bytes = 0u64;
+    let mut edit_time = std::time::Duration::ZERO;
+    let snapshot = |root: &Path| -> Result<std::collections::BTreeMap<PathBuf, [u8; 32]>> {
+        let mut result = std::collections::BTreeMap::new();
+        for item in walkdir::WalkDir::new(root).follow_links(false) {
+            let item = item?;
+            if item.file_type().is_file() {
+                result.insert(
+                    item.path().strip_prefix(root)?.to_path_buf(),
+                    Sha256::digest(fs::read(item.path())?).into(),
+                );
+            }
+        }
+        Ok(result)
+    };
+    for item in walkdir::WalkDir::new(&root).follow_links(false) {
+        let item = item?;
+        if !item.file_type().is_file()
+            || !item
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "nsp" | "nsz" | "xci" | "xcz"
+                    )
+                })
+        {
+            continue;
+        }
+        let path = item.path();
+        let guard = crate::atomic_file::open_stable_input(path)?;
+        let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+        let entries = crate::ops::container::list_entries(path, true)?;
+        let infos = entries
+            .iter()
+            .filter(|e| is_cnmt_container_entry(&e.name))
+            .map(|e| read_cnmt_from_container_entry(path, e, &keys, &cancel))
+            .collect::<Result<Vec<_>>>()?;
+        let expected = crate::ops::ncz_integrity::expected_ncas(&infos)?;
+        let mut seen = std::collections::HashSet::new();
+        for info in &infos {
+            let Some(name) = info.control_nca_name() else {
+                continue;
+            };
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let entry =
+                resolve_content_entry(&entries, &name).context("Missing sample Control NCA")?;
+            let temp = tempfile::tempdir()?;
+            let source = temp.path().join("source.nca");
+            let output = temp.path().join("output.nca");
+            let extracted = temp.path().join("extracted");
+            let verified = temp.path().join("verified");
+            crate::ops::ncz_integrity::materialize_entry_verified(
+                path,
+                entry,
+                &source,
+                expected.get(&name.to_ascii_lowercase()),
+                Some(&keys),
+                &cancel,
+            )?;
+            let length = fs::metadata(&source)?.len();
+            if !(NCA_XTS_HEADER_SIZE as u64..=crate::ops::native_repack::MAX_CONTROL_NCA)
+                .contains(&length)
+            {
+                unsupported += 1;
+                continue;
+            }
+            let mut header = vec![0; NCA_XTS_HEADER_SIZE];
+            fs::File::open(&source)?.read_exact(&mut header)?;
+            let nca = decrypt_header(&header, &keys)?;
+            if nca.content_type != 2
+                || nca.sections.len() != 1
+                || nca.sections[0].encryption_type != 3
+            {
+                unsupported += 1;
+                continue;
+            }
+            let at = 0x400 + nca.sections[0].index * 0x200;
+            let h = &nca.decrypted_header[at..at + 0x200];
+            if (h[2], h[3], h[4]) != (0, 3, 3)
+                || &h[8..12] != b"IVFC"
+                || h[5] != 0
+                || h[0x100..0x140].iter().any(|&b| b != 0)
+                || h[0x148..0x200].iter().any(|&b| b != 0)
+            {
+                unsupported += 1;
+                continue;
+            }
+            let before = Sha256::digest(fs::read(&source)?);
+            crate::ops::native_fs::unpack_nca_selected(
+                &source, &extracted, &keys, &cancel, true, false,
+            )?;
+            let romfs = extracted.join("romfs");
+            let nacp = romfs.join("control.nacp");
+            let mut changed = fs::read(&nacp)?;
+            ensure!(!changed.is_empty(), "Empty real NACP");
+            changed[0] = if changed[0] == b'Q' { b'R' } else { b'Q' };
+            fs::write(&nacp, changed)?;
+            let want = snapshot(&romfs)?;
+            let started = std::time::Instant::now();
+            assert_eq!(
+                repack_control_same_size(&source, &romfs, &output, &keys, &cancel)?,
+                1
+            );
+            edit_time += started.elapsed();
+            assert_eq!(length, fs::metadata(&output)?.len());
+            crate::ops::native_fs::unpack_nca_selected(
+                &output, &verified, &keys, &cancel, true, false,
+            )?;
+            assert_eq!(want, snapshot(&verified.join("romfs"))?);
+            assert_eq!(before, Sha256::digest(fs::read(&source)?));
+            count += 1;
+            bytes += length;
+        }
+        crate::atomic_file::check_stable_input(path, &guard, &stamp)?;
+    }
+    ensure!(count > 0, "No supported real fixed-layout Control samples");
+    println!(
+        "STAGE4248_REAL_CONTROL edited={count} unsupported={unsupported} bytes={bytes} edit_ms={} exact=true",
+        edit_time.as_millis()
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires user-authorized real sample, private key copies and isolated output"]
 fn stage451_real_native_merge_compress_split_patch() -> Result<()> {
     use crate::ops::{

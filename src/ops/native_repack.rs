@@ -81,35 +81,49 @@ pub fn repack_control_same_size(
     );
 
     let key = derive_section_key(&info, keys)?;
-    let mut plain = contents[start..end].to_vec();
-    nca_ctr_xcrypt_range(&mut plain, &key, &section.counter, section.offset)?;
+    // Decrypt the private input buffer in place instead of retaining another
+    // full-size copy of the Control section. No source file is modified.
+    let plain = &mut contents[start..end];
+    nca_ctr_xcrypt_range(plain, &key, &section.counter, section.offset)?;
     let levels = ivfc_levels(&fs_header, plain.len() as u64)?;
     ensure!(
-        verify_ivfc(&plain, &fs_header, &levels)?,
+        verify_ivfc(plain, &fs_header, &levels)?,
         "Original Control IVFC hashes are invalid"
     );
     let bottom = *levels.last().context("IVFC has no RomFS level")?;
-    let files = romfs_file_index(&plain, bottom.0, bottom.1)?;
+    let files = romfs_file_index(plain, bottom.0, bottom.1)?;
     let mut allowed = HashSet::new();
     let mut modified_count = 0usize;
+    let mut scratch = [0u8; 64 * 1024];
     for (relative, offset, size, _) in &files {
         ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
         allowed.insert(relative.to_string_lossy().replace('\\', "/").to_lowercase());
-        let updated = fs::read(updated_romfs.join(relative))
+        let mut updated = fs::File::open(updated_romfs.join(relative))
             .with_context(|| format!("Control file missing: {}", relative.display()))?;
         ensure!(
-            updated.len() as u64 == *size,
+            updated.metadata()?.len() == *size,
             "Control RomFS file size changed"
         );
         let start = usize::try_from(*offset)?;
         let end = start
-            .checked_add(updated.len())
+            .checked_add(usize::try_from(*size)?)
             .context("Control file offset overflow")?;
         ensure!(end <= plain.len(), "Control file outside decrypted section");
-        if plain[start..end] != updated {
-            plain[start..end].copy_from_slice(&updated);
-            modified_count += 1;
+        let mut changed = false;
+        for chunk in plain[start..end].chunks_mut(scratch.len()) {
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            let bytes = &mut scratch[..chunk.len()];
+            updated.read_exact(bytes)?;
+            if chunk != bytes {
+                chunk.copy_from_slice(bytes);
+                changed = true;
+            }
         }
+        ensure!(
+            updated.read(&mut scratch[..1])? == 0,
+            "Control RomFS file size changed"
+        );
+        modified_count += usize::from(changed);
     }
     let mut directory_files = 0usize;
     for entry in walkdir::WalkDir::new(updated_romfs).follow_links(false) {
@@ -139,7 +153,7 @@ pub fn repack_control_same_size(
     );
     ensure!(modified_count > 0, "No Control files changed");
 
-    rebuild_ivfc(&mut plain, &mut fs_header, &levels, cancel)?;
+    rebuild_ivfc(plain, &mut fs_header, &levels, cancel)?;
     let new_fs_hash: [u8; 32] = Sha256::digest(&fs_header).into();
     header[fs_offset..fs_offset + 0x200].copy_from_slice(&fs_header);
     header[hash_offset..hash_offset + 32].copy_from_slice(&new_fs_hash);
@@ -147,9 +161,8 @@ pub fn repack_control_same_size(
         .prod_key("header_key")
         .context("header_key unavailable")?;
     nca_xts_transform(&mut header, header_key, true)?;
-    nca_ctr_xcrypt_range(&mut plain, &key, &section.counter, section.offset)?;
+    nca_ctr_xcrypt_range(plain, &key, &section.counter, section.offset)?;
     contents[..NCA_XTS_HEADER_SIZE].copy_from_slice(&header);
-    contents[start..end].copy_from_slice(&plain);
     let parent = output.parent().context("NCA output parent missing")?;
     fs::create_dir_all(parent)?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
@@ -194,6 +207,25 @@ pub(crate) fn ivfc_levels(header: &[u8], storage_len: u64) -> Result<Vec<IvfcLev
     Ok(levels)
 }
 
+// LibHac IntegrityVerificationStorage pads the final partial IVFC block,
+// but complete blocks need neither a copy nor zero-initialization.
+fn ivfc_padded_digest(bytes: &[u8], block: usize) -> [u8; 32] {
+    debug_assert!(bytes.len() <= block);
+    if bytes.len() == block {
+        return Sha256::digest(bytes).into();
+    }
+    const ZEROS: [u8; 4096] = [0; 4096];
+    let mut hash = Sha256::new();
+    hash.update(bytes);
+    let mut remaining = block - bytes.len();
+    while remaining != 0 {
+        let n = remaining.min(ZEROS.len());
+        hash.update(&ZEROS[..n]);
+        remaining -= n;
+    }
+    hash.finalize().into()
+}
+
 pub(crate) fn verify_ivfc(section: &[u8], header: &[u8], levels: &[IvfcLevel]) -> Result<bool> {
     let top = levels[0];
     let off = usize::try_from(top.0)?;
@@ -210,13 +242,10 @@ pub(crate) fn verify_ivfc(section: &[u8], header: &[u8], levels: &[IvfcLevel]) -
         if count.checked_mul(32).is_none_or(|size| size > parent_len) {
             return Ok(false);
         }
-        let mut buffer = vec![0u8; block as usize];
         for j in 0..count {
-            buffer.fill(0);
             let start = usize::try_from(child_off + j * block)?;
             let bytes = usize::try_from(block.min(child_len - j * block))?;
-            buffer[..bytes].copy_from_slice(&section[start..start + bytes]);
-            let hash: [u8; 32] = Sha256::digest(&buffer).into();
+            let hash = ivfc_padded_digest(&section[start..start + bytes], block as usize);
             let at = usize::try_from(parent_off + j * 32)?;
             if section[at..at + 32] != hash {
                 return Ok(false);
@@ -451,14 +480,11 @@ pub(crate) fn rebuild_ivfc(
             count.checked_mul(32).is_some_and(|v| v <= parent_len),
             "IVFC parent hash level is too small"
         );
-        let mut buffer = vec![0u8; block as usize];
         for j in 0..count {
             ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-            buffer.fill(0);
             let start = usize::try_from(child_off + j * block)?;
             let bytes = usize::try_from(block.min(child_len - j * block))?;
-            buffer[..bytes].copy_from_slice(&section[start..start + bytes]);
-            let hash: [u8; 32] = Sha256::digest(&buffer).into();
+            let hash = ivfc_padded_digest(&section[start..start + bytes], block as usize);
             let at = usize::try_from(parent_off + j * 32)?;
             section[at..at + 32].copy_from_slice(&hash);
         }
@@ -480,6 +506,22 @@ mod stage399_tests {
         sync::{Arc, atomic::AtomicU64},
         time::Instant,
     };
+
+    #[test]
+    fn stage4244_ivfc_padded_digest_matches_full_zero_buffer() {
+        for log in 9..=20 {
+            let block = 1usize << log;
+            for size in [0, 1, block / 2, block - 1, block] {
+                let data = vec![0x53; size];
+                let mut reference = data.clone();
+                reference.resize(block, 0);
+                assert_eq!(
+                    ivfc_padded_digest(&data, block),
+                    Sha256::digest(&reference)[..]
+                );
+            }
+        }
+    }
 
     #[derive(Default)]
     struct Counters {
