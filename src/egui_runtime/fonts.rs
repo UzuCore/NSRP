@@ -36,7 +36,7 @@ fn system_font(name: &str) -> Option<FontData> {
         os::windows::fs::{MetadataExt, OpenOptionsExt},
         path::PathBuf,
     };
-    // The path is one of two fixed system-font names. Never map a user file.
+    // The path is one of the fixed system-font names. Never map a user file.
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
@@ -129,8 +129,48 @@ impl FontProvider for LazyFonts {
     }
 }
 
+pub(super) fn bold_family() -> egui::FontFamily {
+    egui::FontFamily::Name("NSRP UI Bold".into())
+}
+
+// RichText::strong only changes foreground color in egui. Register real
+// Malgun Gothic regular/bold faces, matching the old Windows UI, without
+// bundling fonts. Keep fallback families for symbols and missing OS fonts.
 pub(super) fn install(ctx: &egui::Context) {
+    let installed = egui::Id::unique("nsrp-ui-fonts-installed");
+    if ctx.data_mut(|data| data.get_temp::<bool>(installed).unwrap_or(false)) {
+        return;
+    }
+    let mut defs = egui::FontDefinitions::default();
+    #[cfg(windows)]
+    {
+        static REGULAR: OnceLock<Option<FontData>> = OnceLock::new();
+        static BOLD: OnceLock<Option<FontData>> = OnceLock::new();
+        if let Some(data) = REGULAR.get_or_init(|| system_font("malgun.ttf")) {
+            let name = "nsrp-ui:malgun".to_owned();
+            defs.font_data.insert(name.clone(), Arc::new(data.clone()));
+            defs.families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, name);
+        }
+        if let Some(data) = BOLD.get_or_init(|| system_font("malgunbd.ttf")) {
+            defs.font_data
+                .insert("nsrp-ui:malgun-bold".to_owned(), Arc::new(data.clone()));
+        }
+    }
+    let mut bold = defs
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if defs.font_data.contains_key("nsrp-ui:malgun-bold") {
+        bold.insert(0, "nsrp-ui:malgun-bold".to_owned());
+    }
+    defs.families.insert(bold_family(), bold);
+    ctx.set_fonts(defs);
     ctx.add_font_provider(Arc::new(LazyFonts::default()));
+    ctx.data_mut(|data| data.insert_temp(installed, true));
 }
 
 #[cfg(all(test, windows))]
