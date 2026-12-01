@@ -1,9 +1,7 @@
 use crate::{
     formats::{
-        nca::{NCA_NCZ_HEADER_SIZE, NCA_XTS_HEADER_SIZE, make_ncz_plan_from_reader},
-        ncz_stream::{
-            PreparedNczRegion, restore_prepared_ncz_region, write_nca_region_to_ncz_unhashed,
-        },
+        nca::{NCA_NCZ_HEADER_SIZE, NCA_XTS_HEADER_SIZE, NczPlan, make_ncz_plan_from_reader},
+        ncz_stream::{restore_prepared_ncz_region, write_nca_region_to_ncz_unhashed},
         pfs0::{Pfs0Index, build_from_minimum_streams, build_from_sized_streams},
     },
     keys::KeySet,
@@ -11,12 +9,13 @@ use crate::{
         cnmt::{discover_game_metadata, extract_and_parse_cnmts},
         container::list_entries,
         ncz_integrity::{
-            ExpectedNcas, NczVerification, discover_expected_ncas, prepare_verified_ncz_region,
-            verify_decoded_ncz,
+            ExpectedNcas, NczPreflightCache, NczVerification, discover_expected_ncas,
+            prepare_verified_ncz_region, verify_decoded_ncz,
         },
     },
 };
 use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
 use std::{
     fs::{self, File},
     io::{BufReader, Read, Seek, SeekFrom, Write},
@@ -74,7 +73,7 @@ pub fn compress_nsp(
     let input_size = stamp.length;
     let mut source = BufReader::with_capacity(2 * 1024 * 1024, file);
     let index = Pfs0Index::parse_reader(&mut source, 0, input_size)?;
-    let ticket_count = keys.add_ticket_keys_from_nsp(input)?;
+    let ticket_count = keys.add_ticket_keys_from_index(&mut source, &index, Some(cancel))?;
     if ticket_count > 0 {
         log(format!("티켓 {ticket_count}개에서 title key를 읽었습니다"));
     }
@@ -93,11 +92,13 @@ pub fn compress_nsp(
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
-        let lower = entry.name.to_ascii_lowercase();
-        let abs = index.data_start + entry.offset;
+        let abs = index
+            .data_start
+            .checked_add(entry.offset)
+            .context("NCA offset overflow")?;
         let mut plan = None;
         let mut name = entry.name.clone();
-        if lower.ends_with(".nca") {
+        if crate::formats::name::ends_with_ascii_case(&entry.name, ".nca") {
             stats.nca_count += 1;
             if entry.size < NCA_XTS_HEADER_SIZE as u64 {
                 bail!("NCA 엔트리가 너무 짧습니다: {}", entry.name);
@@ -106,6 +107,7 @@ pub fn compress_nsp(
             let head = &mut head[..head_len];
             source.seek(SeekFrom::Start(abs))?;
             source.read_exact(head)?;
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
 
             if head.len() >= NCA_NCZ_HEADER_SIZE {
                 match make_ncz_plan_from_reader(&mut source, abs, entry.size, head, keys) {
@@ -141,17 +143,32 @@ pub fn compress_nsp(
                     .context("NSZ minimum payload overflow")
             })?;
     let mut done_bytes = 0u64;
-    let mut scratch = crate::memory_budget::try_zeroed::<u8>(2 * 1024 * 1024)?;
+    let mut small_batch = SmallNczBatch::default();
+    let largest_raw = index
+        .entries
+        .iter()
+        .zip(&plans)
+        .filter(|(_, plan)| plan.is_none())
+        .map(|(entry, _)| entry.size)
+        .max()
+        .unwrap_or(0);
+    let mut scratch =
+        crate::memory_budget::try_zeroed::<u8>(largest_raw.clamp(1, 2 * 1024 * 1024) as usize)?;
     build_from_minimum_streams(&names, minimum_payload, output, cancel, |i, out| {
         let entry = &index.entries[i];
         let abs = index.data_start + entry.offset;
-        if let Some(plan) = plans[i].as_ref() {
+        small_batch.prepare(i, &mut source, &index, &mut plans, options, cancel)?;
+        if let Some(encoded) = small_batch.take(i) {
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            out.write_all(&encoded)?;
+            log(format!("NCZ 압축: {}", entry.name));
+        } else if let Some(plan) = plans[i].take() {
             let base_done = done_bytes;
             write_nca_region_to_ncz_unhashed(
                 &mut source,
                 abs,
                 entry.size,
-                plan,
+                &plan,
                 out,
                 options.level.clamp(1, 22),
                 options.threads.max(1),
@@ -187,37 +204,158 @@ pub fn compress_nsp(
     Ok(stats)
 }
 
-/// Bound cached NCZ preflight metadata independently of package size.
-/// Oversized tables are validated and discarded, then reparsed on demand.
-/// Keep only the first 64 fitting entries and at most 2 MiB of metadata.
-fn nsz_preflight_budget(available: usize) -> usize {
-    (available / 128).min(2 * 1024 * 1024)
+const SMALL_NCZ_BODY: u64 = 1024 * 1024;
+const SMALL_NCZ_BATCH: usize = 4;
+
+/// Only group independent single-block members. Allow a few small raw
+/// entries between them without reordering any output or crossing large
+/// payloads. Keep stream and memory-constrained operations unchanged.
+fn small_ncz_group(
+    start: usize,
+    index: &Pfs0Index,
+    plans: &[Option<NczPlan>],
+    block_mode: bool,
+    threads: usize,
+    available: usize,
+) -> Vec<usize> {
+    let small = |i: usize| {
+        plans.get(i).is_some_and(Option::is_some)
+            && index.entries[i].size > NCA_NCZ_HEADER_SIZE as u64
+            && index.entries[i].size - NCA_NCZ_HEADER_SIZE as u64 <= SMALL_NCZ_BODY
+    };
+    if !block_mode || threads < 2 || available < 512 * 1024 * 1024 || !small(start) {
+        return Vec::new();
+    }
+    let mut group = Vec::with_capacity(SMALL_NCZ_BATCH);
+    let mut raw = 0u64;
+    for (i, plan) in plans.iter().enumerate().skip(start).take(16) {
+        if small(i) {
+            group.push(i);
+            if group.len() == SMALL_NCZ_BATCH {
+                break;
+            }
+        } else if plan.is_some() {
+            break;
+        } else {
+            raw = raw.saturating_add(index.entries[i].size);
+            if raw > 2 * SMALL_NCZ_BODY {
+                break;
+            }
+        }
+    }
+    if group.len() < 3 {
+        group.clear();
+    }
+    group
 }
 
-struct NszPreflight {
-    records: std::collections::VecDeque<(usize, PreparedNczRegion)>,
-    remaining: usize,
+/// The reader and writer remain strictly serial. A bounded group owns
+/// at most four small source regions and four NCZ results; two workers
+/// encode independent members, never nested block pools. No large member
+/// or raw auxiliary file is staged here.
+#[derive(Default)]
+struct SmallNczBatch {
+    ready: std::collections::VecDeque<(usize, Vec<u8>)>,
 }
-impl NszPreflight {
-    fn new(available: usize) -> Self {
-        Self {
-            records: std::collections::VecDeque::new(),
-            remaining: nsz_preflight_budget(available),
-        }
-    }
-    fn retain(&mut self, index: usize, prepared: PreparedNczRegion) {
-        let cost = prepared.metadata_bytes();
-        if self.records.len() < 64 && cost <= self.remaining {
-            self.remaining -= cost;
-            self.records.push_back((index, prepared));
-        }
-    }
-    fn take(&mut self, index: usize) -> Option<PreparedNczRegion> {
-        if self.records.front().is_some_and(|record| record.0 == index) {
-            self.records.pop_front().map(|record| record.1)
+
+impl SmallNczBatch {
+    fn take(&mut self, index: usize) -> Option<Vec<u8>> {
+        if self.ready.front().is_some_and(|item| item.0 == index) {
+            self.ready.pop_front().map(|item| item.1)
         } else {
             None
         }
+    }
+
+    fn prepare<R: Read + Seek>(
+        &mut self,
+        start: usize,
+        source: &mut R,
+        index: &Pfs0Index,
+        plans: &mut [Option<NczPlan>],
+        options: &CompressOptions,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        if !self.ready.is_empty()
+            || !options.block_mode
+            || options.threads < 2
+            || plans[start].is_none()
+            || index.entries[start].size > SMALL_NCZ_BODY + NCA_NCZ_HEADER_SIZE as u64
+        {
+            return Ok(());
+        }
+        let group = small_ncz_group(
+            start,
+            index,
+            plans,
+            options.block_mode,
+            options.threads,
+            usize::MAX,
+        );
+        if group.is_empty() || crate::memory_budget::available_memory_bytes() < 512 * 1024 * 1024 {
+            return Ok(());
+        }
+        static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+        let Some(pool) = POOL
+            .get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(2).build().ok())
+            .as_ref()
+        else {
+            return Ok(());
+        };
+        let mut tasks = Vec::with_capacity(group.len());
+        for i in group {
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            let entry = &index.entries[i];
+            let mut bytes = crate::memory_budget::try_zeroed::<u8>(usize::try_from(entry.size)?)?;
+            let offset = index
+                .data_start
+                .checked_add(entry.offset)
+                .context("NCZ offset overflow")?;
+            source.seek(SeekFrom::Start(offset))?;
+            source.read_exact(&mut bytes)?;
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            let plan = plans[i].take().context("Small NCZ plan unavailable")?;
+            tasks.push((i, bytes, plan));
+        }
+        let encoded: Result<Vec<_>> = pool.install(|| {
+            tasks
+                .into_par_iter()
+                .map(|(i, bytes, plan)| {
+                    let size = bytes.len();
+                    let capacity = size
+                        .checked_add(16 + 28)
+                        .and_then(|n| n.checked_add(plan.sections.len().checked_mul(64)?))
+                        .context("Small NCZ result size overflow")?;
+                    let mut output = Vec::new();
+                    output
+                        .try_reserve_exact(capacity)
+                        .context("Small NCZ result allocation failed")?;
+                    let mut output = std::io::Cursor::new(output);
+                    write_nca_region_to_ncz_unhashed(
+                        &mut std::io::Cursor::new(bytes),
+                        0,
+                        size as u64,
+                        &plan,
+                        &mut output,
+                        options.level.clamp(1, 22),
+                        1,
+                        true,
+                        options.long_mode,
+                        cancel,
+                        |_, _| {},
+                    )?;
+                    let output = output.into_inner();
+                    anyhow::ensure!(
+                        output.len() <= capacity,
+                        "Small NCZ result exceeded its bound"
+                    );
+                    Ok((i, output))
+                })
+                .collect()
+        });
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        self.ready = encoded?.into();
+        Ok(())
     }
 }
 
@@ -283,7 +421,7 @@ pub(crate) fn decompress_nsz_verified(
     } else {
         0
     };
-    let mut preflight = NszPreflight::new(cache_headroom);
+    let mut preflight = NczPreflightCache::new(cache_headroom);
     let mut largest_raw = 0u64;
     for (i, (entry, name)) in index.entries.iter().zip(&names).enumerate() {
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
@@ -376,7 +514,7 @@ pub(crate) fn decompress_nsz_verified(
     Ok(())
 }
 
-fn copy_plain_region<R: Read + Seek, W: Write>(
+pub(crate) fn copy_plain_region<R: Read + Seek, W: Write>(
     source: &mut R,
     offset: u64,
     mut remaining: u64,
@@ -750,6 +888,7 @@ mod tests {
 
     #[test]
     fn stage6390_preflight_cache_is_bounded_ordered_and_consumed_once() -> Result<()> {
+        use crate::ops::ncz_integrity::nsz_preflight_budget;
         let temp = tempfile::tempdir()?;
         let f = crate::ops::cnmt::compressed_tests::fixture(temp.path(), true)?;
         let entry = list_entries(&f.nsz, true)?
@@ -763,16 +902,16 @@ mod tests {
         assert_eq!(nsz_preflight_budget(0), 0);
         assert_eq!(nsz_preflight_budget(128 * 1024 * 1024), 1024 * 1024);
         assert_eq!(nsz_preflight_budget(usize::MAX), 2 * 1024 * 1024);
-        let mut cache = NszPreflight::new(0);
+        let mut cache = NczPreflightCache::new(0);
         cache.retain(0, prepare()?);
         assert!(cache.take(0).is_none());
-        let mut cache = NszPreflight::new(usize::MAX);
+        let mut cache = NczPreflightCache::new(usize::MAX);
         let prepared = prepare()?;
         let cost = prepared.metadata_bytes();
         let size = prepared.size();
         cache.retain(1, prepared);
         cache.retain(3, prepare()?);
-        assert_eq!(cache.remaining, 2 * 1024 * 1024 - cost * 2);
+        assert_eq!(cache.remaining(), 2 * 1024 * 1024 - cost * 2);
         assert!(cache.take(0).is_none());
         assert_eq!(cache.take(1).context("cached entry")?.size(), size);
         assert!(cache.take(1).is_none());
@@ -781,15 +920,148 @@ mod tests {
         for i in 4..100 {
             cache.retain(i, prepare()?);
         }
-        assert!(cache.records.len() <= 64);
-        assert!(
-            cache
-                .records
-                .iter()
-                .map(|(_, p)| p.metadata_bytes())
-                .sum::<usize>()
-                <= 2 * 1024 * 1024
+        assert!(cache.count() <= 64);
+        assert!(cache.retained_bytes() <= 2 * 1024 * 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn stage6510_small_ncz_batches_preserve_serial_bytes_order_and_cancel() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut keys = synthetic_keys();
+        let raw = temp.path().join("program.nca");
+        let original = synthetic_nca(&raw, &keys)?;
+        let auxiliary = temp.path().join("auxiliary");
+        fs::write(&auxiliary, b"unchanged auxiliary")?;
+        let mut files = Vec::new();
+        for i in 0..9 {
+            files.push((format!("program{i}.nca"), raw.clone()));
+            if i % 2 == 0 {
+                files.push((format!("aux{i}.xml"), auxiliary.clone()));
+            }
+        }
+        let input = temp.path().join("source.nsp");
+        build_from_paths(&files, &input)?;
+        let source_before = fs::read(&input)?;
+        let cancel = AtomicBool::new(false);
+        for (level, long_mode) in [(3, false), (18, false), (22, true)] {
+            let mut options = CompressOptions {
+                level,
+                threads: 1,
+                block_mode: true,
+                long_mode,
+            };
+            let serial = temp.path().join("serial.nsz");
+            let parallel = temp.path().join("parallel.nsz");
+            compress_nsp(
+                &input,
+                &serial,
+                &mut keys,
+                &options,
+                &cancel,
+                &mut |_| {},
+                &mut |_| {},
+            )?;
+            options.threads = 4;
+            compress_nsp(
+                &input,
+                &parallel,
+                &mut keys,
+                &options,
+                &cancel,
+                &mut |_| {},
+                &mut |_| {},
+            )?;
+            assert_eq!(fs::read(serial)?, fs::read(&parallel)?);
+            let restored = temp.path().join("restored.nsp");
+            decompress_nsz(&parallel, &restored, &cancel, &mut |_| {}, &mut |_| {})?;
+            let index = Pfs0Index::parse(&restored)?;
+            assert_eq!(
+                index
+                    .entries
+                    .iter()
+                    .map(|entry| entry.name.as_str())
+                    .collect::<Vec<_>>(),
+                files
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+            );
+            for entry in &index.entries {
+                if entry.name.ends_with(".nca") {
+                    assert_eq!(index.read_entry(&restored, entry)?, original);
+                } else {
+                    assert_eq!(index.read_entry(&restored, entry)?, b"unchanged auxiliary");
+                }
+            }
+        }
+        let previous = temp.path().join("previous.nsz");
+        fs::write(&previous, b"previous verified package")?;
+        let result = compress_nsp(
+            &input,
+            &previous,
+            &mut keys,
+            &CompressOptions {
+                level: 18,
+                threads: 4,
+                block_mode: true,
+                long_mode: false,
+            },
+            &cancel,
+            &mut |p| {
+                if p > 0.0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            &mut |_| {},
         );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&previous)?, b"previous verified package");
+        assert_eq!(fs::read(input)?, source_before);
+        Ok(())
+    }
+
+    #[test]
+    fn stage6511_small_ncz_group_bounds_and_raw_gaps() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let keys = synthetic_keys();
+        let path = temp.path().join("fixture.nca");
+        let bytes = synthetic_nca(&path, &keys)?;
+        let mut reader = std::io::Cursor::new(&bytes);
+        let plan = make_ncz_plan_from_reader(
+            &mut reader,
+            0,
+            bytes.len() as u64,
+            &bytes[..NCA_NCZ_HEADER_SIZE],
+            &keys,
+        )?;
+        let entries = (0..10)
+            .map(|i| crate::formats::pfs0::Pfs0Entry {
+                name: format!("member{i}"),
+                offset: 0,
+                size: bytes.len() as u64,
+            })
+            .collect();
+        let mut index = Pfs0Index {
+            data_start: 0,
+            entries,
+        };
+        let mut plans = vec![Some(plan.clone()); 10];
+        plans[1] = None;
+        plans[3] = None;
+        let headroom = 512 * 1024 * 1024;
+        assert_eq!(
+            small_ncz_group(0, &index, &plans, true, 4, headroom),
+            [0, 2, 4, 5]
+        );
+        assert!(small_ncz_group(0, &index, &plans, true, 1, headroom).is_empty());
+        assert!(small_ncz_group(0, &index, &plans, false, 4, headroom).is_empty());
+        assert!(small_ncz_group(0, &index, &plans, true, 4, headroom - 1).is_empty());
+        index.entries[3].size = 3 * SMALL_NCZ_BODY;
+        assert!(small_ncz_group(0, &index, &plans, true, 4, headroom).is_empty());
+        index.entries[3].size = 0;
+        index.entries[4].size = 2 * SMALL_NCZ_BODY;
+        assert!(small_ncz_group(0, &index, &plans, true, 4, headroom).is_empty());
         Ok(())
     }
 

@@ -183,6 +183,62 @@ pub(crate) fn copy_raw_member_verified<R: Read + Seek>(
     anyhow::bail!("Raw NCA SHA256 does not match CNMT")
 }
 
+/// Bound cached NCZ preflight metadata independently of package size.
+/// Oversized tables are validated and discarded, then reparsed on demand.
+/// Keep only the first 64 fitting entries and at most 2 MiB of metadata.
+pub(crate) fn nsz_preflight_budget(available: usize) -> usize {
+    (available / 128).min(2 * 1024 * 1024)
+}
+
+pub(crate) struct NczPreflightCache {
+    records: std::collections::VecDeque<(usize, crate::formats::ncz_stream::PreparedNczRegion)>,
+    remaining: usize,
+}
+impl NczPreflightCache {
+    pub(crate) fn new(available: usize) -> Self {
+        Self {
+            records: std::collections::VecDeque::new(),
+            remaining: nsz_preflight_budget(available),
+        }
+    }
+    pub(crate) fn retain(
+        &mut self,
+        index: usize,
+        prepared: crate::formats::ncz_stream::PreparedNczRegion,
+    ) {
+        let cost = prepared.metadata_bytes();
+        if self.records.len() < 64 && cost <= self.remaining {
+            self.remaining -= cost;
+            self.records.push_back((index, prepared));
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.records.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.records.iter().map(|(_, p)| p.metadata_bytes()).sum()
+    }
+
+    pub(crate) fn take(
+        &mut self,
+        index: usize,
+    ) -> Option<crate::formats::ncz_stream::PreparedNczRegion> {
+        if self.records.front().is_some_and(|record| record.0 == index) {
+            self.records.pop_front().map(|record| record.1)
+        } else {
+            None
+        }
+    }
+}
+
 /// Validate a decoded member's full length without allocating its payload.
 pub(crate) fn planned_decoded_size<R: Read + Seek>(
     reader: &mut R,

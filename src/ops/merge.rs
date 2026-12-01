@@ -835,21 +835,33 @@ fn write_merge_raw_member(
     keys: &KeySet,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let mut input = BufReader::with_capacity(1024 * 1024, File::open(&source.path)?);
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let mut input = crate::atomic_file::open_stable_input(&source.path)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&input)?;
+    ensure!(
+        source
+            .offset
+            .checked_add(source.decoded_len)
+            .is_some_and(|end| end <= stamp.length),
+        "Merge source region outside package"
+    );
     input.seek(SeekFrom::Start(source.offset))?;
     let mut hasher = source.authenticated.as_ref().map(|_| Sha256::new());
     let mut remaining = source.decoded_len;
-    let mut scratch = vec![0u8; 1024 * 1024];
+    let mut scratch =
+        crate::memory_budget::try_zeroed::<u8>(remaining.clamp(1, 1024 * 1024) as usize)?;
     while remaining != 0 {
         ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
         let take = remaining.min(scratch.len() as u64) as usize;
         input.read_exact(&mut scratch[..take])?;
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         out.write_all(&scratch[..take])?;
         if let Some(digest) = hasher.as_mut() {
             digest.update(&scratch[..take]);
         }
         remaining -= take as u64;
     }
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     if let (Some(hasher), Some(expected)) = (hasher, source.authenticated.as_ref()) {
         let direct_hash_matches = hasher.finalize().as_slice() == expected.sha256;
         ensure!(
@@ -867,6 +879,8 @@ fn write_merge_raw_member(
             source.name
         );
     }
+    crate::atomic_file::check_stable_input(&source.path, &input, &stamp)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     Ok(())
 }
 
@@ -902,8 +916,19 @@ fn write_direct_merged_xci(
                 let member = &members[index];
                 if member.ncz {
                     let start = out.stream_position()?;
-                    let mut input =
-                        BufReader::with_capacity(1024 * 1024, File::open(&member.path)?);
+                    let file = crate::atomic_file::open_stable_input(&member.path)?;
+                    let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+                    ensure!(
+                        member
+                            .offset
+                            .checked_add(member.encoded_len)
+                            .is_some_and(|end| end <= stamp.length),
+                        "Merge NCZ region outside package"
+                    );
+                    let mut input = BufReader::with_capacity(
+                        member.encoded_len.clamp(1, 1024 * 1024) as usize,
+                        file,
+                    );
                     let decoded = decompress_ncz_region_to_nca(
                         &mut input,
                         member.offset,
@@ -937,6 +962,8 @@ fn write_direct_merged_xci(
                             format!("Merge NCZ verification failed: {}", member.name)
                         })?;
                     }
+                    crate::atomic_file::check_stable_input(&member.path, input.get_ref(), &stamp)?;
+                    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
                 } else {
                     write_merge_raw_member(member, out, keys, cancel)?;
                 }
@@ -1252,21 +1279,52 @@ fn materialize_raw(
     output: &Path,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let mut source = BufReader::with_capacity(8 * 1024 * 1024, File::open(input)?);
-    source.seek(SeekFrom::Start(entry.offset))?;
-    let mut out = BufWriter::with_capacity(8 * 1024 * 1024, File::create(output)?);
-    let mut remaining = entry.size;
-    let mut buf = vec![0u8; 8 * 1024 * 1024];
-    while remaining > 0 {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("작업이 중단되었습니다");
-        }
-        let take = remaining.min(buf.len() as u64) as usize;
-        source.read_exact(&mut buf[..take])?;
-        out.write_all(&buf[..take])?;
-        remaining -= take as u64;
-    }
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    ensure!(
+        !crate::atomic_file::same_file(input, output)?,
+        "Merge output aliases source"
+    );
+    let mut source = crate::atomic_file::open_stable_input(input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&source)?;
+    ensure!(
+        entry
+            .offset
+            .checked_add(entry.size)
+            .is_some_and(|end| end <= stamp.length),
+        "Merge source region outside package"
+    );
+    // A staging file may contain an encoded NCZ, not just a raw NCA.
+    // Copy the exact region without transforming it.
+    let parent = output.parent().context("Merge output directory missing")?;
+    let stage = tempfile::Builder::new()
+        .prefix("nsrp_merge_raw_")
+        .suffix(".partial")
+        .tempfile_in(parent)?;
+    let mut out = BufWriter::with_capacity(
+        entry.size.clamp(1, 2 * 1024 * 1024) as usize,
+        stage.reopen()?,
+    );
+    let mut scratch =
+        crate::memory_budget::try_zeroed::<u8>(entry.size.clamp(1, 2 * 1024 * 1024) as usize)?;
+    crate::ops::compress::copy_plain_region(
+        &mut source,
+        entry.offset,
+        entry.size,
+        &mut out,
+        &mut scratch,
+        cancel,
+    )?;
     out.flush()?;
+    drop(out);
+    ensure!(
+        stage.as_file().metadata()?.len() == entry.size,
+        "Merge staging size mismatch"
+    );
+    crate::atomic_file::check_stable_input(input, &source, &stamp)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    // This is a private workspace intermediate; final output durability
+    // remains enforced by the package publisher.
+    stage.persist(output).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -1287,6 +1345,36 @@ mod tests {
     use crate::ops::cnmt::CnmtContent;
     use crate::ops::cnmt::compressed_tests::fixture as encrypted_cnmt_fixture;
     use std::collections::HashMap;
+
+    #[test]
+    fn stage7500_merge_raw_staging_is_exact_and_preserves_previous_on_failure() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("encoded.nsz");
+        let data: Vec<u8> = (0..131072).map(|i| (i % 251) as u8).collect();
+        fs::write(&source, &data)?;
+        let output = temp.path().join("content.ncz");
+        let cancel = AtomicBool::new(false);
+        let mut entry = ContainerEntry {
+            name: "content.ncz".into(),
+            offset: 8192,
+            size: 32768,
+        };
+        materialize_raw(&source, &entry, &output, &cancel)?;
+        assert_eq!(fs::read(&output)?, data[8192..40960]);
+        let previous = fs::read(&output)?;
+        entry.size = u64::MAX;
+        assert!(materialize_raw(&source, &entry, &output, &cancel).is_err());
+        assert_eq!(fs::read(&output)?, previous);
+        entry.size = 32768;
+        cancel.store(true, Ordering::Relaxed);
+        assert!(materialize_raw(&source, &entry, &output, &cancel).is_err());
+        assert_eq!(fs::read(&output)?, previous);
+        cancel.store(false, Ordering::Relaxed);
+        assert!(materialize_raw(&source, &entry, &source, &cancel).is_err());
+        assert_eq!(fs::read(&source)?, data);
+        assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+        Ok(())
+    }
 
     #[test]
     fn stage72_output_format_and_compression_extension_matrix() {

@@ -1,13 +1,16 @@
 use crate::{
     atomic_file::publish_generated_file,
-    formats::{ncz_stream::decompress_ncz_region_to_nca, pfs0::build_from_sized_streams},
+    formats::{ncz_stream::restore_prepared_ncz_region, pfs0::build_from_sized_streams},
     keys::KeySet,
     ops::{
         cnmt::discover_game_metadata,
-        compress::{CompressOptions, compress_nsp, decompress_nsz_repaired},
+        compress::{CompressOptions, compress_nsp, copy_plain_region, decompress_nsz_repaired},
         container::list_entries,
         native_xci::XciSource,
-        ncz_integrity::{ExpectedNcas, expected_ncas, planned_decoded_size, verify_decoded_ncz},
+        ncz_integrity::{
+            ExpectedNcas, NczPreflightCache, expected_ncas, prepare_verified_ncz_region,
+            verify_decoded_ncz,
+        },
         nsz_xci::try_native_nsz_to_xci,
         nsz_xci_stream::try_streamed_nsz_to_xci,
         xci_output::{
@@ -19,7 +22,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use std::{
     fs,
-    io::{BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufReader, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -400,30 +403,54 @@ pub fn container_to_nsp(
     let keys = KeySet::load(prod_keys, None).ok();
     let mut source = BufReader::with_capacity(2 * 1024 * 1024, file);
     let mut planned = Vec::with_capacity(names.len());
-    for (name, index) in &ordered {
+    let ncz_count = ordered
+        .iter()
+        .filter(|(_, i)| crate::formats::name::ends_with_ascii_case(&selected[*i].name, ".ncz"))
+        .count();
+    let headroom = if ncz_count >= 2 {
+        crate::memory_budget::available_memory_bytes()
+    } else {
+        0
+    };
+    let mut cache = NczPreflightCache::new(headroom);
+    let mut largest_raw = 0u64;
+    for (i, (name, index)) in ordered.iter().enumerate() {
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         let entry = &selected[*index];
-        planned.push(planned_decoded_size(
-            &mut source,
-            entry.offset,
-            entry.size,
-            entry.name.to_ascii_lowercase().ends_with(".ncz"),
-            expected.get(&name.to_ascii_lowercase()),
-            cancel,
-        )?);
+        if crate::formats::name::ends_with_ascii_case(&entry.name, ".ncz") {
+            let prepared = prepare_verified_ncz_region(
+                &mut source,
+                entry.offset,
+                entry.size,
+                expected.get(&name.to_ascii_lowercase()),
+                cancel,
+            )?;
+            planned.push(prepared.size());
+            cache.retain(i, prepared);
+        } else {
+            planned.push(entry.size);
+            largest_raw = largest_raw.max(entry.size);
+        }
     }
-    let mut scratch = vec![0u8; 2 * 1024 * 1024];
+    let mut scratch =
+        crate::memory_budget::try_zeroed::<u8>(largest_raw.clamp(1, 2 * 1024 * 1024) as usize)?;
     build_from_sized_streams(&names, &planned, output, cancel, |i, out| {
         let entry = &selected[ordered[i].1];
         if entry.name.to_ascii_lowercase().ends_with(".ncz") {
             let base = done;
             let start = out.stream_position()?;
-            let decoded = decompress_ncz_region_to_nca(
-                &mut source,
-                entry.offset,
-                entry.size,
-                out,
-                cancel,
-                |cur, inner| {
+            let prepared = match cache.take(i) {
+                Some(prepared) => prepared,
+                None => prepare_verified_ncz_region(
+                    &mut source,
+                    entry.offset,
+                    entry.size,
+                    expected.get(&names[i].to_ascii_lowercase()),
+                    cancel,
+                )?,
+            };
+            let decoded =
+                restore_prepared_ncz_region(&mut source, prepared, out, cancel, |cur, inner| {
                     let frac = if inner == 0 {
                         1.0
                     } else {
@@ -432,8 +459,7 @@ pub fn container_to_nsp(
                     progress(
                         (base as f32 + entry.size as f32 * frac.min(1.0)) / total as f32 * 0.90,
                     );
-                },
-            )?;
+                })?;
             if let Some(record) = expected.get(&names[i].to_ascii_lowercase()) {
                 out.flush()?;
                 let result = verify_decoded_ncz(
@@ -455,17 +481,14 @@ pub fn container_to_nsp(
                 ));
             }
         } else {
-            source.seek(SeekFrom::Start(entry.offset))?;
-            let mut remaining = entry.size;
-            while remaining > 0 {
-                if cancel.load(Ordering::Relaxed) {
-                    bail!("작업이 중단되었습니다");
-                }
-                let count = remaining.min(scratch.len() as u64) as usize;
-                source.read_exact(&mut scratch[..count])?;
-                out.write_all(&scratch[..count])?;
-                remaining -= count as u64;
-            }
+            copy_plain_region(
+                &mut source,
+                entry.offset,
+                entry.size,
+                out,
+                &mut scratch,
+                cancel,
+            )?;
         }
         done += entry.size;
         progress(done as f32 / total as f32 * 0.90);
@@ -544,7 +567,10 @@ mod tests {
         formats::hfs0::{self, Hfs0Index},
         keys::KeySet,
     };
-    use std::fs::File;
+    use std::{
+        fs::File,
+        io::{Read, SeekFrom},
+    };
 
     #[test]
     #[ignore = "Requires local authorized ticketless NSZ and dedicated empty QA output folder"]

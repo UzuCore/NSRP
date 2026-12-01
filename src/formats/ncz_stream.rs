@@ -1334,6 +1334,18 @@ fn stream_memory_plan(
                 .saturating_sub(if tight { 4 } else { 3 })
                 .clamp(16, 21),
         );
+    } else if long_mode
+        && level == 22
+        && (1024 * MIB..3 * 1024 * MIB).contains(&available)
+        && body_total >= 64 * MIB as u64
+    {
+        // Retain the existing history window and level, but limit the
+        // largest serial LDM search tables under moderate headroom.
+        // This reduces context allocation at a small, data-dependent
+        // compression-ratio cost. Ample-memory and other levels retain
+        // the original settings.
+        plan.table_log = Some(24);
+        plan.ldm_log = Some(21);
     }
     plan
 }
@@ -1488,6 +1500,63 @@ fn write_block_sizes<W: Write>(out: &mut W, sizes: &[u32], cancel: &AtomicBool) 
     Ok(())
 }
 
+/// A single-block NCA needs neither a worker thread nor a channel or
+/// backpatch. Preserve the identical NCZBLOCK v2 header and bulk Zstd
+/// parameters; store plaintext if the compressed frame is not smaller.
+#[allow(clippy::too_many_arguments)]
+fn write_single_block_body<R, W, F>(
+    reader: &mut R,
+    nca_base: u64,
+    body_total: u64,
+    plan: &NczPlan,
+    out: &mut W,
+    level: i32,
+    long_mode: bool,
+    cancel: &AtomicBool,
+    progress: &mut F,
+    calculate_plaintext_digest: bool,
+) -> Result<Option<[u8; 32]>>
+where
+    R: Read + Seek,
+    W: Write,
+    F: FnMut(u64, u64),
+{
+    ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
+    let size = usize::try_from(body_total)?;
+    ensure!((1..=MIB).contains(&size), "Invalid single-block NCZ body");
+    let mut plain = try_zeroed::<u8>(size)?;
+    reader.seek(SeekFrom::Start(nca_base + NCZ_HEADER_SIZE as u64))?;
+    reader.read_exact(&mut plain)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
+    decrypt_chunk_in_place(&mut plain, NCZ_HEADER_SIZE as u64, &plan.crypto_spans)?;
+    let digest = calculate_plaintext_digest.then(|| Sha256::digest(&plain).into());
+    let mut compressor = zstd::bulk::Compressor::new(level)?;
+    if long_mode {
+        compressor.long_distance_matching(true)?;
+        compressor.window_log(27)?;
+    }
+    let mut encoded = Vec::new();
+    encoded
+        .try_reserve_exact(zstd::zstd_safe::compress_bound(size))
+        .context("NCZ encoded buffer allocation failed")?;
+    compressor.compress_to_buffer(&plain, &mut encoded)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
+    let data = if encoded.len() < plain.len() {
+        &encoded[..]
+    } else {
+        &plain[..]
+    };
+    out.write_all(BLOCK_MAGIC)?;
+    out.write_all(&[2, 2, 0, 20])?;
+    out.write_i32::<LittleEndian>(1)?;
+    out.write_i64::<LittleEndian>(body_total as i64)?;
+    out.write_u32::<LittleEndian>(u32::try_from(data.len())?)?;
+    out.write_all(data)?;
+    progress(body_total, body_total);
+    ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
+    Ok(digest)
+}
+
 fn write_block_body<R, W, F>(
     reader: &mut R,
     nca_base: u64,
@@ -1514,6 +1583,20 @@ where
         "NCZBLOCK invalid block count"
     );
     let block_count = usize::try_from(block_count)?;
+    if block_count == 1 {
+        return write_single_block_body(
+            reader,
+            nca_base,
+            body_total,
+            plan,
+            out,
+            level,
+            long_mode,
+            cancel,
+            progress,
+            calculate_plaintext_digest,
+        );
+    }
     out.write_all(BLOCK_MAGIC)?;
     let header_pos = out.stream_position()?;
     write_zero_placeholder(out, 16 + block_count * 4, cancel)?;
@@ -1993,6 +2076,32 @@ mod stage14_tests {
         assert_ne!(before, wanted);
         assert_eq!(snapshot(&mut stage)?, wanted);
         Ok(())
+    }
+
+    #[test]
+    fn stage6480_moderate_headroom_level22_long_keeps_window() {
+        let size = 512 * MIB as u64;
+        for available in [1024 * MIB, 2048 * MIB, 3 * 1024 * MIB - 1] {
+            assert_eq!(
+                stream_memory_plan(22, true, size, available),
+                StreamMemoryPlan {
+                    window_log: stream_window_log(22, true, size, available),
+                    table_log: Some(24),
+                    ldm_log: Some(21),
+                }
+            );
+        }
+        for (level, long, body, available) in [
+            (21, true, size, 2048 * MIB),
+            (22, false, size, 2048 * MIB),
+            (22, true, 64 * MIB as u64 - 1, 2048 * MIB),
+            (22, true, size, 3 * 1024 * MIB),
+        ] {
+            assert_eq!(
+                stream_memory_plan(level, long, body, available).table_log,
+                None
+            );
+        }
     }
 
     #[test]

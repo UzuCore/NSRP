@@ -1,8 +1,11 @@
-use crate::disk_space::ensure_disk_space;
+use crate::{
+    atomic_file::{SourceStamp, check_stable_input, open_stable_input},
+    disk_space::ensure_disk_space,
+};
 use anyhow::{Context, Result, bail, ensure};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -26,25 +29,21 @@ pub enum Pfs0Source {
 }
 
 impl Pfs0Source {
-    fn size(&self) -> Result<u64> {
+    fn path(&self) -> &Path {
         match self {
-            Self::File(path) => Ok(fs::metadata(path)
-                .with_context(|| format!("입력 파일 없음: {}", path.display()))?
-                .len()),
-            Self::Region {
-                container,
-                offset,
-                size,
-            } => {
-                let len = fs::metadata(container)
-                    .with_context(|| format!("입력 컨테이너 없음: {}", container.display()))?
-                    .len();
+            Self::File(path) => path,
+            Self::Region { container, .. } => container,
+        }
+    }
+
+    fn size_from_source(&self, len: u64) -> Result<u64> {
+        match self {
+            Self::File(_) => Ok(len),
+            Self::Region { offset, size, .. } => {
                 let end = offset
                     .checked_add(*size)
-                    .context("PFS0 입력 범위 오버플로")?;
-                if end > len {
-                    bail!("PFS0 원본 영역이 컨테이너 범위를 벗어납니다");
-                }
+                    .context("PFS0 input range overflow")?;
+                ensure!(end <= len, "PFS0 input range exceeds source length");
                 Ok(*size)
             }
         }
@@ -443,6 +442,10 @@ pub fn build_from_sources(
     let mut strings = Vec::new();
     let mut sizes = Vec::with_capacity(entries.len());
     let mut seen = HashSet::new();
+    // Capture one identity per distinct source. Repeated regions reuse
+    // the same preflight stamp instead of querying metadata for every NCA.
+    // Do not keep thousands of source handles open.
+    let mut stamps = HashMap::<&Path, SourceStamp>::new();
     for (name, source) in entries {
         ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
         validate_name(name)?;
@@ -461,19 +464,19 @@ pub fn build_from_sources(
         string_offsets.push(u32::try_from(strings.len())?);
         strings.extend_from_slice(name.as_bytes());
         strings.push(0);
-        let source_path = match source {
-            Pfs0Source::File(path) => path,
-            Pfs0Source::Region { container, .. } => container,
+        let source_path = source.path();
+        let stamp = match stamps.entry(source_path) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                ensure!(
+                    !crate::atomic_file::same_file(source_path, out_path)?,
+                    "PFS0 output aliases input"
+                );
+                let file = open_stable_input(source_path)?;
+                entry.insert(SourceStamp::capture(&file)?)
+            }
         };
-        ensure!(
-            !crate::atomic_file::same_file(source_path, out_path)?,
-            "PFS0 output aliases input"
-        );
-        ensure!(
-            fs::metadata(source_path)?.is_file(),
-            "PFS0 input is not a regular file"
-        );
-        sizes.push(source.size()?);
+        sizes.push(source.size_from_source(stamp.length)?);
     }
     let full_header = 16usize + entries.len() * 24 + strings.len();
     let aligned_header = (full_header + 1 + 0x1f) & !0x1f;
@@ -514,39 +517,52 @@ pub fn build_from_sources(
                 .context("PFS0 데이터 크기 오버플로")?;
         }
         out.write_all(&strings)?;
-        let mut buf = vec![0u8; 2 * 1024 * 1024];
-        let mut current_region: Option<(PathBuf, BufReader<File>)> = None;
+        let largest = sizes.iter().copied().max().unwrap_or(0);
+        let mut buf =
+            crate::memory_budget::try_zeroed::<u8>(largest.clamp(1, 2 * 1024 * 1024) as usize)?;
+        let mut current_source: Option<(&Path, File, u64)> = None;
         for ((_, source), &size) in entries.iter().zip(&sizes) {
-            match source {
-                Pfs0Source::File(path) => {
-                    let mut src = BufReader::with_capacity(buf.len(), File::open(path)?);
-                    ensure!(
-                        src.get_ref().metadata()?.len() == size,
-                        "PFS0 input size changed before copy"
-                    );
-                    copy_bounded(&mut src, &mut out, size, &mut buf, cancel)?;
-                    ensure!(
-                        src.get_ref().metadata()?.len() == size,
-                        "PFS0 input size changed during copy"
-                    );
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            let path = source.path();
+            let offset = match source {
+                Pfs0Source::File(_) => 0,
+                Pfs0Source::Region { offset, .. } => *offset,
+            };
+            if current_source
+                .as_ref()
+                .is_none_or(|(old, _, _)| *old != path)
+            {
+                if let Some((old, file, _)) = current_source.take() {
+                    check_stable_input(old, &file, &stamps[old])?;
                 }
-                Pfs0Source::Region {
-                    container, offset, ..
-                } => {
-                    if current_region
-                        .as_ref()
-                        .is_none_or(|(path, _)| path != container)
-                    {
-                        current_region = Some((
-                            container.clone(),
-                            BufReader::with_capacity(buf.len(), File::open(container)?),
-                        ));
-                    }
-                    let (_, reader) = current_region.as_mut().expect("region file available");
-                    reader.seek(SeekFrom::Start(*offset))?;
-                    copy_bounded(reader, &mut out, size, &mut buf, cancel)?;
-                }
+                let file = open_stable_input(path)?;
+                ensure!(
+                    SourceStamp::capture(&file)? == stamps[path],
+                    "PFS0 input changed before copy"
+                );
+                current_source = Some((path, file, 0));
             }
+            let (_, file, position) = current_source.as_mut().context("PFS0 source unavailable")?;
+            if *position != offset {
+                file.seek(SeekFrom::Start(offset))?;
+            }
+            copy_bounded(file, &mut out, size, &mut buf, cancel)?;
+            *position = offset
+                .checked_add(size)
+                .context("PFS0 source position overflow")?;
+        }
+        if let Some((path, file, _)) = current_source.take() {
+            check_stable_input(path, &file, &stamps[path])?;
+        }
+        // All sources, including those whose handles have already been
+        // released, must still match the exact original preflight stamps.
+        for (path, stamp) in &stamps {
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            let file = open_stable_input(path)?;
+            ensure!(
+                SourceStamp::capture(&file)? == *stamp,
+                "PFS0 input changed during assembly"
+            );
         }
         out.flush()?;
         drop(out);
@@ -577,20 +593,25 @@ fn copy_bounded<R: Read, W: Write>(
     scratch: &mut [u8],
     cancel: &AtomicBool,
 ) -> Result<()> {
+    ensure!(!scratch.is_empty(), "Empty PFS0 copy buffer");
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     while remaining > 0 {
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
         let take = remaining.min(scratch.len() as u64) as usize;
         source.read_exact(&mut scratch[..take])?;
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         output.write_all(&scratch[..take])?;
         remaining -= take as u64;
     }
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     Ok(())
 }
 
 pub fn copy_n<R: Read, W: Write>(src: &mut R, dst: &mut W, mut remaining: u64) -> Result<()> {
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut buf =
+        crate::memory_budget::try_zeroed::<u8>(remaining.clamp(1, 4 * 1024 * 1024) as usize)?;
     while remaining > 0 {
         let take = usize::try_from(remaining.min(buf.len() as u64)).unwrap();
         let n = src.read(&mut buf[..take])?;
@@ -703,6 +724,78 @@ mod tests {
         assert!(result.is_err(), "cancellation during copy was ignored");
         assert_eq!(output.bytes, 2 * 1024 * 1024);
         assert_eq!(source.position(), 2 * 1024 * 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn stage7200_repeated_contiguous_and_reverse_regions_preserve_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source.bin");
+        let data: Vec<u8> = (0..131_072).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &data)?;
+        let region = |offset, size| Pfs0Source::Region {
+            container: path.clone(),
+            offset,
+            size,
+        };
+        let members = [
+            ("a".to_owned(), region(0, 17)),
+            ("b".to_owned(), region(17, 71)),
+            ("empty".to_owned(), region(88, 0)),
+            ("c".to_owned(), region(88, 65_536)),
+            ("d".to_owned(), region(11, 3)),
+            ("entire".to_owned(), Pfs0Source::File(path.clone())),
+        ];
+        let cancel = AtomicBool::new(false);
+        let output = dir.path().join("result.nsp");
+        build_from_sources(&members, &output, &cancel)?;
+        let index = Pfs0Index::parse(&output)?;
+        let expected = [
+            &data[..17],
+            &data[17..88],
+            &data[88..88],
+            &data[88..65624],
+            &data[11..14],
+            &data[..],
+        ];
+        for ((entry, (name, _)), bytes) in index.entries.iter().zip(members.iter()).zip(expected) {
+            assert_eq!(&entry.name, name);
+            assert_eq!(index.read_entry(&output, entry)?, bytes);
+        }
+        let previous = fs::read(&output)?;
+        assert!(
+            build_from_sources(&[("bad".into(), region(u64::MAX, 1))], &output, &cancel).is_err()
+        );
+        assert_eq!(fs::read(&output)?, previous);
+        assert_eq!(fs::read(&path)?, data);
+        Ok(())
+    }
+
+    #[test]
+    fn stage7201_copy_rejects_cancel_after_read_and_empty_scratch() -> Result<()> {
+        struct CancelReader<'a> {
+            data: io::Cursor<Vec<u8>>,
+            cancel: &'a AtomicBool,
+        }
+        impl Read for CancelReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.data.read(buf)?;
+                if n != 0 {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let mut reader = CancelReader {
+            data: io::Cursor::new(vec![7; 32]),
+            cancel: &cancel,
+        };
+        let mut output = b"previous".to_vec();
+        assert!(copy_bounded(&mut reader, &mut output, 32, &mut [], &cancel).is_err());
+        assert!(copy_bounded(&mut reader, &mut output, 32, &mut [0; 32], &cancel).is_err());
+        assert_eq!(output, b"previous");
+        assert!(copy_bounded(&mut reader, &mut output, 0, &mut [0; 1], &cancel).is_err());
         Ok(())
     }
 

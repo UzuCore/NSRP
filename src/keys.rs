@@ -3,7 +3,9 @@ use anyhow::{Context, Result};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
+    io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Debug, Clone, Default)]
@@ -49,15 +51,49 @@ impl KeySet {
     }
 
     pub fn add_ticket_keys_from_nsp(&mut self, path: &Path) -> Result<usize> {
-        let index = Pfs0Index::parse(path)?;
+        let file = crate::atomic_file::open_stable_input(path)?;
+        let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+        let mut reader = BufReader::new(file);
+        let index = Pfs0Index::parse_reader(&mut reader, 0, stamp.length)?;
+        let count = self.add_ticket_keys_from_index(&mut reader, &index, None)?;
+        crate::atomic_file::check_stable_input(path, reader.get_ref(), &stamp)?;
+        Ok(count)
+    }
+
+    /// Read tickets using the already validated package index and stable
+    /// handle. Only the fixed title-key prefix is needed by add_ticket_data;
+    /// do not reread the index or allocate a whole ticket for each entry.
+    pub(crate) fn add_ticket_keys_from_index<R: Read + Seek>(
+        &mut self,
+        reader: &mut R,
+        index: &Pfs0Index,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
         let mut count = 0usize;
+        let mut prefix = [0u8; 0x190];
         for entry in &index.entries {
-            if !entry.name.to_ascii_lowercase().ends_with(".tik") || entry.size > 1024 * 1024 {
+            anyhow::ensure!(
+                !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+                "operation cancelled"
+            );
+            if !crate::formats::name::ends_with_ascii_case(&entry.name, ".tik")
+                || entry.size > 1024 * 1024
+            {
                 continue;
             }
             count += 1;
-            let data = index.read_entry(path, entry)?;
-            self.add_ticket_data(&entry.name, &data);
+            let size = entry.size.min(prefix.len() as u64) as usize;
+            let offset = index
+                .data_start
+                .checked_add(entry.offset)
+                .context("Ticket offset overflow")?;
+            reader.seek(SeekFrom::Start(offset))?;
+            reader.read_exact(&mut prefix[..size])?;
+            anyhow::ensure!(
+                !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+                "operation cancelled"
+            );
+            self.add_ticket_data(&entry.name, &prefix[..size]);
         }
         Ok(count)
     }
@@ -276,6 +312,57 @@ mod tests {
             Some(&[0xA5; 16][..])
         );
         assert_eq!(merge_ticket_keys_from_nsp_file(&nsp, &database)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn stage6540_ticket_prefix_reader_preserves_counts_and_key_precedence() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ticket = temp.path().join("ticket");
+        let short = temp.path().join("short");
+        let over = temp.path().join("over");
+        let mut data = vec![0u8; 1024 * 1024];
+        data[0x180..0x190].copy_from_slice(&[0xA5; 16]);
+        fs::write(&ticket, &data)?;
+        fs::write(&short, &data[..0x18f])?;
+        fs::write(&over, vec![0u8; 1024 * 1024 + 1])?;
+        let path = temp.path().join("test.nsp");
+        crate::formats::pfs0::build_from_paths(
+            &[
+                ("01000000000000000000000000000000.tik".into(), ticket),
+                ("02000000000000000000000000000000.TIK".into(), short),
+                ("03000000000000000000000000000000.tik".into(), over),
+            ],
+            &path,
+        )?;
+        let before = fs::read(&path)?;
+        let mut keys = KeySet::default();
+        keys.title
+            .insert("01000000000000000000000000000000".into(), vec![0x77; 16]);
+        assert_eq!(keys.add_ticket_keys_from_nsp(&path)?, 2);
+        assert_eq!(
+            keys.title
+                .get("01000000000000000000000000000000")
+                .map(Vec::as_slice),
+            Some(&[0x77; 16][..])
+        );
+        assert_eq!(
+            keys.title.get("0100000000000000").map(Vec::as_slice),
+            Some(&[0xA5; 16][..])
+        );
+        assert!(!keys.title.contains_key("0200000000000000"));
+        assert!(!keys.title.contains_key("0300000000000000"));
+        let mut reader = std::io::Cursor::new(&before);
+        let index = Pfs0Index::parse_reader(&mut reader, 0, before.len() as u64)?;
+        let cancel = AtomicBool::new(true);
+        let mut canceled = KeySet::default();
+        assert!(
+            canceled
+                .add_ticket_keys_from_index(&mut reader, &index, Some(&cancel))
+                .is_err()
+        );
+        assert!(canceled.title.is_empty());
+        assert_eq!(fs::read(path)?, before);
         Ok(())
     }
 
