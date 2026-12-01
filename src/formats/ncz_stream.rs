@@ -159,6 +159,25 @@ impl PreparedNczRegion {
         NCZ_HEADER_SIZE as u64 + self.body_size
     }
 
+    /// Heap payload plus inline record size for a bounded preflight cache.
+    /// No body bytes are retained. Count capacity, not just table length.
+    pub(crate) fn metadata_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.header.original.capacity())
+            .saturating_add(
+                self.header
+                    .sections
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<NczSection>()),
+            )
+            .saturating_add(self.header.block.as_ref().map_or(0, |block| {
+                block
+                    .compressed_sizes
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>())
+            }))
+    }
+
     /// Large block members already emit MiB-sized ordered writes. Do
     /// not duplicate that payload in a second output buffer. Preserve
     /// buffering for stream and small-block external NCZs.
@@ -1185,8 +1204,28 @@ fn stream_worker_plan(
         && body_total >= 128 * MIB as u64
         && available >= 4 * 1024 * MIB
         && requested >= 3;
+    // Highest-level ordinary streams are serial by default. A large
+    // level22 body can amortize two MT contexts, but only with substantial
+    // memory headroom. Preserve the ordinary 32 MiB job geometry and
+    // default compression search parameters. Do not change level20/21.
+    // The level22 LDM experiment below needs a separate, larger budget.
+    let highest = !long_mode
+        && level == 22
+        && body_total >= 256 * MIB as u64
+        && requested >= 2
+        && available >= 5 * 1024 * MIB;
+    // Long-distance matching retains the normal window and LDM settings.
+    // A 64 MiB job allows real parallelism on large members, but two LDM
+    // contexts are expensive. Never enable this path on limited headroom.
+    let highest_long = long_mode
+        && level == 22
+        && body_total >= 256 * MIB as u64
+        && requested >= 2
+        && available >= 6 * 1024 * MIB;
     let limit = if expanded {
         4
+    } else if highest_long {
+        2
     } else if long_mode && level >= 18 {
         1
     } else if long_mode || level >= 18 {
@@ -1204,15 +1243,22 @@ fn stream_worker_plan(
         }
         13..=17 => 256 * MIB,
         18..=19 => 384 * MIB,
+        _ if highest_long => 1024 * MIB,
         _ => 640 * MIB,
     };
-    let budget = if expanded {
+    let budget = if highest_long {
+        (available / 3).clamp(128 * MIB, 2048 * MIB)
+    } else if expanded {
         (available / 3).clamp(128 * MIB, 1536 * MIB)
+    } else if highest {
+        (available / 4).clamp(128 * MIB, 1536 * MIB)
     } else {
         (available / 6).clamp(128 * MIB, 1024 * MIB)
     };
     let workers = requested.clamp(1, limit).min((budget / estimate).max(1));
-    let job = if long_mode {
+    let job = if highest_long {
+        Some((64 * MIB) as u32)
+    } else if long_mode {
         None
     } else {
         Some((32 * MIB) as u32)
@@ -1776,9 +1822,15 @@ mod stage14_tests {
             stream_worker_plan(18, 12, false, body, enough),
             (4, Some(32 * MIB as u32))
         );
-        assert_eq!(stream_worker_plan(22, 12, false, body, enough), (0, None));
+        assert_eq!(
+            stream_worker_plan(22, 12, false, body, enough),
+            (2, Some(32 * MIB as u32))
+        );
         assert_eq!(stream_worker_plan(3, 12, true, body, enough), (2, None));
-        assert_eq!(stream_worker_plan(22, 12, true, body, enough), (0, None));
+        assert_eq!(
+            stream_worker_plan(22, 12, true, body, enough),
+            (2, Some(64 * MIB as u32))
+        );
         assert_eq!(
             stream_worker_plan(1, 16, false, MIB as u64, enough),
             (0, None)
@@ -1811,11 +1863,44 @@ mod stage14_tests {
             (2, job)
         );
         assert_eq!(stream_worker_plan(18, 8, true, large, ample), (0, None));
-        assert_eq!(stream_worker_plan(22, 8, false, large, ample), (0, None));
+        assert_eq!(
+            stream_worker_plan(22, 8, false, large, ample),
+            (2, Some(32 * MIB as u32))
+        );
         assert_eq!(
             stream_worker_plan(18, 8, false, large, 128 * MIB),
             (0, None)
         );
+    }
+
+    #[test]
+    fn stage6330_level22_stream_expansion_is_large_and_memory_gated() {
+        let ample = 5 * 1024 * MIB;
+        let body = 256 * MIB as u64;
+        assert_eq!(
+            stream_worker_plan(22, 4, true, body, 6 * 1024 * MIB),
+            (2, Some(64 * MIB as u32))
+        );
+        assert_eq!(
+            stream_worker_plan(22, 4, false, body, ample),
+            (2, Some(32 * MIB as u32))
+        );
+        for (level, threads, long, size, memory) in [
+            (22, 1, false, body, ample),
+            (22, 4, true, body, 6 * 1024 * MIB - 1),
+            (22, 1, true, body, usize::MAX),
+            (22, 4, true, body - 1, usize::MAX),
+            (22, 4, false, body - 1, usize::MAX),
+            (22, 4, false, body, ample - 1),
+            (22, 4, false, body, 128 * MIB),
+            (20, 4, false, body, usize::MAX),
+            (21, 4, false, body, usize::MAX),
+        ] {
+            assert_eq!(
+                stream_worker_plan(level, threads, long, size, memory),
+                (0, None)
+            );
+        }
     }
 
     #[test]

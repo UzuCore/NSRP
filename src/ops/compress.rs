@@ -1,7 +1,9 @@
 use crate::{
     formats::{
         nca::{NCA_NCZ_HEADER_SIZE, NCA_XTS_HEADER_SIZE, make_ncz_plan_from_reader},
-        ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz_unhashed},
+        ncz_stream::{
+            PreparedNczRegion, restore_prepared_ncz_region, write_nca_region_to_ncz_unhashed,
+        },
         pfs0::{Pfs0Index, build_from_minimum_streams, build_from_sized_streams},
     },
     keys::KeySet,
@@ -9,7 +11,7 @@ use crate::{
         cnmt::{discover_game_metadata, extract_and_parse_cnmts},
         container::list_entries,
         ncz_integrity::{
-            ExpectedNcas, NczVerification, discover_expected_ncas, planned_decoded_size,
+            ExpectedNcas, NczVerification, discover_expected_ncas, prepare_verified_ncz_region,
             verify_decoded_ncz,
         },
     },
@@ -185,6 +187,40 @@ pub fn compress_nsp(
     Ok(stats)
 }
 
+/// Bound cached NCZ preflight metadata independently of package size.
+/// Oversized tables are validated and discarded, then reparsed on demand.
+/// Keep only the first 64 fitting entries and at most 2 MiB of metadata.
+fn nsz_preflight_budget(available: usize) -> usize {
+    (available / 128).min(2 * 1024 * 1024)
+}
+
+struct NszPreflight {
+    records: std::collections::VecDeque<(usize, PreparedNczRegion)>,
+    remaining: usize,
+}
+impl NszPreflight {
+    fn new(available: usize) -> Self {
+        Self {
+            records: std::collections::VecDeque::new(),
+            remaining: nsz_preflight_budget(available),
+        }
+    }
+    fn retain(&mut self, index: usize, prepared: PreparedNczRegion) {
+        let cost = prepared.metadata_bytes();
+        if self.records.len() < 64 && cost <= self.remaining {
+            self.remaining -= cost;
+            self.records.push_back((index, prepared));
+        }
+    }
+    fn take(&mut self, index: usize) -> Option<PreparedNczRegion> {
+        if self.records.front().is_some_and(|record| record.0 == index) {
+            self.records.pop_front().map(|record| record.1)
+        } else {
+            None
+        }
+    }
+}
+
 pub fn decompress_nsz(
     input: &Path,
     output: &Path,
@@ -234,31 +270,64 @@ pub(crate) fn decompress_nsz_verified(
         })
         .collect::<Vec<_>>();
     let mut planned = Vec::with_capacity(names.len());
-    for (entry, name) in index.entries.iter().zip(&names) {
-        planned.push(planned_decoded_size(
-            &mut source,
-            index
-                .data_start
-                .checked_add(entry.offset)
-                .context("NCZ offset overflow")?,
-            entry.size,
-            entry.name.to_ascii_lowercase().ends_with(".ncz"),
-            expected.get(&name.to_ascii_lowercase()),
-            cancel,
-        )?);
+    // A single large NCZ does not benefit enough from retaining its
+    // preflight table across the build. Cache multi-member inventories,
+    // where avoiding repeated small reads pays off.
+    let ncz_count = index
+        .entries
+        .iter()
+        .filter(|entry| crate::formats::name::ends_with_ascii_case(&entry.name, ".ncz"))
+        .count();
+    let cache_headroom = if ncz_count >= 2 {
+        crate::memory_budget::available_memory_bytes()
+    } else {
+        0
+    };
+    let mut preflight = NszPreflight::new(cache_headroom);
+    let mut largest_raw = 0u64;
+    for (i, (entry, name)) in index.entries.iter().zip(&names).enumerate() {
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        if crate::formats::name::ends_with_ascii_case(&entry.name, ".ncz") {
+            let prepared = prepare_verified_ncz_region(
+                &mut source,
+                index
+                    .data_start
+                    .checked_add(entry.offset)
+                    .context("NCZ offset overflow")?,
+                entry.size,
+                expected.get(&name.to_ascii_lowercase()),
+                cancel,
+            )?;
+            planned.push(prepared.size());
+            preflight.retain(i, prepared);
+        } else {
+            planned.push(entry.size);
+            largest_raw = largest_raw.max(entry.size);
+        }
     }
     let mut done_bytes = 0u64;
-    let mut scratch = vec![0u8; 2 * 1024 * 1024];
+    // Allocate only what unchanged members can actually consume.
+    let mut scratch =
+        crate::memory_budget::try_zeroed::<u8>(largest_raw.clamp(1, 2 * 1024 * 1024) as usize)?;
     build_from_sized_streams(&names, &planned, output, cancel, |i, out| {
         let entry = &index.entries[i];
         let abs = index.data_start + entry.offset;
         if entry.name.to_ascii_lowercase().ends_with(".ncz") {
             let base_done = done_bytes;
             let start = out.stream_position()?;
-            let decoded = decompress_ncz_region_to_nca(
+            let prepared = match preflight.take(i) {
+                Some(prepared) => prepared,
+                None => prepare_verified_ncz_region(
+                    &mut source,
+                    abs,
+                    entry.size,
+                    expected.get(&names[i].to_ascii_lowercase()),
+                    cancel,
+                )?,
+            };
+            let decoded = restore_prepared_ncz_region(
                 &mut source,
-                abs,
-                entry.size,
+                prepared,
                 out,
                 cancel,
                 |current, total| {
@@ -676,6 +745,51 @@ mod tests {
         let entry = idx.entry("program.nca").context("roundtrip NCA 없음")?;
         let restored = idx.read_entry(&nsp2, entry)?;
         assert_eq!(restored, original);
+        Ok(())
+    }
+
+    #[test]
+    fn stage6390_preflight_cache_is_bounded_ordered_and_consumed_once() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let f = crate::ops::cnmt::compressed_tests::fixture(temp.path(), true)?;
+        let entry = list_entries(&f.nsz, true)?
+            .into_iter()
+            .find(|entry| crate::ops::cnmt::is_cnmt_container_entry(&entry.name))
+            .context("fixture metadata missing")?;
+        let mut file = File::open(&f.nsz)?;
+        let cancel = AtomicBool::new(false);
+        let mut prepare =
+            || prepare_verified_ncz_region(&mut file, entry.offset, entry.size, None, &cancel);
+        assert_eq!(nsz_preflight_budget(0), 0);
+        assert_eq!(nsz_preflight_budget(128 * 1024 * 1024), 1024 * 1024);
+        assert_eq!(nsz_preflight_budget(usize::MAX), 2 * 1024 * 1024);
+        let mut cache = NszPreflight::new(0);
+        cache.retain(0, prepare()?);
+        assert!(cache.take(0).is_none());
+        let mut cache = NszPreflight::new(usize::MAX);
+        let prepared = prepare()?;
+        let cost = prepared.metadata_bytes();
+        let size = prepared.size();
+        cache.retain(1, prepared);
+        cache.retain(3, prepare()?);
+        assert_eq!(cache.remaining, 2 * 1024 * 1024 - cost * 2);
+        assert!(cache.take(0).is_none());
+        assert_eq!(cache.take(1).context("cached entry")?.size(), size);
+        assert!(cache.take(1).is_none());
+        assert!(cache.take(2).is_none());
+        assert_eq!(cache.take(3).context("cached entry")?.size(), size);
+        for i in 4..100 {
+            cache.retain(i, prepare()?);
+        }
+        assert!(cache.records.len() <= 64);
+        assert!(
+            cache
+                .records
+                .iter()
+                .map(|(_, p)| p.metadata_bytes())
+                .sum::<usize>()
+                <= 2 * 1024 * 1024
+        );
         Ok(())
     }
 

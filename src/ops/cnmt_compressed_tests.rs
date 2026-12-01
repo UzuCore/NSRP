@@ -2526,3 +2526,87 @@ fn stage1371_raw_metadata_failure_never_materializes_native_retry() -> Result<()
     assert_eq!(fs::read(&helper)?, b"never launch");
     Ok(())
 }
+
+#[test]
+fn stage6360_batch_cnmt_preserves_order_and_best_effort_failures() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let f = fixture(temp.path(), true)?;
+    let prod = temp.path().join("batch.keys");
+    fs::write(
+        &prod,
+        f.keys
+            .prod
+            .iter()
+            .map(|(name, key)| format!("{name} = {}\n", hex::encode(key)))
+            .collect::<String>(),
+    )?;
+    let original = fs::read(&f.nsz)?;
+    let entry = list_entries(&f.nsz, true)?
+        .into_iter()
+        .find(|entry| is_cnmt_container_entry(&entry.name))
+        .context("missing fixture metadata")?;
+    let cancel = AtomicBool::new(false);
+    let expected = read_cnmt_from_container_entry(&f.nsz, &entry, &f.keys, &cancel)?;
+    let good = [entry.clone(), entry.clone()];
+    let out = temp.path().join("batch");
+    let helper = temp.path().join("missing-helper");
+    let result = extract_and_parse_cnmts(&f.nsz, &good, &out, &helper, &prod, &cancel)?;
+    assert_eq!(
+        format!("{result:#?}"),
+        format!("{:#?}", vec![expected.clone(), expected])
+    );
+    let bad = ContainerEntry {
+        name: "bad.cnmt.nca".into(),
+        offset: u64::MAX,
+        size: 64,
+    };
+    let mixed = [entry.clone(), bad, entry];
+    let mut failures = Vec::new();
+    let actual = extract_and_parse_cnmts_best_effort(
+        &f.nsz,
+        &mixed,
+        &out,
+        &helper,
+        &prod,
+        &cancel,
+        &mut |entry, _| failures.push(entry.name.clone()),
+    )?;
+    assert_eq!(format!("{actual:#?}"), format!("{result:#?}"));
+    assert_eq!(failures, ["bad.cnmt.nca"]);
+    assert!(extract_and_parse_cnmts(&f.nsz, &mixed, &out, &helper, &prod, &cancel).is_err());
+    cancel.store(true, Ordering::Relaxed);
+    assert!(extract_and_parse_cnmts(&f.nsz, &good, &out, &helper, &prod, &cancel).is_err());
+    assert_eq!(fs::read(&f.nsz)?, original);
+    Ok(())
+}
+
+#[test]
+fn stage6361_metadata_batch_rejects_changed_source() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("source.nsp");
+    fs::write(&path, [0u8; 64])?;
+    let entry = ContainerEntry {
+        name: "test.cnmt.nca".into(),
+        offset: 0,
+        size: 64,
+    };
+    let entries = [entry.clone(), entry];
+    let batch = CnmtBatchSource::open(&path, &entries, true)?;
+    assert!(batch.is_some());
+    let cancel = AtomicBool::new(false);
+    #[cfg(windows)]
+    {
+        // Stable Windows sharing forbids ordinary writes/deletes while
+        // the inventory is being read.
+        assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
+        CnmtBatchSource::finish(batch, &path, &cancel)?;
+    }
+    #[cfg(not(windows))]
+    {
+        fs::write(&path, [1u8; 65])?;
+        assert!(CnmtBatchSource::finish(batch, &path, &cancel).is_err());
+    }
+    assert!(CnmtBatchSource::open(&path, &entries[..1], true)?.is_none());
+    assert!(CnmtBatchSource::open(&path, &entries, false)?.is_none());
+    Ok(())
+}

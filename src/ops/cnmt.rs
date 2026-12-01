@@ -5,7 +5,8 @@ use crate::{
         container::{ContainerEntry, extract_entry, list_entries},
         native_fs,
         native_meta::{
-            read_cnmt_from_nca_bytes_with_cancel, read_cnmt_from_nca_region_with_cancel,
+            read_cnmt_from_nca_bytes_with_cancel, read_cnmt_from_nca_reader,
+            read_cnmt_from_nca_region_with_cancel,
         },
         title_support::nacp_language_records,
     },
@@ -77,8 +78,25 @@ pub(crate) fn read_cnmt_from_container_entry(
     cancel: &AtomicBool,
 ) -> Result<CnmtInfo> {
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    let mut source = crate::atomic_file::open_stable_input(container)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&source)?;
+    let result = read_cnmt_from_stable_region(&mut source, stamp.length, entry, keys, cancel)?;
+    crate::atomic_file::check_stable_input(container, &source, &stamp)?;
+    Ok(result)
+}
+
+/// Read from one stable package handle. Batch callers must check the stamp
+/// before returning any results. Each member still uses exactly the same
+/// bounds, authenticated reader, decompression and semantic validation.
+fn read_cnmt_from_stable_region(
+    source: &mut File,
+    original_size: u64,
+    entry: &ContainerEntry,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+) -> Result<CnmtInfo> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     let name = canonical_cnmt_nca_name(&entry.name)?;
-    let original_size = fs::metadata(container)?.len();
     ensure!(
         entry
             .offset
@@ -88,16 +106,7 @@ pub(crate) fn read_cnmt_from_container_entry(
         entry.name
     );
     let raw = if crate::formats::name::ends_with_ascii_case(entry.name.as_ref(), ".ncz") {
-        let mut source = crate::atomic_file::open_stable_input(container)?;
-        let stamp = crate::atomic_file::SourceStamp::capture(&source)?;
-        ensure!(
-            entry
-                .offset
-                .checked_add(entry.size)
-                .is_some_and(|end| end <= stamp.length),
-            "CNMT NCZ outside stable container extent"
-        );
-        let mut file = BufReader::with_capacity(metadata_copy_capacity(entry.size), &mut source);
+        let mut file = BufReader::with_capacity(metadata_copy_capacity(entry.size), &mut *source);
         let prepared = prepare_ncz_region(&mut file, entry.offset, entry.size)?;
         let decoded_size = prepared.size();
         ensure!(
@@ -116,12 +125,11 @@ pub(crate) fn read_cnmt_from_container_entry(
             "Compressed CNMT reconstruction length mismatch: {}",
             entry.name
         );
-        drop(file);
-        crate::atomic_file::check_stable_input(container, &source, &stamp)?;
         read_cnmt_from_nca_bytes_with_cancel(&decoded, keys, Some(cancel))?
     } else {
-        read_cnmt_from_nca_region_with_cancel(
-            container,
+        read_cnmt_from_nca_reader(
+            source,
+            original_size,
             entry.offset,
             entry.size,
             keys,
@@ -136,6 +144,52 @@ pub(crate) fn read_cnmt_from_container_entry(
             .unwrap_err()
             .context(error)
     })
+}
+
+/// Keep one read-only handle for a multi-record metadata inventory. On
+/// Windows this also prevents another writer replacing a package between
+/// CNMT reads; on other platforms the final identity/mtime check detects
+/// ordinary edits. Do not return a mixed inventory after a source change.
+struct CnmtBatchSource {
+    file: File,
+    stamp: crate::atomic_file::SourceStamp,
+}
+impl CnmtBatchSource {
+    fn open(container: &Path, entries: &[ContainerEntry], has_keys: bool) -> Result<Option<Self>> {
+        if !has_keys
+            || entries
+                .iter()
+                .filter(|e| is_cnmt_container_entry(&e.name))
+                .take(2)
+                .count()
+                < 2
+        {
+            return Ok(None);
+        }
+        let file = crate::atomic_file::open_stable_input(container)?;
+        let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+        Ok(Some(Self { file, stamp }))
+    }
+    fn read(
+        batch: &mut Option<Self>,
+        container: &Path,
+        entry: &ContainerEntry,
+        keys: &KeySet,
+        cancel: &AtomicBool,
+    ) -> Result<CnmtInfo> {
+        if let Some(source) = batch {
+            read_cnmt_from_stable_region(&mut source.file, source.stamp.length, entry, keys, cancel)
+        } else {
+            read_cnmt_from_container_entry(container, entry, keys, cancel)
+        }
+    }
+    fn finish(batch: Option<Self>, container: &Path, cancel: &AtomicBool) -> Result<()> {
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        if let Some(source) = batch {
+            crate::atomic_file::check_stable_input(container, &source.file, &source.stamp)?;
+        }
+        Ok(())
+    }
 }
 
 /// XCI/XCZ에서 secure 파티션을 우선 사용하되, 구형 병합 도구가 Update/DLC의
@@ -483,18 +537,20 @@ pub fn extract_and_parse_cnmts(
     prod_keys: &Path,
     cancel: &AtomicBool,
 ) -> Result<Vec<CnmtInfo>> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     fs::create_dir_all(temp_dir)?;
     let mut result = Vec::new();
     // Read metadata directly from the encrypted container whenever possible.
     // Unsupported or invalid layouts fail closed; the only retry is
     // bounded native reconstruction of compressed metadata.
     let native_keys = KeySet::load_with_local_title_keys(prod_keys);
+    let mut batch = CnmtBatchSource::open(container, entries, native_keys.is_ok())?;
     for entry in entries.iter().filter(|e| is_cnmt_container_entry(&e.name)) {
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
         let native_error = match native_keys.as_ref() {
-            Ok(keys) => match read_cnmt_from_container_entry(container, entry, keys, cancel) {
+            Ok(keys) => match CnmtBatchSource::read(&mut batch, container, entry, keys, cancel) {
                 Ok(info) => {
                     result.push(info);
                     continue;
@@ -535,6 +591,7 @@ pub fn extract_and_parse_cnmts(
             cancel,
         )?);
     }
+    CnmtBatchSource::finish(batch, container, cancel)?;
     if result.is_empty() {
         bail!("cnmt.nca를 찾거나 해석하지 못했습니다");
     }
@@ -550,9 +607,11 @@ pub(crate) fn extract_and_parse_cnmts_best_effort(
     cancel: &AtomicBool,
     report_failure: &mut dyn FnMut(&ContainerEntry, &str),
 ) -> Result<Vec<CnmtInfo>> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     fs::create_dir_all(temp_dir)?;
     let mut result = Vec::new();
     let native_keys = KeySet::load_with_local_title_keys(prod_keys);
+    let mut batch = CnmtBatchSource::open(container, entries, native_keys.is_ok())?;
     for entry in entries
         .iter()
         .filter(|entry| is_cnmt_container_entry(&entry.name))
@@ -561,7 +620,7 @@ pub(crate) fn extract_and_parse_cnmts_best_effort(
             bail!("작업이 중단되었습니다");
         }
         let native_error = match native_keys.as_ref() {
-            Ok(keys) => match read_cnmt_from_container_entry(container, entry, keys, cancel) {
+            Ok(keys) => match CnmtBatchSource::read(&mut batch, container, entry, keys, cancel) {
                 Ok(info) => {
                     result.push(info);
                     continue;
@@ -604,6 +663,7 @@ pub(crate) fn extract_and_parse_cnmts_best_effort(
         }
     }
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
+    CnmtBatchSource::finish(batch, container, cancel)?;
     Ok(result)
 }
 

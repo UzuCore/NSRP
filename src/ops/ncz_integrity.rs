@@ -196,14 +196,28 @@ pub(crate) fn planned_decoded_size<R: Read + Seek>(
     if !is_ncz {
         return Ok(encoded_size);
     }
-    let size = crate::formats::ncz_stream::reconstructed_nca_size(reader, offset, encoded_size)?;
+    Ok(prepare_verified_ncz_region(reader, offset, encoded_size, expected, cancel)?.size())
+}
+
+/// Preflight a stable NCZ source once, including the available CNMT size
+/// and digest. A caller can retain this metadata for its ordered decode.
+pub(crate) fn prepare_verified_ncz_region<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    encoded_size: u64,
+    expected: Option<&ExpectedNca>,
+    cancel: &AtomicBool,
+) -> Result<crate::formats::ncz_stream::PreparedNczRegion> {
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let prepared = crate::formats::ncz_stream::prepare_ncz_region(reader, offset, encoded_size)?;
     if let Some(record) = expected {
         crate::integrity::require_match(
-            record.size == size && record.hash != [0; 32],
+            record.size == prepared.size() && record.hash != [0; 32],
             "NCZ decoded size or digest differs from CNMT",
         )?;
     }
-    Ok(size)
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    Ok(prepared)
 }
 
 // Never reserve a full 2 MiB copy buffer for a small control or metadata
