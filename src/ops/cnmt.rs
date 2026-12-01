@@ -1,5 +1,5 @@
 use crate::{
-    formats::ncz_stream::{decompress_ncz_region_to_nca, reconstructed_nca_size},
+    formats::ncz_stream::{prepare_ncz_region, restore_prepared_ncz_region},
     keys::KeySet,
     ops::{
         container::{ContainerEntry, extract_entry, list_entries},
@@ -25,6 +25,27 @@ const MAX_IN_MEMORY_CNMT_NCA: u64 = 64 * 1024 * 1024;
 // A disk-backed retry can cover larger compressed metadata without turning
 // an untrusted NCZ declaration into unlimited temporary output.
 const MAX_DISK_CNMT_NCA: u64 = 512 * 1024 * 1024;
+
+/// Reuse the already validated NCZ table and bound both metadata buffers
+/// by their actual region. Small DLC CNMTs need neither a full MiB cache
+/// nor another complete header/table parse.
+fn metadata_copy_capacity(size: u64) -> usize {
+    size.clamp(1, 1024 * 1024) as usize
+}
+
+#[cfg(test)]
+#[test]
+fn stage6180_metadata_copy_capacity_bounds_small_members() {
+    for (size, capacity) in [
+        (0, 1),
+        (17, 17),
+        (64 * 1024, 64 * 1024),
+        (1024 * 1024, 1024 * 1024),
+        (u64::MAX, 1024 * 1024),
+    ] {
+        assert_eq!(metadata_copy_capacity(size), capacity);
+    }
+}
 
 #[cfg(test)]
 #[path = "cnmt_compressed_tests.rs"]
@@ -76,22 +97,20 @@ pub(crate) fn read_cnmt_from_container_entry(
                 .is_some_and(|end| end <= stamp.length),
             "CNMT NCZ outside stable container extent"
         );
-        let mut file = BufReader::with_capacity(1024 * 1024, &mut source);
-        let decoded_size = reconstructed_nca_size(&mut file, entry.offset, entry.size)?;
+        let mut file = BufReader::with_capacity(metadata_copy_capacity(entry.size), &mut source);
+        let prepared = prepare_ncz_region(&mut file, entry.offset, entry.size)?;
+        let decoded_size = prepared.size();
         ensure!(
             decoded_size <= MAX_IN_MEMORY_CNMT_NCA,
             "Compressed CNMT exceeds the 64 MiB in-memory limit: {}",
             entry.name
         );
-        let mut decoded = Vec::with_capacity(usize::try_from(decoded_size)?);
-        let written = decompress_ncz_region_to_nca(
-            &mut file,
-            entry.offset,
-            entry.size,
-            &mut decoded,
-            cancel,
-            |_, _| {},
-        )?;
+        let mut decoded = Vec::new();
+        decoded
+            .try_reserve_exact(usize::try_from(decoded_size)?)
+            .context("CNMT reconstruction allocation failed")?;
+        let written =
+            restore_prepared_ncz_region(&mut file, prepared, &mut decoded, cancel, |_, _| {})?;
         ensure!(
             written == decoded_size && decoded.len() as u64 == decoded_size,
             "Compressed CNMT reconstruction length mismatch: {}",
@@ -606,8 +625,9 @@ fn extract_metadata_nca(
                 .is_some_and(|end| end <= stamp.length),
             "NCZ retry outside stable source"
         );
-        let mut reader = BufReader::with_capacity(1024 * 1024, &mut source);
-        let expected = reconstructed_nca_size(&mut reader, entry.offset, entry.size)?;
+        let mut reader = BufReader::with_capacity(metadata_copy_capacity(entry.size), &mut source);
+        let prepared = prepare_ncz_region(&mut reader, entry.offset, entry.size)?;
+        let expected = prepared.size();
         ensure!(
             expected <= MAX_DISK_CNMT_NCA,
             "Compressed metadata exceeds bounded disk retry size"
@@ -616,15 +636,11 @@ fn extract_metadata_nca(
             output.parent().context("Metadata output parent missing")?,
             expected,
         )?;
-        let mut writer = BufWriter::with_capacity(1024 * 1024, File::create(output)?);
-        let written = decompress_ncz_region_to_nca(
-            &mut reader,
-            entry.offset,
-            entry.size,
-            &mut writer,
-            cancel,
-            |_, _| {},
-        )?;
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        let mut writer =
+            BufWriter::with_capacity(metadata_copy_capacity(expected), File::create(output)?);
+        let written =
+            restore_prepared_ncz_region(&mut reader, prepared, &mut writer, cancel, |_, _| {})?;
         writer.flush()?;
         ensure!(written == expected, "Disk-backed metadata length mismatch");
         drop(reader);

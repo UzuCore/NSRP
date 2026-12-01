@@ -286,6 +286,11 @@ fn ivfc_batch_hash_workers(bytes: u64, available: usize, cpus: usize) -> usize {
 }
 
 fn ivfc_batch_hash_pool(bytes: u64) -> Option<&'static rayon::ThreadPool> {
+    // Most parent levels and small NCAs never use the digest pool.
+    // Avoid querying system headroom and CPU count for every one.
+    if bytes < IVFC_BATCH_PARALLEL_MIN_BYTES {
+        return None;
+    }
     static TWO: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     static FOUR: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     let workers = ivfc_batch_hash_workers(bytes, available_memory_bytes(), num_cpus::get());

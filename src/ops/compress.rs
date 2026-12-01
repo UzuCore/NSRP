@@ -315,6 +315,8 @@ fn copy_plain_region<R: Read + Seek, W: Write>(
     scratch: &mut [u8],
     cancel: &AtomicBool,
 ) -> Result<()> {
+    anyhow::ensure!(!scratch.is_empty(), "Empty package copy buffer");
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     source.seek(SeekFrom::Start(offset))?;
     while remaining > 0 {
         if cancel.load(Ordering::Relaxed) {
@@ -322,9 +324,11 @@ fn copy_plain_region<R: Read + Seek, W: Write>(
         }
         let count = remaining.min(scratch.len() as u64) as usize;
         source.read_exact(&mut scratch[..count])?;
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         out.write_all(&scratch[..count])?;
         remaining -= count as u64;
     }
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     Ok(())
 }
 
@@ -672,6 +676,38 @@ mod tests {
         let entry = idx.entry("program.nca").context("roundtrip NCA 없음")?;
         let restored = idx.read_entry(&nsp2, entry)?;
         assert_eq!(restored, original);
+        Ok(())
+    }
+
+    #[test]
+    fn stage6240_plain_copy_cancel_boundary_and_empty_scratch() -> Result<()> {
+        struct CancelAfterRead<'a> {
+            cursor: std::io::Cursor<Vec<u8>>,
+            cancel: &'a AtomicBool,
+        }
+        impl Read for CancelAfterRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.cursor.read(buf)?;
+                if n != 0 {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        impl Seek for CancelAfterRead<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.cursor.seek(pos)
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let mut source = CancelAfterRead {
+            cursor: std::io::Cursor::new(vec![0x55; 64]),
+            cancel: &cancel,
+        };
+        let mut out = b"previous".to_vec();
+        assert!(copy_plain_region(&mut source, 0, 64, &mut out, &mut [], &cancel).is_err());
+        assert!(copy_plain_region(&mut source, 0, 64, &mut out, &mut [0; 64], &cancel).is_err());
+        assert_eq!(out, b"previous");
         Ok(())
     }
 

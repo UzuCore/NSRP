@@ -1175,7 +1175,19 @@ fn stream_worker_plan(
     body_total: u64,
     available: usize,
 ) -> (u32, Option<u32>) {
-    let limit = if long_mode && level >= 18 {
+    // For large level18/19 ordinary streams, keep the established
+    // 32 MiB jobs and default overlap/search parameters. More workers
+    // can process those same independent MT jobs concurrently without
+    // shrinking the history or lowering the requested level. Reserve
+    // the expanded budget only when there is ample host headroom.
+    let expanded = !long_mode
+        && (18..=19).contains(&level)
+        && body_total >= 128 * MIB as u64
+        && available >= 4 * 1024 * MIB
+        && requested >= 3;
+    let limit = if expanded {
+        4
+    } else if long_mode && level >= 18 {
         1
     } else if long_mode || level >= 18 {
         2
@@ -1194,7 +1206,11 @@ fn stream_worker_plan(
         18..=19 => 384 * MIB,
         _ => 640 * MIB,
     };
-    let budget = (available / 6).clamp(128 * MIB, 1024 * MIB);
+    let budget = if expanded {
+        (available / 3).clamp(128 * MIB, 1536 * MIB)
+    } else {
+        (available / 6).clamp(128 * MIB, 1024 * MIB)
+    };
     let workers = requested.clamp(1, limit).min((budget / estimate).max(1));
     let job = if long_mode {
         None
@@ -1758,7 +1774,7 @@ mod stage14_tests {
         );
         assert_eq!(
             stream_worker_plan(18, 12, false, body, enough),
-            (2, Some(32 * MIB as u32))
+            (4, Some(32 * MIB as u32))
         );
         assert_eq!(stream_worker_plan(22, 12, false, body, enough), (0, None));
         assert_eq!(stream_worker_plan(3, 12, true, body, enough), (2, None));
@@ -1769,6 +1785,35 @@ mod stage14_tests {
         );
         assert_eq!(
             stream_worker_plan(18, 16, false, body, 256 * MIB),
+            (0, None)
+        );
+    }
+
+    #[test]
+    fn stage6210_expanded_stream_workers_preserve_geometry_and_fallbacks() {
+        let job = Some((32 * MIB) as u32);
+        let large = 256 * MIB as u64;
+        let ample = 6 * 1024 * MIB;
+        assert_eq!(stream_worker_plan(18, 4, false, large, ample), (4, job));
+        assert_eq!(stream_worker_plan(19, 3, false, large, ample), (3, job));
+        assert_eq!(
+            stream_worker_plan(18, 4, false, large, 4 * 1024 * MIB),
+            (3, job)
+        );
+        assert_eq!(
+            stream_worker_plan(18, 4, false, large, 4 * 1024 * MIB - 1),
+            (0, None)
+        );
+        assert_eq!(stream_worker_plan(18, 2, false, large, ample), (2, job));
+        assert_eq!(stream_worker_plan(18, 1, false, large, ample), (0, None));
+        assert_eq!(
+            stream_worker_plan(18, 8, false, 128 * MIB as u64 - 1, ample),
+            (2, job)
+        );
+        assert_eq!(stream_worker_plan(18, 8, true, large, ample), (0, None));
+        assert_eq!(stream_worker_plan(22, 8, false, large, ample), (0, None));
+        assert_eq!(
+            stream_worker_plan(18, 8, false, large, 128 * MIB),
             (0, None)
         );
     }
