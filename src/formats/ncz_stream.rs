@@ -251,12 +251,11 @@ fn grow_decode_buffer(buffer: &mut Vec<u8>, need: usize) -> Result<()> {
     Ok(())
 }
 
-// Raw blocks do not need a decompression context or a second buffer.
-// Allocate these only for slots that encounter a compressed block, and
-// retain their capacity for the rest of this operation.
+// All encoded blocks in a bank occupy one contiguous allocation.
+// Compressed slots alone need a second, decoded buffer/context.
 #[derive(Default)]
 struct DecodeSlot {
-    encoded: Vec<u8>,
+    encoded_at: usize,
     encoded_len: usize,
     plain: Vec<u8>,
     decoder: Option<zstd::bulk::Decompressor<'static>>,
@@ -265,24 +264,17 @@ struct DecodeSlot {
     raw: bool,
 }
 impl DecodeSlot {
-    // Keep the initialized high-water mark, not the previous payload length.
-    // A short block followed by a larger block does not clear bytes that will
-    // immediately be overwritten by read_exact. Only the active prefix is used.
-    fn read_encoded<R: Read>(&mut self, reader: &mut R, len: usize) -> Result<()> {
-        self.encoded_len = 0;
-        grow_decode_buffer(&mut self.encoded, len)?;
-        reader.read_exact(&mut self.encoded[..len])?;
-        self.encoded_len = len;
-        Ok(())
-    }
-
-    fn decode(&mut self) -> Result<&mut [u8]> {
+    fn decode<'a>(&'a mut self, encoded: &'a mut [u8]) -> Result<&'a mut [u8]> {
+        ensure!(
+            encoded.len() == self.encoded_len,
+            "NCZ encoded extent mismatch"
+        );
         if self.raw {
             ensure!(
-                self.encoded_len == self.expected,
+                encoded.len() == self.expected,
                 "Raw NCZ block size mismatch"
             );
-            return Ok(&mut self.encoded[..self.encoded_len]);
+            return Ok(encoded);
         }
         if self.plain.len() < self.expected {
             grow_decode_buffer(&mut self.plain, self.expected)?;
@@ -294,10 +286,7 @@ impl DecodeSlot {
             .decoder
             .as_mut()
             .context("NCZ decoder unavailable")?
-            .decompress_to_buffer(
-                &self.encoded[..self.encoded_len],
-                &mut self.plain[..self.expected],
-            )
+            .decompress_to_buffer(encoded, &mut self.plain[..self.expected])
             .context("NCZBLOCK zstd decode failed")?;
         ensure!(
             written == self.expected,
@@ -305,6 +294,14 @@ impl DecodeSlot {
         );
         Ok(&mut self.plain[..self.expected])
     }
+}
+
+/// One bounded read for a full bank; keep initialized capacity for later
+/// banks and do not expose stale bytes after a short read.
+fn read_decode_payload<R: Read>(reader: &mut R, bytes: &mut Vec<u8>, need: usize) -> Result<()> {
+    grow_decode_buffer(bytes, need)?;
+    reader.read_exact(&mut bytes[..need])?;
+    Ok(())
 }
 
 pub(crate) fn restore_prepared_ncz_region<R, W, F>(
@@ -385,12 +382,16 @@ where
         struct DecodeBatch {
             bank: usize,
             slots: Vec<DecodeSlot>,
+            encoded: Vec<u8>,
+            encoded_len: usize,
             count: usize,
             decode_elapsed: Duration,
         }
         let create_batch = |bank| DecodeBatch {
             bank,
             slots: (0..workers).map(|_| DecodeSlot::default()).collect(),
+            encoded: Vec::new(),
+            encoded_len: 0,
             count: 0,
             decode_elapsed: Duration::ZERO,
         };
@@ -409,6 +410,8 @@ where
          -> Result<()> {
             let started = trace.then(Instant::now);
             batch.count = workers.min(count - index);
+            batch.encoded_len = 0;
+            let mut extent = 0usize;
             for (local, slot) in batch.slots.iter_mut().take(batch.count).enumerate() {
                 ensure!(
                     !cancel.load(Ordering::Relaxed),
@@ -420,11 +423,25 @@ where
                 } else {
                     block_size
                 };
-                slot.read_encoded(reader, block.compressed_sizes[block_index] as usize)?;
+                slot.encoded_at = extent;
+                slot.encoded_len = block.compressed_sizes[block_index] as usize;
+                extent = extent
+                    .checked_add(slot.encoded_len)
+                    .context("NCZ decode bank overflow")?;
                 slot.expected = expected;
                 slot.absolute = NCZ_HEADER_SIZE as u64 + (block_index as u64) * block_size as u64;
                 slot.raw = slot.encoded_len == expected;
             }
+            read_decode_payload(
+                &mut CancelRead { reader, cancel },
+                &mut batch.encoded,
+                extent,
+            )?;
+            batch.encoded_len = extent;
+            ensure!(
+                !cancel.load(Ordering::Relaxed),
+                "NCZ reconstruction cancelled"
+            );
             if let Some(started) = started {
                 *read_time += started.elapsed();
             }
@@ -432,23 +449,38 @@ where
         };
         let decode_batch = |batch: &mut DecodeBatch| -> Result<()> {
             let started = trace.then(Instant::now);
-            let decode = |slot: &mut DecodeSlot| -> Result<()> {
+            let decode = |(slot, encoded): (&mut DecodeSlot, &mut [u8])| -> Result<()> {
                 ensure!(
                     !cancel.load(Ordering::Relaxed),
                     "NCZ reconstruction cancelled"
                 );
                 let absolute = slot.absolute;
-                crypt_sections_in_place(slot.decode()?, absolute, &header.sections)?;
+                crypt_sections_in_place(slot.decode(encoded)?, absolute, &header.sections)?;
                 Ok(())
             };
+            // Split the bank into nonoverlapping encoded slices on the
+            // caller thread. No unsafe aliasing or per-block heap buffers.
+            let mut slices: [&mut [u8]; 8] = Default::default();
+            let mut tail = &mut batch.encoded[..batch.encoded_len];
+            for (slot, dest) in batch.slots[..batch.count].iter().zip(&mut slices) {
+                let (here, rest) = tail.split_at_mut(slot.encoded_len);
+                *dest = here;
+                tail = rest;
+            }
+            ensure!(tail.is_empty(), "NCZ decode bank geometry mismatch");
+            let active = &mut slices[..batch.count];
             if let Some(pool) = &pool {
                 pool.install(|| {
                     batch.slots[..batch.count]
                         .par_iter_mut()
+                        .zip(active.par_iter_mut().map(|bytes| &mut **bytes))
                         .try_for_each(decode)
                 })?;
             } else {
-                batch.slots[..batch.count].iter_mut().try_for_each(decode)?;
+                batch.slots[..batch.count]
+                    .iter_mut()
+                    .zip(active.iter_mut().map(|bytes| &mut **bytes))
+                    .try_for_each(decode)?;
             }
             batch.decode_elapsed = started.map(|s| s.elapsed()).unwrap_or_default();
             Ok(())
@@ -462,7 +494,9 @@ where
                     "NCZ reconstruction cancelled"
                 );
                 if slot.raw {
-                    out.write_all(&slot.encoded[..slot.encoded_len])?;
+                    out.write_all(
+                        &batch.encoded[slot.encoded_at..slot.encoded_at + slot.encoded_len],
+                    )?;
                 } else {
                     out.write_all(&slot.plain[..slot.expected])?;
                 }
@@ -1103,6 +1137,43 @@ fn stream_window_log(level: i32, long_mode: bool, body_total: u64, available: us
     source_log.min(memory_log)
 }
 
+/// Long-distance matching has a separate sparse index. Under moderate
+/// pressure preserve more history for it while limiting the much larger
+/// ordinary binary-tree/hash tables. The configured level and LDM flag
+/// stay intact. This is an allocation estimate, not an allocator limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StreamMemoryPlan {
+    window_log: u32,
+    table_log: Option<u32>,
+    ldm_log: Option<u32>,
+}
+fn stream_memory_plan(
+    level: i32,
+    long_mode: bool,
+    body_total: u64,
+    available: usize,
+) -> StreamMemoryPlan {
+    let original = stream_window_log(level, long_mode, body_total, available);
+    let mut plan = StreamMemoryPlan {
+        window_log: original,
+        table_log: None,
+        ldm_log: None,
+    };
+    // The very-low-headroom path remains conservative. Never override
+    // normal high-memory defaults or add tables for a small member.
+    if long_mode
+        && level >= 18
+        && (128 * MIB..1024 * MIB).contains(&available)
+        && body_total > (1u64 << original)
+    {
+        let source_log = (u64::BITS - body_total.saturating_sub(1).leading_zeros()).clamp(10, 27);
+        plan.window_log = source_log.min((original + 2).min(25));
+        plan.table_log = Some(original.saturating_sub(1).clamp(18, 23));
+        plan.ldm_log = Some(original.saturating_sub(3).clamp(16, 21));
+    }
+    plan
+}
+
 /// Check cancellation even while a stream decoder is filling its input.
 /// Use a non-Interrupted error to prevent read_exact retry loops.
 struct CancelRead<'a, R> {
@@ -1166,8 +1237,17 @@ where
     if long_mode {
         encoder.long_distance_matching(true)?;
     }
-    let window_log = stream_window_log(level, long_mode, body_total, available);
+    let plan_memory = stream_memory_plan(level, long_mode, body_total, available);
+    let window_log = plan_memory.window_log;
     encoder.window_log(window_log)?;
+    use zstd::zstd_safe::CParameter;
+    if let Some(log) = plan_memory.table_log {
+        encoder.set_parameter(CParameter::HashLog(log))?;
+        encoder.set_parameter(CParameter::ChainLog(log))?;
+    }
+    if let Some(log) = plan_memory.ldm_log {
+        encoder.set_parameter(CParameter::LdmHashLog(log))?;
+    }
     let (workers, job_bytes) = stream_worker_plan(level, threads, long_mode, body_total, available);
     if workers != 0 {
         encoder.multithread(workers)?;
@@ -1177,9 +1257,11 @@ where
     }
     if std::env::var_os("NSRP_STAGE14_PROFILE").is_some() {
         eprintln!(
-            "STAGE4481_NCZ_STREAM_PLAN level={level} requested={threads} workers={workers} job_bytes={} long={long_mode} available_mib={} body_bytes={body_total} window_log={window_log}",
+            "STAGE4481_NCZ_STREAM_PLAN level={level} requested={threads} workers={workers} job_bytes={} long={long_mode} available_mib={} body_bytes={body_total} window_log={window_log} table_log={} ldm_log={}",
             job_bytes.unwrap_or(0),
-            available / MIB
+            available / MIB,
+            plan_memory.table_log.unwrap_or(0),
+            plan_memory.ldm_log.unwrap_or(0)
         );
     }
     let mut hasher = calculate_plaintext_digest.then(Sha256::new);
@@ -1669,6 +1751,33 @@ mod stage14_tests {
         assert_ne!(before, wanted);
         assert_eq!(snapshot(&mut stage)?, wanted);
         Ok(())
+    }
+
+    #[test]
+    fn stage5120_long_window_and_tables_are_independently_bounded() {
+        let large = 12 * 1024 * MIB as u64;
+        assert_eq!(
+            stream_memory_plan(22, true, large, 256 * MIB),
+            StreamMemoryPlan {
+                window_log: 25,
+                table_log: Some(22),
+                ldm_log: Some(20)
+            }
+        );
+        let low = stream_memory_plan(22, true, large, 64 * MIB);
+        assert_eq!(low.table_log, None);
+        assert_eq!(low.window_log, 21);
+        let normal = stream_memory_plan(22, true, large, 8 * 1024 * MIB);
+        assert_eq!(normal.window_log, 27);
+        assert_eq!(normal.table_log, None);
+        assert_eq!(
+            stream_memory_plan(22, false, large, 256 * MIB).table_log,
+            None
+        );
+        assert_eq!(
+            stream_memory_plan(22, true, 4096, 256 * MIB).table_log,
+            None
+        );
     }
 
     #[test]
@@ -2296,37 +2405,35 @@ mod stage14_tests {
 
     #[test]
     fn stage2910_raw_slots_do_not_allocate_unused_decode_buffers() -> Result<()> {
+        let mut raw = vec![17; 16384];
         let mut slot = DecodeSlot {
-            encoded: vec![17; 16384],
-            encoded_len: 16384,
-            expected: 16384,
+            encoded_len: raw.len(),
+            expected: raw.len(),
             raw: true,
             ..Default::default()
         };
-        assert_eq!(slot.decode()?, &[17; 16384]);
+        assert_eq!(slot.decode(&mut raw)?, &[17; 16384]);
         assert_eq!(slot.plain.capacity(), 0);
         assert!(slot.decoder.is_none());
         for size in [16384, 8192, 32768, 137] {
             let bytes = vec![9; size];
-            let encoded = zstd::bulk::compress(&bytes, 3)?;
-            slot.read_encoded(&mut &encoded[..], encoded.len())?;
+            let mut encoded = zstd::bulk::compress(&bytes, 3)?;
+            slot.encoded_len = encoded.len();
             slot.raw = false;
             slot.expected = size;
-            assert_eq!(slot.decode()?, bytes);
+            assert_eq!(slot.decode(&mut encoded)?, bytes);
             assert!(slot.plain.capacity() >= size);
             assert!(slot.decoder.is_some());
         }
         let capacity = slot.plain.capacity();
-        slot.read_encoded(&mut &[31; 257][..], 257)?;
-        slot.expected = 257;
+        let mut raw = [31; 257];
+        slot.encoded_len = raw.len();
+        slot.expected = raw.len();
         slot.raw = true;
-        assert_eq!(slot.decode()?, &[31; 257]);
+        assert_eq!(slot.decode(&mut raw)?, &[31; 257]);
         assert_eq!(slot.plain.capacity(), capacity);
         slot.expected = 258;
-        assert!(slot.decode().is_err());
-        println!(
-            "STAGE2910 raw initial plain_bytes=0 decoder_slots=0; mixed and short blocks exact"
-        );
+        assert!(slot.decode(&mut raw).is_err());
         Ok(())
     }
 
@@ -2334,21 +2441,121 @@ mod stage14_tests {
     fn stage4291_decode_slot_high_water_mark_ignores_stale_tail() -> Result<()> {
         let mut slot = DecodeSlot::default();
         let full = vec![0x71; 32768];
-        slot.read_encoded(&mut &full[..], full.len())?;
-        let allocation = slot.encoded.as_ptr();
+        let mut bank = Vec::new();
+        read_decode_payload(&mut &full[..], &mut bank, full.len())?;
+        let allocation = bank.as_ptr();
         for len in [13, 1, 16384, 7, 32768] {
             let bytes = vec![0x38; len];
-            slot.read_encoded(&mut &bytes[..], len)?;
+            read_decode_payload(&mut &bytes[..], &mut bank, len)?;
             slot.raw = true;
+            slot.encoded_len = len;
             slot.expected = len;
-            assert_eq!(slot.decode()?, bytes);
-            assert_eq!(slot.encoded.len(), full.len());
-            assert_eq!(slot.encoded.as_ptr(), allocation);
+            assert_eq!(slot.decode(&mut bank[..len])?, bytes);
+            assert_eq!(bank.len(), full.len());
+            assert_eq!(bank.as_ptr(), allocation);
         }
-        assert!(slot.read_encoded(&mut &[0x55; 3][..], 4).is_err());
-        assert_eq!(slot.encoded_len, 0);
-        slot.expected = 4;
-        assert!(slot.decode().is_err());
+        assert!(read_decode_payload(&mut &[0x55; 3][..], &mut bank, 4).is_err());
+        assert!(slot.decode(&mut bank[..4]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stage5140_contiguous_bank_reads_mixed_raw_and_short_blocks() -> Result<()> {
+        use std::io::{self, Cursor};
+        struct Counted {
+            inner: Cursor<Vec<u8>>,
+            reads: usize,
+        }
+        impl Read for Counted {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                self.inner.read(buf)
+            }
+        }
+        impl Seek for Counted {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        let block = 1usize << 14;
+        let mut body = Vec::new();
+        let mut payload = Vec::new();
+        let mut sizes = Vec::new();
+        for i in 0..13 {
+            let len = if i == 12 { 123 } else { block };
+            let bytes = vec![i as u8; len];
+            let encoded = if i % 2 == 0 {
+                bytes.clone()
+            } else {
+                zstd::bulk::compress(&bytes, 3)?
+            };
+            body.extend_from_slice(&bytes);
+            sizes.push(encoded.len() as u32);
+            payload.extend_from_slice(&encoded);
+        }
+        let mut encoded = vec![0x71; NCZ_HEADER_SIZE];
+        write_section_table(
+            &mut encoded,
+            &[NczSection {
+                offset: NCZ_HEADER_SIZE as u64,
+                size: body.len() as u64,
+                crypto_type: ENC_NONE,
+                crypto_key: [0; 16],
+                crypto_counter: [0; 16],
+            }],
+        )?;
+        encoded.extend_from_slice(BLOCK_MAGIC);
+        encoded.extend_from_slice(&[2, 2, 0, 14]);
+        encoded.write_i32::<LittleEndian>(sizes.len() as i32)?;
+        encoded.write_i64::<LittleEndian>(body.len() as i64)?;
+        for size in sizes {
+            encoded.write_u32::<LittleEndian>(size)?;
+        }
+        encoded.extend_from_slice(&payload);
+        let size = encoded.len() as u64;
+        for (workers, pipeline) in [(1, false), (4, false), (4, true), (8, true)] {
+            let mut reader = Counted {
+                inner: Cursor::new(encoded.clone()),
+                reads: 0,
+            };
+            let prepared = prepare_ncz_region(&mut reader, 0, size)?;
+            reader.reads = 0;
+            let cancel = AtomicBool::new(false);
+            let mut out = Vec::new();
+            let mut callbacks = 0;
+            restore_prepared_ncz_region_with_policy(
+                &mut reader,
+                prepared,
+                &mut out,
+                &cancel,
+                |_, _| callbacks += 1,
+                workers,
+                pipeline,
+            )?;
+            assert_eq!(&out[..NCZ_HEADER_SIZE], &[0x71; NCZ_HEADER_SIZE]);
+            assert_eq!(&out[NCZ_HEADER_SIZE..], body.as_slice());
+            assert_eq!(callbacks, 13);
+            assert_eq!(reader.reads, 13usize.div_ceil(workers));
+        }
+        // The callback still cancels at the first block boundary; a
+        // speculative read of the next bank cannot publish another block.
+        let mut reader = Cursor::new(encoded);
+        let prepared = prepare_ncz_region(&mut reader, 0, size)?;
+        let cancel = AtomicBool::new(false);
+        let mut out = Vec::new();
+        assert!(
+            restore_prepared_ncz_region_with_policy(
+                &mut reader,
+                prepared,
+                &mut out,
+                &cancel,
+                |_, _| cancel.store(true, Ordering::Relaxed),
+                4,
+                true,
+            )
+            .is_err()
+        );
+        assert_eq!(out.len(), NCZ_HEADER_SIZE + block);
         Ok(())
     }
 

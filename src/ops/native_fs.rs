@@ -1759,7 +1759,9 @@ fn copy_romfs_entry<R: Read + Seek>(
     let absolute = base
         .checked_add(entry.offset)
         .context("RomFS file absolute offset overflow")?;
-    reader.seek(SeekFrom::Start(absolute))?;
+    if entry.size != 0 {
+        reader.seek(SeekFrom::Start(absolute))?;
+    }
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     copy_exact(reader, &mut file, entry.size, cancel)
 }
@@ -1897,6 +1899,14 @@ where
     Ok((jobs.len(), setup_ms))
 }
 
+fn romfs_worker_count(requested: usize, available: usize) -> usize {
+    // Reader buffers, crypto/decoded caches, and per-worker copy scratch.
+    const ESTIMATED_WORKER_BYTES: usize = 8 * 1024 * 1024;
+    requested
+        .clamp(1, 4)
+        .min((available / 8 / ESTIMATED_WORKER_BYTES).max(1))
+}
+
 fn romfs_worker_pool(workers: usize) -> Result<rayon::ThreadPool> {
     Ok(rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
@@ -1962,21 +1972,25 @@ where
     let scan_ms = plan_start.elapsed().as_millis();
     let extract_start = Instant::now();
     fs::create_dir_all(output)?;
-    for dir in &plan.dirs {
-        ensure_not_cancelled(cancel)?;
-        fs::create_dir_all(output.join(dir))?;
-    }
     let total_size = plan
         .files
         .iter()
         .try_fold(0u64, |sum, f| sum.checked_add(f.size))
         .context("BKTR RomFS total output size overflow")?;
     ensure_disk_space(output, total_size)?;
-    let workers = std::env::var("NSRP_BKTR_BENCH_WORKERS")
+    for dir in &plan.dirs {
+        ensure_not_cancelled(cancel)?;
+        fs::create_dir_all(output.join(dir))?;
+    }
+    let requested_workers = std::env::var("NSRP_BKTR_BENCH_WORKERS")
         .ok()
         .and_then(|raw| raw.parse::<usize>().ok())
         .filter(|n| (1..=4).contains(n))
         .unwrap_or_else(|| num_cpus::get().min(4));
+    let workers = romfs_worker_count(
+        requested_workers,
+        crate::memory_budget::available_memory_bytes(),
+    );
     let task_mode = std::env::var("NSRP_BKTR_BENCH_TASK_MODE").ok();
     let per_file = match task_mode.as_deref() {
         Some("files") => true,
@@ -3992,6 +4006,38 @@ mod tests {
             .is_err()
         );
         assert!(!output.join("hello.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn stage5210_empty_romfs_entries_do_not_seek_and_worker_budget_is_bounded() -> Result<()> {
+        use std::io::{self, Read, Seek};
+        struct NoRead;
+        impl Read for NoRead {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("empty RomFS file must not read");
+            }
+        }
+        impl Seek for NoRead {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                panic!("empty RomFS file must not seek");
+            }
+        }
+        let temp = tempfile::tempdir()?;
+        let entry = RomfsFile {
+            relative: PathBuf::from("empty"),
+            offset: 42,
+            size: 0,
+            table_record: 0,
+        };
+        let cancel = AtomicBool::new(false);
+        copy_romfs_entry(&mut NoRead, 0, &entry, temp.path(), &cancel)?;
+        assert_eq!(fs::metadata(temp.path().join("empty"))?.len(), 0);
+        assert!(copy_romfs_entry(&mut NoRead, 0, &entry, temp.path(), &cancel).is_err());
+        assert_eq!(romfs_worker_count(16, usize::MAX), 4);
+        assert_eq!(romfs_worker_count(4, 64 * 1024 * 1024), 1);
+        assert_eq!(romfs_worker_count(4, 128 * 1024 * 1024), 2);
+        assert_eq!(romfs_worker_count(4, 0), 1);
         Ok(())
     }
 

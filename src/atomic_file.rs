@@ -212,8 +212,21 @@ fn copy_exact_digest<R: Read, W: Write>(
     Ok(digest.finalize().into())
 }
 
+/// Known denied or locked destinations cannot be repaired by copying a
+/// multi-GiB source beside them and attempting the same rename again.
+fn definitive_rename_failure(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(32 | 33)) {
+        return true;
+    }
+    false
+}
+
 /// Move a generated file into place. First try a same-volume rename; on
-/// cross-volume/locked-destination failure, copy into a *private sibling*,
+/// cross-volume/other retryable failure, copy into a *private sibling*,
 /// checksum the complete copy and atomically persist it. Never truncate a
 /// previous result, including after cancellation or storage exhaustion.
 pub(crate) fn publish_generated_file(
@@ -235,8 +248,12 @@ pub(crate) fn publish_generated_file(
     let parent = output_parent(destination);
     fs::create_dir_all(parent)?;
     ensure!(!cancel.load(Ordering::Relaxed), "Publication cancelled");
-    if fs::rename(source, destination).is_ok() {
-        return Ok(());
+    match fs::rename(source, destination) {
+        Ok(()) => return Ok(()),
+        Err(error) if definitive_rename_failure(&error) => {
+            return Err(error).context("Generated output rename refused");
+        }
+        Err(_) => {}
     }
 
     // Hold the generated source read-only through staging and verification.
@@ -347,6 +364,26 @@ mod tests {
         );
         assert!(dst.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn stage5180_definitive_rename_failures_skip_unpublishable_copy() {
+        use std::io::{Error, ErrorKind};
+        assert!(definitive_rename_failure(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
+        assert!(!definitive_rename_failure(&Error::from(
+            ErrorKind::CrossesDevices
+        )));
+        assert!(!definitive_rename_failure(&Error::from(
+            ErrorKind::Unsupported
+        )));
+        #[cfg(windows)]
+        {
+            assert!(definitive_rename_failure(&Error::from_raw_os_error(32)));
+            assert!(definitive_rename_failure(&Error::from_raw_os_error(33)));
+            assert!(!definitive_rename_failure(&Error::from_raw_os_error(17)));
+        }
     }
 
     #[cfg(windows)]
