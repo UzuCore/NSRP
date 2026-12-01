@@ -243,7 +243,11 @@ fn stage4550_real_high_level_package_roundtrip() -> Result<()> {
         &mut keys,
         &CompressOptions {
             level,
-            threads: 16,
+            threads: std::env::var("NSRP_TEST_HIGH_PACKAGE_THREADS")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|&value| value > 0)
+                .unwrap_or(16),
             block_mode,
             long_mode,
         },
