@@ -331,14 +331,9 @@ where
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|n| (1..=8).contains(n))
         .unwrap_or_else(|| num_cpus::get().clamp(1, 4));
-    // The extra bank pays off on large sequential reads, but small
-    // members repeatedly pay its thread/context startup and memory cost.
-    // Preserve explicit benchmark overrides.
-    let enable_pipeline = match std::env::var("NSRP_NCZ_DECODE_PIPELINE").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => prepared.body_size >= 256 * MIB as u64,
-    };
+    // Keep the established scheduling default when memory permits.
+    // The memory-aware policy below bounds worker and bank geometry.
+    let enable_pipeline = std::env::var("NSRP_NCZ_DECODE_PIPELINE").as_deref() != Ok("0");
     restore_prepared_ncz_region_with_policy(
         reader,
         prepared,
