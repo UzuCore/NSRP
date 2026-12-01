@@ -58,6 +58,234 @@ fn large_member_snapshot(
     Ok(records)
 }
 
+fn stage4500_read_env_path(key: &str) -> Result<PathBuf> {
+    Ok(PathBuf::from(
+        std::env::var_os(key).context("Missing isolated QA argument")?,
+    ))
+}
+
+fn stage4500_hash_region(
+    reader: &mut (impl Read + Seek),
+    base: u64,
+    size: u64,
+) -> Result<[u8; 32]> {
+    reader.seek(std::io::SeekFrom::Start(base))?;
+    let mut hash = Sha256::new();
+    let bytes = std::io::copy(&mut reader.take(size), &mut hash)?;
+    ensure!(bytes == size, "Reference region truncated");
+    Ok(hash.finalize().into())
+}
+
+#[test]
+#[ignore = "real NCZ I/O benchmark; requires an isolated writable QA directory"]
+fn stage4510_real_decode_region_io() -> Result<()> {
+    use crate::formats::ncz_stream::decompress_ncz_region_to_nca;
+    let input = stage4500_read_env_path("NSRP_STAGE4280_INPUT")?;
+    let root = stage4500_read_env_path("NSRP_STAGE4280_OUTPUT")?;
+    ensure!(!root.exists(), "Refusing previous QA workspace");
+    fs::create_dir_all(&root)?;
+    let guard = crate::atomic_file::open_stable_input(&input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+    let member = crate::ops::container::list_entries(&input, true)?
+        .into_iter()
+        .filter(|entry| entry.name.to_ascii_lowercase().ends_with(".ncz"))
+        .max_by_key(|entry| entry.size)
+        .context("Missing actual NCZ")?;
+    ensure!(member.size > 1024 * 1024 * 1024, "Select a multi-GiB NCZ");
+    let mut reader = guard;
+    let mut out = tempfile::tempfile_in(&root)?;
+    let cancel = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let decoded = decompress_ncz_region_to_nca(
+        &mut reader,
+        member.offset,
+        member.size,
+        &mut out,
+        &cancel,
+        |_, _| {},
+    )?;
+    let decode_ms = started.elapsed().as_millis();
+    let started = std::time::Instant::now();
+    out.sync_all()?;
+    let sync_ms = started.elapsed().as_millis();
+    assert_eq!(out.metadata()?.len(), decoded);
+    let digest = stage4500_hash_region(&mut out, 0, decoded)?;
+    println!(
+        "STAGE4510_IO encoded_bytes={} decoded_bytes={decoded} decode_ms={decode_ms} sync_ms={sync_ms} sha256={}",
+        member.size,
+        hex::encode(digest)
+    );
+    drop(out);
+    crate::atomic_file::check_stable_input(&input, &reader, &stamp)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "real authorized raw NCA high-level codec matrix"]
+fn stage4540_real_high_level_nca_roundtrip() -> Result<()> {
+    use crate::formats::ncz_stream::{
+        decompress_ncz_region_to_nca, write_nca_region_to_ncz_unhashed,
+    };
+    let input = stage4500_read_env_path("NSRP_STAGE4280_INPUT")?;
+    let prod = stage4500_read_env_path("NSRP_STAGE4280_KEYS")?;
+    let root = stage4500_read_env_path("NSRP_STAGE4280_OUTPUT")?;
+    ensure!(!root.exists(), "Refusing previous QA workspace");
+    fs::create_dir_all(&root)?;
+    let level = std::env::var("NSRP_STAGE4540_LEVEL")?.parse::<i32>()?;
+    ensure!((18..=22).contains(&level), "High-level matrix only");
+    let block = std::env::var("NSRP_STAGE4540_MODE").as_deref() == Ok("block");
+    let long = std::env::var("NSRP_STAGE4540_LONG").as_deref() == Ok("1");
+    let threads = 16usize;
+    let mut keys = KeySet::load_with_local_title_keys(&prod)?;
+    keys.add_ticket_keys_from_nsp(&input)?;
+    let guard = crate::atomic_file::open_stable_input(&input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+    let mut reader = std::io::BufReader::with_capacity(2 * 1024 * 1024, guard);
+    let index = crate::formats::pfs0::Pfs0Index::parse_reader(&mut reader, 0, stamp.length)?;
+    let mut eligible = index
+        .entries
+        .iter()
+        .filter(|e| {
+            e.name.to_ascii_lowercase().ends_with(".nca")
+                && (8 * 1024 * 1024..=64 * 1024 * 1024).contains(&e.size)
+        })
+        .collect::<Vec<_>>();
+    eligible.sort_by_key(|e| e.size);
+    let mut selected = None;
+    for entry in eligible {
+        let base = index.data_start + entry.offset;
+        reader.seek(std::io::SeekFrom::Start(base))?;
+        let mut header = vec![0; NCZ_HEADER_SIZE];
+        reader.read_exact(&mut header)?;
+        if let Ok(plan) = make_ncz_plan_from_reader(&mut reader, base, entry.size, &header, &keys) {
+            selected = Some((base, entry.size, plan));
+            break;
+        }
+    }
+    let (base, size, plan) = selected.context("No actual 8..64MiB compressible NCA")?;
+    let reference = stage4500_hash_region(&mut reader, base, size)?;
+    let mut compressed = tempfile::tempfile_in(&root)?;
+    let cancel = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    write_nca_region_to_ncz_unhashed(
+        &mut reader,
+        base,
+        size,
+        &plan,
+        &mut compressed,
+        level,
+        threads,
+        block,
+        long,
+        &cancel,
+        |_, _| {},
+    )?;
+    let encode_ms = started.elapsed().as_millis();
+    let encoded_size = compressed.metadata()?.len();
+    let mut restored = tempfile::tempfile_in(&root)?;
+    let started = std::time::Instant::now();
+    let decoded = decompress_ncz_region_to_nca(
+        &mut compressed,
+        0,
+        encoded_size,
+        &mut restored,
+        &cancel,
+        |_, _| {},
+    )?;
+    let decode_ms = started.elapsed().as_millis();
+    assert_eq!(decoded, size);
+    assert_eq!(restored.metadata()?.len(), size);
+    assert_eq!(stage4500_hash_region(&mut restored, 0, decoded)?, reference);
+    println!(
+        "STAGE4540_REAL_NCA level={level} block={block} long={long} input_bytes={size} output_bytes={encoded_size} encode_ms={encode_ms} decode_ms={decode_ms} sha256={} exact=true",
+        hex::encode(reference)
+    );
+    crate::atomic_file::check_stable_input(&input, reader.get_ref(), &stamp)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "real complete NSZ->NSP->high-level NSZ->NSP matrix"]
+fn stage4550_real_high_level_package_roundtrip() -> Result<()> {
+    use crate::ops::compress::{CompressOptions, compress_nsp, decompress_nsz_repaired};
+    let input = stage4500_read_env_path("NSRP_STAGE4280_INPUT")?;
+    let prod = stage4500_read_env_path("NSRP_STAGE4280_KEYS")?;
+    let root = stage4500_read_env_path("NSRP_STAGE4280_OUTPUT")?;
+    ensure!(!root.exists(), "Refusing previous QA workspace");
+    fs::create_dir_all(&root)?;
+    let level = std::env::var("NSRP_STAGE4540_LEVEL")?.parse::<i32>()?;
+    ensure!((18..=22).contains(&level), "High-level matrix only");
+    let block_mode = std::env::var("NSRP_STAGE4540_MODE").as_deref() == Ok("block");
+    let long_mode = std::env::var("NSRP_STAGE4540_LONG").as_deref() == Ok("1");
+    let guard = crate::atomic_file::open_stable_input(&input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+    let cancel = AtomicBool::new(false);
+    let reference = root.join("reference.nsp");
+    let nsz = root.join("high.nsz");
+    let restored = root.join("restored.nsp");
+    let nohelper = root.join("missing-helper");
+    let mut keys = KeySet::load_with_local_title_keys(&prod)?;
+    decompress_nsz_repaired(
+        &input,
+        &reference,
+        &nohelper,
+        &prod,
+        &cancel,
+        &mut |_| {},
+        &mut |_| {},
+    )?;
+    let expected = large_member_snapshot(std::slice::from_ref(&reference), false)?;
+    let mut last = 0;
+    let started = std::time::Instant::now();
+    let stats = compress_nsp(
+        &reference,
+        &nsz,
+        &mut keys,
+        &CompressOptions {
+            level,
+            threads: 16,
+            block_mode,
+            long_mode,
+        },
+        &cancel,
+        &mut |p| {
+            let percent = (p.clamp(0.0, 1.0) * 100.0) as u32;
+            if percent >= last + 10 {
+                last = percent;
+                println!("HIGH_PACKAGE_ENCODE {percent}%");
+            }
+        },
+        &mut |_| {},
+    )?;
+    let encode_ms = started.elapsed().as_millis();
+    ensure!(stats.ncz_count > 0, "No actual NCA compression");
+    let started = std::time::Instant::now();
+    decompress_nsz_repaired(
+        &nsz,
+        &restored,
+        &nohelper,
+        &prod,
+        &cancel,
+        &mut |_| {},
+        &mut |_| {},
+    )?;
+    let decode_ms = started.elapsed().as_millis();
+    assert_eq!(
+        expected,
+        large_member_snapshot(std::slice::from_ref(&restored), false)?
+    );
+    println!(
+        "STAGE4550_REAL_PACKAGE level={level} block={block_mode} long={long_mode} input_bytes={} output_bytes={} restored_bytes={} members={} ncz={} encode_ms={encode_ms} decode_ms={decode_ms} exact=true",
+        fs::metadata(&reference)?.len(),
+        stats.output_size,
+        fs::metadata(&restored)?.len(),
+        expected.len(),
+        stats.ncz_count
+    );
+    crate::atomic_file::check_stable_input(&input, &guard, &stamp)?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "maximum-size user-authorized NSP; requires isolated QA volume and keys"]
 fn stage4470_real_max_nsp_nsz_roundtrip() -> Result<()> {
@@ -99,18 +327,30 @@ fn stage4470_real_max_nsp_nsz_roundtrip() -> Result<()> {
         largest.1.0
     );
     let mut keys = KeySet::load_with_local_title_keys(&prod)?;
+    let level = std::env::var("NSRP_STAGE4470_LEVEL")
+        .ok()
+        .map(|s| s.parse::<i32>())
+        .transpose()?
+        .unwrap_or(1);
+    ensure!((1..=22).contains(&level), "Invalid QA compression level");
+    let threads = std::env::var("NSRP_STAGE4470_THREADS")
+        .ok()
+        .map(|s| s.parse::<usize>())
+        .transpose()?
+        .unwrap_or(4);
     let modes: &[bool] = if std::env::var_os("NSRP_STAGE4470_BOTH_MODES").is_some() {
         &[true, false]
     } else {
         &[true]
     };
+    println!("MAX_QA_OPTIONS level={level} requested_threads={threads}");
     for &block_mode in modes {
         let label = if block_mode { "block" } else { "stream" };
         let nsz = root.join(format!("max_{label}.nsz"));
         let nsp = root.join(format!("max_{label}.nsp"));
         let options = CompressOptions {
-            level: 1,
-            threads: 4,
+            level,
+            threads,
             block_mode,
             long_mode: false,
         };
