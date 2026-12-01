@@ -2275,7 +2275,7 @@ fn stage38_encrypted_cnmt_stream_and_block_match_plain_nsp_and_xcz() -> Result<(
         }
         let bytes = fs::read(&f.ncz_path)?;
         let mut restored = Vec::new();
-        decompress_ncz_region_to_nca(
+        crate::formats::ncz_stream::decompress_ncz_region_to_nca(
             &mut Cursor::new(&bytes),
             0,
             bytes.len() as u64,
