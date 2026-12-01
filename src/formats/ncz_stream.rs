@@ -158,6 +158,18 @@ impl PreparedNczRegion {
     pub(crate) fn size(&self) -> u64 {
         NCZ_HEADER_SIZE as u64 + self.body_size
     }
+
+    /// Large block members already emit MiB-sized ordered writes. Do
+    /// not duplicate that payload in a second output buffer. Preserve
+    /// buffering for stream and small-block external NCZs.
+    pub(crate) fn prefer_direct_materialization(&self) -> bool {
+        self.body_size >= (1u64 << 30)
+            && self
+                .header
+                .block
+                .as_ref()
+                .is_some_and(|block| block.block_size_exponent >= 20)
+    }
 }
 pub(crate) fn prepare_ncz_region<R: Read + Seek>(
     reader: &mut R,
@@ -1120,8 +1132,13 @@ fn block_worker_plan(
     // Long-mode blocks have independent frames. Moderate high levels
     // can use four contexts on a well-provisioned host without changing
     // block geometry, level, frame bytes or the memory-pressure fallback.
+    // Level 20-22 contexts can use four workers only with greater
+    // headroom. Keep the existing two-context and emergency paths.
+    // NCZBLOCK frames remain independent and the selected level,
+    // dictionary geometry and bytes are unchanged.
+    let high_long = long_mode && level >= 20 && count >= 16 && available >= 4 * 1024 * MIB;
     let limit = if long_mode {
-        if (18..=19).contains(&level) && count >= 16 && available >= 2 * 1024 * MIB {
+        if high_long || ((18..=19).contains(&level) && count >= 16 && available >= 2 * 1024 * MIB) {
             4
         } else {
             2
@@ -1129,6 +1146,9 @@ fn block_worker_plan(
     } else {
         16
     };
+    // Account more conservatively for the highest-level long contexts
+    // when the expanded worker policy is used.
+    let estimate = if high_long { 48 * MIB } else { estimate };
     let budget = (available / 8).clamp(32 * MIB, 256 * MIB);
     let desired = requested.clamp(1, limit).min(count.max(1));
     let slots = (budget / estimate).max(1);
@@ -1983,11 +2003,49 @@ mod stage14_tests {
     }
 
     #[test]
+    fn stage6030_direct_materialization_requires_large_block_geometry() {
+        let mut prepared = PreparedNczRegion {
+            base: 0,
+            size: 0,
+            body_size: 1u64 << 30,
+            header: RegionHeader {
+                original: Vec::new(),
+                sections: Vec::new(),
+                block: None,
+                compressed_offset: 0,
+            },
+        };
+        assert!(!prepared.prefer_direct_materialization());
+        prepared.header.block = Some(NczBlockHeader {
+            block_size_exponent: 19,
+            decompressed_size: prepared.body_size,
+            compressed_sizes: Vec::new(),
+        });
+        assert!(!prepared.prefer_direct_materialization());
+        prepared.header.block.as_mut().unwrap().block_size_exponent = 20;
+        assert!(prepared.prefer_direct_materialization());
+        prepared.body_size -= 1;
+        assert!(!prepared.prefer_direct_materialization());
+    }
+
+    #[test]
+    fn stage6060_highest_long_block_workers_preserve_memory_and_request_limits() {
+        let ample = 4 * 1024 * MIB;
+        assert_eq!(block_worker_plan(20, 8, 100, true, ample), (4, false));
+        assert_eq!(block_worker_plan(21, 3, 100, true, ample), (3, false));
+        assert_eq!(block_worker_plan(22, 1, 100, true, ample), (1, false));
+        assert_eq!(block_worker_plan(22, 8, 100, true, ample - 1), (2, false));
+        assert_eq!(block_worker_plan(22, 8, 15, true, ample), (2, false));
+        assert_eq!(block_worker_plan(22, 8, 100, true, 128 * MIB), (1, false));
+        assert_eq!(block_worker_plan(22, 8, 100, false, ample), (8, false));
+    }
+
+    #[test]
     fn stage4565_block_context_budget_and_decode_pipeline_geometry() {
         let enough = usize::MAX;
         assert_eq!(block_worker_plan(1, 64, 100, false, enough), (16, true));
         assert_eq!(block_worker_plan(22, 64, 100, false, enough), (8, false));
-        assert_eq!(block_worker_plan(22, 64, 100, true, enough), (2, false));
+        assert_eq!(block_worker_plan(22, 64, 100, true, enough), (4, false));
         assert_eq!(block_worker_plan(22, 64, 100, false, 64 * MIB), (1, false));
         assert_eq!(block_worker_plan(1, 64, 1, false, enough), (1, false));
         assert!(decode_pipeline_enabled(4, MIB, 100, DECODE_PAYLOAD_BUDGET));

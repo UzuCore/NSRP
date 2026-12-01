@@ -275,17 +275,29 @@ fn ivfc_batch_hash_enabled(bytes: u64, available: usize, cpus: usize) -> bool {
 
 // Keep one sequential source cursor and parallelize only independent digests
 // within the already-read batch. No duplicate reads or source handles.
-fn ivfc_batch_hash_pool(bytes: u64) -> Option<&'static rayon::ThreadPool> {
-    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    if bytes < IVFC_BATCH_PARALLEL_MIN_BYTES
-        || !ivfc_batch_hash_enabled(bytes, available_memory_bytes(), num_cpus::get())
-    {
-        return None;
+fn ivfc_batch_hash_workers(bytes: u64, available: usize, cpus: usize) -> usize {
+    if !ivfc_batch_hash_enabled(bytes, available, cpus) {
+        0
+    } else if bytes >= (1u64 << 30) && available >= 512 * 1024 * 1024 && cpus >= 6 {
+        4
+    } else {
+        2
     }
-    POOL.get_or_init(|| {
+}
+
+fn ivfc_batch_hash_pool(bytes: u64) -> Option<&'static rayon::ThreadPool> {
+    static TWO: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    static FOUR: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let workers = ivfc_batch_hash_workers(bytes, available_memory_bytes(), num_cpus::get());
+    let pool = match workers {
+        2 => &TWO,
+        4 => &FOUR,
+        _ => return None,
+    };
+    pool.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .thread_name(|i| format!("nsrp-ivfc-hash-{i}"))
+            .num_threads(workers)
+            .thread_name(move |i| format!("nsrp-ivfc-hash-{workers}-{i}"))
             .build()
             .ok()
     })
@@ -379,7 +391,7 @@ fn verify_ivfc_block_range<R: Read + Seek>(
     if start == end {
         return Ok(());
     }
-    // Only the dedicated two-worker digest path for large child levels
+    // Only the dedicated bounded digest path for large child levels
     // gets a larger read batch. BKTR multi-reader and low-memory paths
     // retain the original bounded scratch.
     let read_batch = if batch_pool.is_some() && child_size >= IVFC_BATCH_PARALLEL_MIN_BYTES {
@@ -683,6 +695,17 @@ mod stage399_tests {
         assert!(!ivfc_batch_hash_enabled(512 * MIB as u64, 128 * MIB - 1, 4));
         assert!(!ivfc_batch_hash_enabled(512 * MIB as u64, 128 * MIB, 3));
         assert!(ivfc_batch_hash_enabled(512 * MIB as u64, 128 * MIB, 4));
+        assert_eq!(ivfc_batch_hash_workers(512 * MIB as u64, 128 * MIB, 4), 2);
+        assert_eq!(ivfc_batch_hash_workers(1024 * MIB as u64, 512 * MIB, 6), 4);
+        assert_eq!(
+            ivfc_batch_hash_workers(1024 * MIB as u64, 512 * MIB - 1, 6),
+            2
+        );
+        assert_eq!(ivfc_batch_hash_workers(1024 * MIB as u64, 512 * MIB, 5), 2);
+        assert_eq!(
+            ivfc_batch_hash_workers(512 * MIB as u64 - 1, usize::MAX, 12),
+            0
+        );
         let block = 4096usize;
         let child_offset = 64 * 1024usize;
         let size = 2 * MIB + 123;

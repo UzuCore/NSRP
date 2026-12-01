@@ -145,6 +145,7 @@ pub(crate) fn copy_raw_member_verified<R: Read + Seek>(
         ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         let n = left.min(scratch.len() as u64) as usize;
         reader.read_exact(&mut scratch[..n])?;
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         if let Some(hash) = &mut digest {
             hash.update(&scratch[..n]);
         }
@@ -205,6 +206,12 @@ pub(crate) fn planned_decoded_size<R: Read + Seek>(
     Ok(size)
 }
 
+// Never reserve a full 2 MiB copy buffer for a small control or metadata
+// member. A one-byte capacity keeps zero-sized auxiliary copies valid.
+fn materialization_buffer_size(size: u64) -> usize {
+    size.clamp(1, 2 * 1024 * 1024) as usize
+}
+
 /// Reconstruct a single entry into a private file on the output volume.
 /// If metadata supplies an expected digest, verify it before publication;
 /// unknown entries retain standard decoding. Raw entries are copied without
@@ -225,7 +232,7 @@ pub(crate) fn materialize_entry_verified(
     );
     let file = crate::atomic_file::open_stable_input(input)?;
     let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
-    let mut reader = BufReader::with_capacity(2 * 1024 * 1024, file);
+    let mut reader = BufReader::with_capacity(materialization_buffer_size(entry.size), file);
     ensure!(
         entry
             .offset
@@ -241,8 +248,8 @@ pub(crate) fn materialize_entry_verified(
     let size = prepared.as_ref().map_or(entry.size, |p| p.size());
     if let Some(record) = expected {
         crate::integrity::require_match(
-            record.size == size,
-            "NCZ reconstructed size differs from CNMT",
+            record.size == size && record.hash != [0; 32],
+            "Materialization size or digest differs from CNMT",
         )?;
     }
     let parent = output
@@ -255,8 +262,21 @@ pub(crate) fn materialize_entry_verified(
         .prefix("nsrp_materialize_")
         .tempfile_in(parent)?;
     let result = if let Some(prepared) = prepared {
-        let written = {
-            let mut out = BufWriter::with_capacity(2 * 1024 * 1024, stage.as_file_mut());
+        let written = if prepared.prefer_direct_materialization() {
+            // The private file still receives a full read-back digest,
+            // length check, sync and stable-source check before persist.
+            let written = crate::formats::ncz_stream::restore_prepared_ncz_region(
+                &mut reader,
+                prepared,
+                stage.as_file_mut(),
+                cancel,
+                |_, _| {},
+            )?;
+            stage.as_file_mut().flush()?;
+            written
+        } else {
+            let mut out =
+                BufWriter::with_capacity(materialization_buffer_size(size), stage.as_file_mut());
             let written = crate::formats::ncz_stream::restore_prepared_ncz_region(
                 &mut reader,
                 prepared,
@@ -290,7 +310,9 @@ pub(crate) fn materialize_entry_verified(
         // Raw members are verified against available CNMT digests too.
         // Preserve historical header compatibility through the existing
         // exact/legacy verifier, not a separate unverified copy route.
-        let mut out = BufWriter::with_capacity(2 * 1024 * 1024, stage.reopen()?);
+        let capacity = materialization_buffer_size(size);
+        let mut out = BufWriter::with_capacity(capacity, stage.reopen()?);
+        let mut scratch = crate::memory_budget::try_zeroed::<u8>(capacity)?;
         let result = copy_raw_member_verified(
             &mut reader,
             entry.offset,
@@ -298,7 +320,7 @@ pub(crate) fn materialize_entry_verified(
             &mut out,
             expected,
             keys,
-            &mut vec![0; 2 * 1024 * 1024],
+            &mut scratch,
             cancel,
         )?;
         out.flush()?;
@@ -700,6 +722,22 @@ mod tests {
             )
             .is_err()
         );
+        let absent = ExpectedNca {
+            size: f.nca.len() as u64,
+            hash: [0; 32],
+            title_id: None,
+        };
+        assert!(
+            materialize_entry_verified(
+                &f.nsz,
+                &entry,
+                &output,
+                Some(&absent),
+                None,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
         let mut truncated = entry.clone();
         truncated.size = 8;
         assert!(
@@ -743,6 +781,64 @@ mod tests {
     }
 
     #[test]
+    fn stage6030_materialization_buffers_are_bounded_by_member() {
+        for (size, capacity) in [
+            (0, 1),
+            (1, 1),
+            (65536, 65536),
+            (2 * 1024 * 1024, 2 * 1024 * 1024),
+            (u64::MAX, 2 * 1024 * 1024),
+        ] {
+            assert_eq!(materialization_buffer_size(size), capacity);
+        }
+    }
+
+    #[test]
+    fn stage6030_raw_member_cancel_after_read_does_not_write_payload() -> Result<()> {
+        struct CancellingReader<'a> {
+            cursor: std::io::Cursor<Vec<u8>>,
+            cancel: &'a AtomicBool,
+        }
+        impl Read for CancellingReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.cursor.read(buf)?;
+                if n != 0 {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        impl Seek for CancellingReader<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.cursor.seek(pos)
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let mut reader = CancellingReader {
+            cursor: std::io::Cursor::new(vec![0x42; 4096]),
+            cancel: &cancel,
+        };
+        let mut stage = BufWriter::new(tempfile::tempfile()?);
+        stage.write_all(b"prior")?;
+        assert!(
+            copy_raw_member_verified(
+                &mut reader,
+                0,
+                4096,
+                &mut stage,
+                None,
+                None,
+                &mut [0u8; 4096],
+                &cancel,
+            )
+            .is_err()
+        );
+        stage.flush()?;
+        assert_eq!(stage.get_ref().metadata()?.len(), 5);
+        Ok(())
+    }
+
+    #[test]
     fn stage2740_raw_materialization_validates_cnmt_before_publish() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let source = temp.path().join("package.nsp");
@@ -766,6 +862,12 @@ mod tests {
         let mut wrong = record.clone();
         wrong.hash[0] ^= 1;
         let cancel = AtomicBool::new(false);
+        assert!(
+            materialize_entry_verified(&source, &entry, &output, Some(&wrong), None, &cancel)
+                .is_err()
+        );
+        wrong = record.clone();
+        wrong.hash = [0; 32];
         assert!(
             materialize_entry_verified(&source, &entry, &output, Some(&wrong), None, &cancel)
                 .is_err()
