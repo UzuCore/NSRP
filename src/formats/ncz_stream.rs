@@ -1011,6 +1011,13 @@ pub(crate) fn recover_legacy_counter_with_hash_headers<R: Read + Seek>(
 
 const MIB: usize = 1024 * 1024;
 
+/// Physical headroom alone can overstate allocatable memory on Windows
+/// when the commit limit is nearly exhausted. Respect both limits.
+#[cfg(any(windows, test))]
+fn memory_headroom(physical: u64, commit: u64) -> usize {
+    usize::try_from(physical.min(commit)).unwrap_or(usize::MAX)
+}
+
 /// An operation-start scheduling hint, not a reservation or hard allocator
 /// limit. Windows is the shipping platform; use a conservative fallback on
 /// other targets or if the query fails. No new process or dependency.
@@ -1024,7 +1031,7 @@ fn available_memory_bytes() -> usize {
         };
         // SAFETY: initialized structure, correct length and live pointer.
         if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() {
-            return usize::try_from(status.ullAvailPhys).unwrap_or(usize::MAX);
+            return memory_headroom(status.ullAvailPhys, status.ullAvailPageFile);
         }
     }
     2 * 1024 * MIB
@@ -1584,6 +1591,9 @@ mod stage14_tests {
 
     #[test]
     fn stage4715_decode_pressure_and_fallible_buffers() -> Result<()> {
+        assert_eq!(memory_headroom(8 * MIB as u64, 2 * MIB as u64), 2 * MIB);
+        assert_eq!(memory_headroom(2 * MIB as u64, 8 * MIB as u64), 2 * MIB);
+        assert_eq!(memory_headroom(u64::MAX, 0), 0);
         assert_eq!(decode_payload_budget(0), 4 * MIB);
         assert_eq!(decode_payload_budget(usize::MAX), DECODE_PAYLOAD_BUDGET);
         let budget = decode_payload_budget(64 * MIB);

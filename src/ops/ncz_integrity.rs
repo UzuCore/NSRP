@@ -5,7 +5,8 @@
 use crate::{
     formats::{
         nca::{
-            legacy_hash_headers, match_hash_headers, validate_legacy_ticketless_nca_reader_for_hash,
+            NCA_XTS_HEADER_SIZE, fuse_candidate_hashes, legacy_hash_headers, match_hash_headers,
+            validate_legacy_ticketless_nca_reader_for_hash,
         },
         ncz_stream::{
             recover_legacy_counter_with_hash_headers, recover_legacy_counter_with_verified_hash,
@@ -350,45 +351,74 @@ pub(crate) fn verify_decoded_ncz<R: Read + Seek>(
     let result = (|| -> Result<NczVerification> {
         use std::time::{Duration, Instant};
         let trace = std::env::var_os("NSRP_STAGE14_PROFILE").is_some();
-        stage.seek(SeekFrom::Start(start))?;
-        let mut hash = Sha256::new();
-        let mut buf = vec![0u8; 1024 * 1024];
-        let (mut read_time, mut hash_time) = (Duration::ZERO, Duration::ZERO);
-        let mut left = size;
-        while left > 0 {
-            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-            let count = left.min(buf.len() as u64) as usize;
-            let started = trace.then(Instant::now);
-            stage.read_exact(&mut buf[..count])?;
-            if let Some(started) = started {
-                read_time += started.elapsed();
-            }
-            let started = trace.then(Instant::now);
-            hash.update(&buf[..count]);
-            if let Some(started) = started {
-                hash_time += started.elapsed();
-            }
-            left -= count as u64;
-        }
-        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-        let exact = hash.finalize().as_slice() == expected.hash;
-        if trace {
-            eprintln!(
-                "STAGE4358_NCZ_EXACT_HASH_PROFILE bytes={size} read_ms={} hash_ms={} exact={exact}",
-                read_time.as_millis(),
-                hash_time.as_millis()
-            );
-        }
-        if exact {
-            return Ok(NczVerification::Exact);
-        }
-        // Derive historical headers once; reuse the exact-pass scratch and
-        // retain those same candidates for the hash-gated counter fallback.
+        let mut buf = Vec::new();
+        let scratch_len = size.clamp(1, 1024 * 1024) as usize;
+        buf.try_reserve_exact(scratch_len)
+            .context("NCZ verification buffer allocation failed")?;
+        buf.resize(scratch_len, 0u8);
+        // Historical alternatives are read-only hashes of the same body.
+        // Derive them from the actual staged header before the full scan.
+        // If the header is not recognizable or keys are absent, exact
+        // verification remains sufficient and does not require decryption.
         let mut headers = Vec::new();
         if let (Some(keys), Some(title_id)) = (keys, expected.title_id.as_deref())
             && keys.prod_key("header_key").is_some()
         {
             headers = legacy_hash_headers(stage, start, size, title_id, keys).unwrap_or_default();
+        }
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        if !headers.is_empty() && fuse_candidate_hashes(size) {
+            stage.seek(SeekFrom::Start(start))?;
+            let mut original = vec![0; NCA_XTS_HEADER_SIZE];
+            stage.read_exact(&mut original)?;
+            headers.insert(0, original);
+            let matched = match_hash_headers(
+                stage,
+                start,
+                size,
+                &headers,
+                &expected.hash,
+                cancel,
+                &mut buf,
+            )?;
+            headers.remove(0);
+            match matched {
+                Some(0) => return Ok(NczVerification::Exact),
+                Some(_) => return Ok(NczVerification::HistoricalHeader),
+                None => {}
+            }
+        } else {
+            stage.seek(SeekFrom::Start(start))?;
+            let mut hash = Sha256::new();
+            let (mut read_time, mut hash_time) = (Duration::ZERO, Duration::ZERO);
+            let mut left = size;
+            while left > 0 {
+                ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+                let count = left.min(buf.len() as u64) as usize;
+                let started = trace.then(Instant::now);
+                stage.read_exact(&mut buf[..count])?;
+                if let Some(started) = started {
+                    read_time += started.elapsed();
+                }
+                let started = trace.then(Instant::now);
+                hash.update(&buf[..count]);
+                if let Some(started) = started {
+                    hash_time += started.elapsed();
+                }
+                left -= count as u64;
+            }
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            let exact = hash.finalize().as_slice() == expected.hash;
+            if trace {
+                eprintln!(
+                    "STAGE4358_NCZ_EXACT_HASH_PROFILE bytes={size} read_ms={} hash_ms={} exact={exact}",
+                    read_time.as_millis(),
+                    hash_time.as_millis()
+                );
+            }
+            if exact {
+                return Ok(NczVerification::Exact);
+            }
             if match_hash_headers(
                 stage,
                 start,
@@ -397,15 +427,15 @@ pub(crate) fn verify_decoded_ncz<R: Read + Seek>(
                 &expected.hash,
                 cancel,
                 &mut buf,
-            )
-            .unwrap_or(None)
+            )?
             .is_some()
             {
-                ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
                 return Ok(NczVerification::HistoricalHeader);
             }
-            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         }
+        // Keep the same historical candidates for the hash-gated counter
+        // fallback; none of the speculative hashes can modify the stage.
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         let recovered = if headers.is_empty() {
             recover_legacy_counter_with_verified_hash(
                 encoded,
@@ -455,6 +485,115 @@ mod tests {
         },
     };
     use std::fs;
+
+    #[test]
+    fn stage4820_combined_exact_and_historical_stage_verification() -> Result<()> {
+        use std::io::Cursor;
+        let title_id = "01006d901dbc6800";
+        let mut keys = KeySet {
+            prod: HashMap::new(),
+            title: HashMap::new(),
+        };
+        keys.prod.insert("header_key".into(), (0..32u8).collect());
+        let key = keys.prod_key("header_key").unwrap();
+        let mut plain = vec![0u8; NCA_XTS_HEADER_SIZE];
+        plain[0x200..0x204].copy_from_slice(b"NCA3");
+        plain[0x206] = 1;
+        plain[0x300..0x340].fill(0x44);
+        let mut original = plain.clone();
+        crate::crypto::nca_xts_transform(&mut original, key, true)?;
+        let mut retail = plain;
+        retail[0x230..0x238].copy_from_slice(&hex::decode(title_id)?);
+        retail[0x23f] = 1;
+        retail[0x300..0x340].fill(0);
+        crate::crypto::nca_xts_transform(&mut retail, key, true)?;
+        let body: Vec<u8> = (0..(8 * 1024 * 1024 + 13))
+            .map(|i| ((i * 17 + i / 257) % 251) as u8)
+            .collect();
+        let digest = |header: &[u8]| -> [u8; 32] {
+            let mut h = Sha256::new();
+            h.update(header);
+            h.update(&body);
+            h.finalize().into()
+        };
+        let prefix = [0xa5u8; 37];
+        let mut stage = tempfile::tempfile()?;
+        stage.write_all(&prefix)?;
+        stage.write_all(&original)?;
+        stage.write_all(&body)?;
+        stage.write_all(b"unrelated member suffix")?;
+        stage.flush()?;
+        let size = (NCA_XTS_HEADER_SIZE + body.len()) as u64;
+        let mut record = ExpectedNca {
+            hash: digest(&original),
+            size,
+            title_id: Some(title_id.into()),
+        };
+        let mut encoded = Cursor::new(Vec::<u8>::new());
+        for (hash, result) in [
+            (digest(&original), NczVerification::Exact),
+            (digest(&retail), NczVerification::HistoricalHeader),
+        ] {
+            record.hash = hash;
+            stage.seek(SeekFrom::Start(17))?;
+            assert_eq!(
+                verify_decoded_ncz(
+                    &mut encoded,
+                    0,
+                    0,
+                    &mut stage,
+                    prefix.len() as u64,
+                    size,
+                    &record,
+                    Some(&keys),
+                    &AtomicBool::new(false)
+                )?,
+                result
+            );
+            assert_eq!(stage.stream_position()?, 17);
+        }
+        // Bad digest cannot be accepted merely because a historical header
+        // can be derived; the independent counter recovery must also fail.
+        record.hash = [0x7f; 32];
+        assert!(
+            verify_decoded_ncz(
+                &mut encoded,
+                0,
+                0,
+                &mut stage,
+                prefix.len() as u64,
+                size,
+                &record,
+                Some(&keys),
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+        assert_eq!(stage.stream_position()?, 17);
+        assert!(
+            verify_decoded_ncz(
+                &mut encoded,
+                0,
+                0,
+                &mut stage,
+                prefix.len() as u64,
+                size,
+                &record,
+                Some(&keys),
+                &AtomicBool::new(true)
+            )
+            .is_err()
+        );
+        stage.seek(SeekFrom::Start(0))?;
+        let mut actual = Vec::new();
+        stage.read_to_end(&mut actual)?;
+        let mut expected = prefix.to_vec();
+        expected.extend_from_slice(&original);
+        expected.extend_from_slice(&body);
+        expected.extend_from_slice(b"unrelated member suffix");
+        assert_eq!(actual, expected);
+        Ok(())
+    }
 
     #[test]
     fn stage282_partial_metadata_does_not_discard_readable_digests() -> Result<()> {

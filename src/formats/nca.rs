@@ -10,12 +10,16 @@ use crate::{
     keys::KeySet,
 };
 use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -471,12 +475,17 @@ pub(crate) fn restore_legacy_rights_header_region_cancelable(
 
     // With no matching title key there is nothing we may write. Avoid
     // hashing an arbitrarily large rights-free body merely to return false.
-    let candidates = legacy_retail_header_candidates(&info, title_id, keys, true)?;
+    let mut candidates = legacy_retail_header_candidates(&info, title_id, keys, true)?;
     if candidates.is_empty() {
         return Ok(false);
     }
-    let mut scratch = vec![0u8; 1024 * 1024];
-    if match_hash_headers(
+    let fuse = fuse_candidate_hashes(size);
+    let mut scratch = vec![0u8; (size - NCA_XTS_HEADER_SIZE as u64).clamp(1, 1024 * 1024) as usize];
+    // Prefer the original header. A bounded pool lets large members share
+    // one scan; small or CPU-constrained workloads retain exact-first.
+    if fuse {
+        candidates.insert(0, encrypted_header);
+    } else if match_hash_headers(
         &mut reader,
         offset,
         size,
@@ -489,9 +498,6 @@ pub(crate) fn restore_legacy_rights_header_region_cancelable(
     {
         return Ok(false);
     }
-
-    // All permitted historical candidates share the same body. Read it
-    // once rather than seeking back and reading the entire NCA per header.
     let Some(index) = match_hash_headers(
         &mut reader,
         offset,
@@ -504,6 +510,9 @@ pub(crate) fn restore_legacy_rights_header_region_cancelable(
     else {
         return Ok(false);
     };
+    if fuse && index == 0 {
+        return Ok(false);
+    }
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     let mut file = OpenOptions::new().write(true).open(path)?;
     file.seek(SeekFrom::Start(offset))?;
@@ -634,6 +643,47 @@ fn legacy_retail_header_candidates(
     Ok(candidates)
 }
 
+// Independent SHA-256 states cannot share the SHA compression result, but
+// they can consume the same immutable chunk concurrently. Reuse a small
+// dedicated pool across all members; never create one pool per NCA or use
+// the unrestricted global Rayon pool. If pool construction fails, the
+// exact serial path remains available.
+fn candidate_hash_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = num_cpus::get().min(3);
+        (workers >= 2)
+            .then(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .thread_name(|i| format!("nsrp-nca-hash-{i}"))
+                    .build()
+                    .ok()
+            })
+            .flatten()
+    })
+    .as_ref()
+}
+
+/// Fusing exact and speculative historical states trades extra CPU for a
+/// saved read. Do not impose that tradeoff on small members or low-core
+/// machines, and fall back if the reusable pool is unavailable.
+pub(crate) fn fuse_candidate_hashes(size: u64) -> bool {
+    size.saturating_sub(NCA_XTS_HEADER_SIZE as u64) >= 8 * 1024 * 1024
+        && num_cpus::get() >= 3
+        && candidate_hash_pool().is_some()
+}
+
+fn update_candidate_hashes(hashes: &mut [Sha256], bytes: &[u8], pool: Option<&rayon::ThreadPool>) {
+    if let Some(pool) = pool.filter(|_| hashes.len() > 1 && bytes.len() >= 256 * 1024) {
+        pool.install(|| hashes.par_iter_mut().for_each(|hash| hash.update(bytes)));
+    } else {
+        for hash in hashes {
+            hash.update(bytes);
+        }
+    }
+}
+
 /// Hash one immutable body against multiple exact candidate headers.
 /// Callers own the reader cursor; public wrappers restore it if required.
 pub(crate) fn match_hash_headers<R: Read + Seek>(
@@ -667,6 +717,11 @@ pub(crate) fn match_hash_headers<R: Read + Seek>(
         .collect::<Vec<_>>();
     reader.seek(SeekFrom::Start(offset + NCA_XTS_HEADER_SIZE as u64))?;
     let mut left = size - NCA_XTS_HEADER_SIZE as u64;
+    // Small members are cheaper inline. Keep the pool bounded to three
+    // workers even if a caller provides a larger candidate list.
+    let pool = (hashes.len() > 1 && left >= 8 * 1024 * 1024 && scratch.len() >= 256 * 1024)
+        .then(candidate_hash_pool)
+        .flatten();
     let trace = std::env::var_os("NSRP_STAGE14_PROFILE").is_some();
     let mut read_time = Duration::ZERO;
     let mut hash_time = Duration::ZERO;
@@ -679,9 +734,7 @@ pub(crate) fn match_hash_headers<R: Read + Seek>(
             read_time += started.elapsed();
         }
         let started = trace.then(Instant::now);
-        for hash in &mut hashes {
-            hash.update(&scratch[..n]);
-        }
+        update_candidate_hashes(&mut hashes, &scratch[..n], pool);
         if let Some(started) = started {
             hash_time += started.elapsed();
         }
@@ -693,12 +746,13 @@ pub(crate) fn match_hash_headers<R: Read + Seek>(
         .position(|h| h.finalize().as_slice() == expected);
     if trace {
         eprintln!(
-            "STAGE4358_HEADER_HASH_PROFILE bytes={} candidates={} read_ms={} hash_ms={} matched={}",
+            "STAGE4358_HEADER_HASH_PROFILE bytes={} candidates={} read_ms={} hash_ms={} matched={} parallel={}",
             size - NCA_XTS_HEADER_SIZE as u64,
             headers.len(),
             read_time.as_millis(),
             hash_time.as_millis(),
-            matched.is_some()
+            matched.is_some(),
+            pool.is_some()
         );
     }
     Ok(matched)
@@ -1210,6 +1264,67 @@ mod tests {
             .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn stage4810_parallel_candidate_hashes_match_serial_and_reference() -> Result<()> {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
+        let heads = [
+            vec![0x1a; NCA_XTS_HEADER_SIZE],
+            vec![0x4b; NCA_XTS_HEADER_SIZE],
+            vec![0x8c; NCA_XTS_HEADER_SIZE],
+        ];
+        let body: Vec<u8> = (0..(3 * 1024 * 1024 + 37))
+            .map(|i| ((i * 31 + i / 251) % 256) as u8)
+            .collect();
+        let seeds = || {
+            heads
+                .iter()
+                .map(|header| {
+                    let mut hash = Sha256::new();
+                    hash.update(header);
+                    hash
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut serial = seeds();
+        let mut parallel = seeds();
+        for chunk in body.chunks(1024 * 1024 + 3) {
+            update_candidate_hashes(&mut serial, chunk, None);
+            update_candidate_hashes(&mut parallel, chunk, Some(&pool));
+        }
+        for ((a, b), header) in serial.into_iter().zip(parallel).zip(heads) {
+            let mut independent = header;
+            independent.extend_from_slice(&body);
+            assert_eq!(a.finalize(), Sha256::digest(&independent));
+            assert_eq!(b.finalize(), Sha256::digest(&independent));
+        }
+        // The first match must remain the original header if candidates
+        // contain identical bytes; neither hashing path can write input.
+        let mut source = heads_for_test(&body);
+        let size = source.get_ref().len() as u64;
+        let digest: [u8; 32] = Sha256::digest(source.get_ref()).into();
+        let headers = vec![vec![0x1a; NCA_XTS_HEADER_SIZE]; 2];
+        let mut scratch = vec![0; 1024 * 1024];
+        assert_eq!(
+            match_hash_headers(
+                &mut source,
+                0,
+                size,
+                &headers,
+                &digest,
+                &AtomicBool::new(false),
+                &mut scratch
+            )?,
+            Some(0)
+        );
+        Ok(())
+    }
+
+    fn heads_for_test(body: &[u8]) -> std::io::Cursor<Vec<u8>> {
+        let mut data = vec![0x1a; NCA_XTS_HEADER_SIZE];
+        data.extend_from_slice(body);
+        std::io::Cursor::new(data)
     }
 
     #[test]

@@ -2346,8 +2346,15 @@ fn read_bounded<R: Read + Seek>(
     let absolute = base
         .checked_add(relative)
         .context("NCA read address overflow")?;
+    // The metadata cache is bounded by its callers, but the system can
+    // still be under memory pressure. Report an allocation failure instead
+    // of aborting before the private extraction can be cleaned up.
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(count)
+        .context("Filesystem table allocation failed")?;
+    bytes.resize(count, 0u8);
     reader.seek(SeekFrom::Start(absolute))?;
-    let mut bytes = vec![0u8; count];
     reader.read_exact(&mut bytes)?;
     Ok(bytes)
 }

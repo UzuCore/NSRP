@@ -753,17 +753,27 @@ fn read_at(
     output: &mut [u8],
     always_seek: bool,
 ) -> io::Result<()> {
-    let contiguous = !always_seek && *next_at == Some(absolute);
-    *next_at = None;
-    if !contiguous {
-        reader.seek(SeekFrom::Start(absolute))?;
+    let previous = next_at.take();
+    let end = absolute
+        .checked_add(output.len() as u64)
+        .ok_or_else(|| io::Error::other("BKTR physical read overflow"))?;
+    if always_seek || previous != Some(absolute) {
+        // Nearby relocations often point into the same buffered page.
+        // seek_relative can retain the BufReader cache instead of dropping
+        // it on every non-contiguous logical mapping. Limit relative seeks
+        // to the buffer's capacity and use absolute seeks otherwise.
+        let relative = previous
+            .filter(|_| !always_seek)
+            .map(|at| i128::from(absolute) - i128::from(at))
+            .filter(|delta| delta.unsigned_abs() <= reader.capacity() as u128);
+        if let Some(delta) = relative {
+            reader.seek_relative(delta as i64)?;
+        } else {
+            reader.seek(SeekFrom::Start(absolute))?;
+        }
     }
     reader.read_exact(output)?;
-    *next_at = Some(
-        absolute
-            .checked_add(output.len() as u64)
-            .ok_or_else(|| io::Error::other("BKTR physical read overflow"))?,
-    );
+    *next_at = Some(end);
     Ok(())
 }
 
@@ -860,6 +870,14 @@ mod tests {
         read_at(&mut reader, &mut next, 8, &mut bytes, false)?;
         assert_eq!(&bytes, &[8, 9, 10, 11, 12, 13, 14, 15]);
         assert_eq!(next, Some(16));
+        // The first 32-byte physical read starts at offset 8. A logical
+        // jump within that page must not issue another underlying read.
+        let mut physical = reader.get_ref();
+        let physical_end = physical.stream_position()?;
+        assert_eq!(physical_end, 40);
+        read_at(&mut reader, &mut next, 20, &mut bytes, false)?;
+        assert_eq!(&bytes, &[20, 21, 22, 23, 24, 25, 26, 27]);
+        assert_eq!(reader.get_ref().stream_position()?, physical_end);
         read_at(&mut reader, &mut next, 16, &mut bytes, false)?;
         assert_eq!(&bytes, &[16, 17, 18, 19, 20, 21, 22, 23]);
         assert_eq!(next, Some(24));
