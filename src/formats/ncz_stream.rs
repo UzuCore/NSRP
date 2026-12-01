@@ -308,15 +308,41 @@ fn read_decode_payload<R: Read>(reader: &mut R, bytes: &mut Vec<u8>, need: usize
     Ok(())
 }
 
-/// Most package members use four workers. Retain only that bounded pool
-/// across operations, not codec contexts or payload banks. Other explicit
-/// worker counts remain operation-local and retain their requested limit.
-fn shared_decode_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
+/// Avoid thread and second-bank overhead on small members and nearly raw
+/// (storage-bound) NCZs. The validated table gives the exact stored bytes;
+/// do not probe the underlying storage or change any block geometry.
+fn automatic_decode_policy(block: &NczBlockHeader, cpus: usize) -> (usize, bool) {
+    let count = block.compressed_sizes.len();
+    let body = block.decompressed_size;
+    if count <= 2 || body <= 2 * MIB as u64 {
+        return (1, false);
+    }
+    let encoded: u64 = block.compressed_sizes.iter().map(|&n| u64::from(n)).sum();
+    let mostly_stored = encoded >= body.saturating_sub(body / 5);
+    let workers = if body <= 16 * MIB as u64 || mostly_stored {
+        2
+    } else {
+        4
+    };
+    let workers = workers.min(cpus.max(1)).min(count);
+    let pipeline = workers > 1 && !mostly_stored && body >= 32 * MIB as u64 && count >= workers * 3;
+    (workers, pipeline)
+}
+
+/// Retain only the common two- and four-worker pools across members, not
+/// codec contexts or payload banks. Other counts remain operation-local.
+fn shared_decode_pool(workers: usize) -> Option<&'static rayon::ThreadPool> {
+    static TWO: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    static FOUR: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    let pool = match workers {
+        2 => &TWO,
+        4 => &FOUR,
+        _ => return None,
+    };
+    pool.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .thread_name(|i| format!("nsrp-ncz-decode-{i}"))
+            .num_threads(workers)
+            .thread_name(move |i| format!("nsrp-ncz-decode-{workers}-{i}"))
             .build()
             .ok()
     })
@@ -335,14 +361,20 @@ where
     W: Write,
     F: FnMut(u64, u64),
 {
-    let requested_workers = std::env::var("NSRP_NCZ_DECODE_WORKERS")
+    let explicit_workers = std::env::var("NSRP_NCZ_DECODE_WORKERS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .filter(|n| (1..=8).contains(n))
-        .unwrap_or_else(|| num_cpus::get().clamp(1, 4));
-    // Keep the established scheduling default when memory permits.
-    // The memory-aware policy below bounds worker and bank geometry.
-    let enable_pipeline = std::env::var("NSRP_NCZ_DECODE_PIPELINE").as_deref() != Ok("0");
+        .filter(|n| (1..=8).contains(n));
+    let (auto_workers, auto_pipeline) =
+        prepared.header.block.as_ref().map_or((1, false), |block| {
+            automatic_decode_policy(block, num_cpus::get())
+        });
+    let requested_workers = explicit_workers.unwrap_or(auto_workers);
+    // A manual worker preference preserves the former pipeline default.
+    // Both manual and automatic choices remain bounded by memory below.
+    let enable_pipeline = std::env::var("NSRP_NCZ_DECODE_PIPELINE")
+        .map(|value| value != "0")
+        .unwrap_or(explicit_workers.is_some() || auto_pipeline);
     restore_prepared_ncz_region_with_policy(
         reader,
         prepared,
@@ -395,8 +427,8 @@ where
         let budget = decode_payload_budget(available_memory_bytes());
         let workers = decode_worker_count(requested_workers, block_size, count, budget);
         let local_pool;
-        let pool = if workers == 4 {
-            shared_decode_pool()
+        let pool = if matches!(workers, 2 | 4) {
+            shared_decode_pool(workers)
         } else if workers > 1 {
             local_pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
@@ -497,7 +529,7 @@ where
             }
             ensure!(tail.is_empty(), "NCZ decode bank geometry mismatch");
             let active = &mut slices[..batch.count];
-            if let Some(pool) = &pool {
+            if let Some(pool) = pool.filter(|_| batch.count > 1) {
                 pool.install(|| {
                     batch.slots[..batch.count]
                         .par_iter_mut()
@@ -1188,15 +1220,16 @@ fn stream_memory_plan(
         ldm_log: None,
     };
     // Never override normal high-memory defaults or add tables for
-    // small members. The 64..128 MiB class trades ordinary search table
-    // density for one extra history bit, rather than doubling twice.
+    // small members. Keep the conservative plan below 96 MiB. Above it,
+    // bridge the former abrupt 128 MiB threshold with a larger history
+    // and index, while still limiting the ordinary match tables.
     if long_mode
         && level >= 18
         && (64 * MIB..1024 * MIB).contains(&available)
         && body_total > (1u64 << original)
     {
         let source_log = (u64::BITS - body_total.saturating_sub(1).leading_zeros()).clamp(10, 27);
-        let tight = available < 128 * MIB;
+        let tight = available < 96 * MIB;
         plan.window_log = source_log.min((original + if tight { 1 } else { 2 }).min(25));
         plan.table_log = Some(
             original
@@ -1210,6 +1243,14 @@ fn stream_memory_plan(
         );
     }
     plan
+}
+
+/// The I/O scratch is independent of Zstd history/tables. Retain the
+/// normal throughput geometry but avoid an 8 MiB allocation on a host
+/// with little memory left. Never reduce the requested compression level.
+fn stream_input_chunk(level: i32, available: usize) -> usize {
+    let normal = if level >= 18 { MIB } else { 8 * MIB };
+    normal.min((available / 64).max(256 * 1024))
 }
 
 /// Check cancellation even while a stream decoder is filling its input.
@@ -1304,7 +1345,7 @@ where
     }
     let mut hasher = calculate_plaintext_digest.then(Sha256::new);
     let mut processed = 0u64;
-    let chunk_size = if level >= 18 { MIB } else { 8 * MIB };
+    let chunk_size = stream_input_chunk(level, available);
     let mut buffer = try_zeroed::<u8>(usize::try_from(body_total.min(chunk_size as u64))?)?;
     while processed < body_total {
         if cancel.load(Ordering::Relaxed) {
@@ -1312,6 +1353,7 @@ where
         }
         let take = (body_total - processed).min(buffer.len() as u64) as usize;
         reader.read_exact(&mut buffer[..take])?;
+        ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
         let absolute = NCZ_HEADER_SIZE as u64 + processed;
         decrypt_chunk_in_place(&mut buffer[..take], absolute, &plan.crypto_spans)?;
         if let Some(hasher) = &mut hasher {
@@ -1809,6 +1851,15 @@ mod stage14_tests {
                 window_log: 22,
                 table_log: Some(19),
                 ldm_log: Some(17)
+            }
+        );
+        assert_eq!(stream_memory_plan(22, true, large, 95 * MIB), low);
+        assert_eq!(
+            stream_memory_plan(22, true, large, 96 * MIB),
+            StreamMemoryPlan {
+                window_log: 23,
+                table_log: Some(20),
+                ldm_log: Some(18),
             }
         );
         let emergency = stream_memory_plan(22, true, large, 32 * MIB);
@@ -2508,10 +2559,14 @@ mod stage14_tests {
 
     #[test]
     fn stage5260_shared_decode_pool_and_bounded_read_cancellation() -> Result<()> {
-        let a = shared_decode_pool().context("decode worker pool unavailable")?;
-        let b = shared_decode_pool().context("decode worker pool unavailable")?;
+        let a = shared_decode_pool(4).context("decode worker pool unavailable")?;
+        let b = shared_decode_pool(4).context("decode worker pool unavailable")?;
         assert!(std::ptr::eq(a, b));
         assert_eq!(a.current_num_threads(), 4);
+        let two = shared_decode_pool(2).context("two-worker pool unavailable")?;
+        assert!(std::ptr::eq(two, shared_decode_pool(2).unwrap()));
+        assert_eq!(two.current_num_threads(), 2);
+        assert!(shared_decode_pool(3).is_none());
         struct CancelAfter<'a> {
             cancel: &'a AtomicBool,
             calls: usize,
@@ -2545,6 +2600,27 @@ mod stage14_tests {
         assert_eq!(source.calls, 1);
         assert!(buffer[..4 * MIB].iter().all(|&b| b == 0x51));
         Ok(())
+    }
+
+    #[test]
+    fn stage5420_auto_decode_and_stream_scratch_geometry() {
+        let block = |count: usize, encoded: u32| NczBlockHeader {
+            block_size_exponent: 20,
+            decompressed_size: count as u64 * MIB as u64,
+            compressed_sizes: vec![encoded; count],
+        };
+        assert_eq!(automatic_decode_policy(&block(2, 256), 16), (1, false));
+        assert_eq!(automatic_decode_policy(&block(8, 256), 16), (2, false));
+        assert_eq!(
+            automatic_decode_policy(&block(64, MIB as u32), 16),
+            (2, false)
+        );
+        assert_eq!(automatic_decode_policy(&block(64, 256), 16), (4, true));
+        assert_eq!(automatic_decode_policy(&block(64, 256), 1), (1, false));
+        assert_eq!(stream_input_chunk(3, usize::MAX), 8 * MIB);
+        assert_eq!(stream_input_chunk(3, 64 * MIB), MIB);
+        assert_eq!(stream_input_chunk(22, 32 * MIB), MIB / 2);
+        assert_eq!(stream_input_chunk(22, 0), MIB / 4);
     }
 
     #[test]

@@ -1924,6 +1924,7 @@ fn run_romfs_tasks<R: Send, T: Sync>(
     create_reader: impl Fn() -> Result<R> + Sync + Send,
     process: impl Fn(&mut R, &T) -> Result<()> + Sync + Send,
 ) -> Result<()> {
+    ensure_not_cancelled(cancel)?;
     let next = AtomicUsize::new(0);
     let abort = AtomicBool::new(false);
     let result = pool.install(|| {
@@ -1931,7 +1932,9 @@ fn run_romfs_tasks<R: Send, T: Sync>(
             .into_par_iter()
             .try_for_each(|_| -> Result<()> {
                 let result = (|| {
-                    let mut worker = create_reader()?;
+                    // Claim work before opening a reader: a fast peer may
+                    // finish the queue before this worker starts.
+                    let mut worker = None;
                     loop {
                         ensure_not_cancelled(cancel)?;
                         if abort.load(Ordering::Acquire) {
@@ -1941,7 +1944,11 @@ fn run_romfs_tasks<R: Send, T: Sync>(
                         let Some(job) = jobs.get(i) else {
                             break;
                         };
-                        process(&mut worker, job)?;
+                        let reader = match &mut worker {
+                            Some(reader) => reader,
+                            slot @ None => slot.insert(create_reader()?),
+                        };
+                        process(reader, job)?;
                     }
                     Ok(())
                 })();
@@ -2003,7 +2010,7 @@ where
     let mut mode = "serial";
     let mut setup_ms = 0u128;
     let mut task_count = plan.files.len();
-    if workers < 2 || (plan.files.len() < 32 && total_size < 32 * 1024 * 1024) {
+    if workers < 2 || total_size == 0 || (plan.files.len() < 32 && total_size < 32 * 1024 * 1024) {
         for entry in &plan.files {
             copy_romfs_entry(scanner, base, entry, output, cancel)?;
         }
@@ -2024,13 +2031,21 @@ where
         // Source-order work submission is a benchmark opt-in until actual
         // BKTR A/B evidence supports making it the general default. Output
         // boundaries and authenticated mappings remain unchanged.
-        let mut jobs = plan.files.iter().collect::<Vec<_>>();
         if source_order {
+            let mut jobs = plan.files.iter().collect::<Vec<_>>();
             jobs.sort_unstable_by_key(|entry| entry.offset);
+            run_romfs_tasks(&pool, &jobs, cancel, &create_reader, |worker, &entry| {
+                copy_romfs_entry(worker, base, entry, output, cancel)
+            })?;
+        } else {
+            run_romfs_tasks(
+                &pool,
+                &plan.files,
+                cancel,
+                &create_reader,
+                |worker, entry| copy_romfs_entry(worker, base, entry, output, cancel),
+            )?;
         }
-        run_romfs_tasks(&pool, &jobs, cancel, &create_reader, |worker, &entry| {
-            copy_romfs_entry(worker, base, entry, output, cancel)
-        })?;
     } else {
         mode = "chunks";
         // Preallocate all output files before workers begin writing. Every
@@ -2485,7 +2500,7 @@ fn copy_exact<R: Read, W: Write>(
     ensure_not_cancelled(cancel)?;
     if size == 0 {
         writer.flush()?;
-        return Ok(());
+        return ensure_not_cancelled(cancel);
     }
     COPY_SCRATCH.with(|scratch| -> Result<()> {
         let mut buf = scratch.borrow_mut();
@@ -2504,6 +2519,7 @@ fn copy_exact<R: Read, W: Write>(
             ensure_not_cancelled(cancel)?;
             let take = size.min(buf.len() as u64) as usize;
             reader.read_exact(&mut buf[..take])?;
+            ensure_not_cancelled(cancel)?;
             writer.write_all(&buf[..take])?;
             size -= take as u64;
         }
@@ -2511,7 +2527,7 @@ fn copy_exact<R: Read, W: Write>(
     })?;
     ensure_not_cancelled(cancel)?;
     writer.flush()?;
-    Ok(())
+    ensure_not_cancelled(cancel)
 }
 
 #[cfg(test)]
@@ -2526,6 +2542,67 @@ mod tests {
     use std::collections::HashMap;
     use std::io::Cursor;
     use std::sync::Arc;
+
+    #[test]
+    fn stage5490_romfs_workers_skip_idle_and_cancel_before_open() -> Result<()> {
+        let pool = romfs_worker_pool(4)?;
+        let cancel = AtomicBool::new(false);
+        let opens = AtomicUsize::new(0);
+        let create = || {
+            opens.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+        run_romfs_tasks(&pool, &[] as &[usize], &cancel, create, |_, _| Ok(()))?;
+        assert_eq!(opens.load(Ordering::Relaxed), 0);
+        run_romfs_tasks(&pool, &[1], &cancel, create, |_, _| Ok(()))?;
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(run_romfs_tasks(&pool, &[1, 2, 3, 4], &cancel, create, |_, _| Ok(())).is_err());
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn stage5510_romfs_copy_checks_cancellation_after_io() -> Result<()> {
+        struct CancelOnRead<'a>(&'a AtomicBool);
+        impl Read for CancelOnRead<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                bytes.fill(7);
+                self.0.store(true, Ordering::Relaxed);
+                Ok(bytes.len())
+            }
+        }
+        struct CancelOnFlush<'a>(&'a AtomicBool, Vec<u8>);
+        impl Write for CancelOnFlush<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.1.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let mut out = Vec::new();
+        assert!(copy_exact(&mut CancelOnRead(&cancel), &mut out, 17, &cancel).is_err());
+        assert!(out.is_empty());
+        for bytes in [&[][..], &[1, 2, 3][..]] {
+            cancel.store(false, Ordering::Relaxed);
+            let mut out = CancelOnFlush(&cancel, Vec::new());
+            assert!(
+                copy_exact(
+                    &mut Cursor::new(bytes),
+                    &mut out,
+                    bytes.len() as u64,
+                    &cancel
+                )
+                .is_err()
+            );
+            assert_eq!(out.1, bytes);
+        }
+        Ok(())
+    }
 
     #[test]
     fn stage3700_copy_scratch_grows_only_for_actual_payload() -> Result<()> {
