@@ -41,6 +41,12 @@ opt-level = 3
 [profile.release.package."sha2:0.10.9"]
 opt-level = 3
 
+# The bundled Zstandard C codec dominates high-level compression time.
+# Compile it for throughput, not size; preserve the codec version, levels,
+# memory policy, frame format and all native verification paths.
+[profile.release.package.zstd-sys]
+opt-level = 3
+
 # The virtual BKTR mapper, RomFS walker and streaming NCZ/NCA codecs live in
 # our crate, not in aes/ctr. Keep the UI dependencies size-optimized but
 # compile our own hot loops for throughput.

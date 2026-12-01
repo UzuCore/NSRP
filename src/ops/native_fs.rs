@@ -1766,6 +1766,15 @@ fn copy_romfs_entry<R: Read + Seek>(
     copy_exact(reader, &mut file, entry.size, cancel)
 }
 
+// Large serial extracts benefit from physical-order reads without increasing
+// per-worker copy scratch or opening another source handle. Preserve the
+// established small-file traversal; ties use the validated table record.
+fn order_large_romfs_for_read(files: &mut [RomfsFile], total_bytes: u64) {
+    if total_bytes >= (1u64 << 30) && files.windows(2).any(|w| w[0].offset > w[1].offset) {
+        files.sort_unstable_by_key(|entry| (entry.offset, entry.table_record));
+    }
+}
+
 fn extract_romfs<R: Read + Seek>(
     reader: &mut R,
     base: u64,
@@ -1775,13 +1784,16 @@ fn extract_romfs<R: Read + Seek>(
 ) -> Result<usize> {
     // Scan the complete directory/file tree before writing; malformed names,
     // cycles and out-of-bounds entries must not leave partial files behind.
-    let plan = scan_romfs(reader, base, size, cancel)?;
+    let mut plan = scan_romfs(reader, base, size, cancel)?;
     fs::create_dir_all(output)?;
     let total_bytes = plan
         .files
         .iter()
         .try_fold(0u64, |sum, file| sum.checked_add(file.size))
         .context("RomFS output size overflow")?;
+    ensure_not_cancelled(cancel)?;
+    order_large_romfs_for_read(&mut plan.files, total_bytes);
+    ensure_not_cancelled(cancel)?;
     ensure_disk_space(output, total_bytes)?;
     for dir in &plan.dirs {
         ensure_not_cancelled(cancel)?;
@@ -2602,6 +2614,34 @@ mod tests {
             assert_eq!(out.1, bytes);
         }
         Ok(())
+    }
+
+    #[test]
+    fn stage5730_large_romfs_read_order_preserves_checked_entries() {
+        let file = |relative: &str, offset, size, table_record| RomfsFile {
+            relative: relative.into(),
+            offset,
+            size,
+            table_record,
+        };
+        let mut files = vec![
+            file("late", 900, 7, 100),
+            file("empty", 10, 0, 20),
+            file("first", 10, 9, 10),
+            file("middle", 100, 13, 40),
+        ];
+        order_large_romfs_for_read(&mut files, (1u64 << 30) - 1);
+        assert_eq!(files[0].relative, PathBuf::from("late"));
+        order_large_romfs_for_read(&mut files, 1u64 << 30);
+        assert_eq!(
+            files,
+            vec![
+                file("first", 10, 9, 10),
+                file("empty", 10, 0, 20),
+                file("middle", 100, 13, 40),
+                file("late", 900, 7, 100),
+            ]
+        );
     }
 
     #[test]

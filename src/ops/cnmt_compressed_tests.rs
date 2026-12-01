@@ -287,6 +287,78 @@ fn stage4550_real_high_level_package_roundtrip() -> Result<()> {
 }
 
 #[test]
+#[ignore = "full maximum real NSP roundtrip with isolated output and user-owned fixtures"]
+fn stage5800_real_max_raw_package_roundtrip() -> Result<()> {
+    use crate::ops::compress::{CompressOptions, compress_nsp, decompress_nsz_repaired};
+    let input = stage4500_read_env_path("NSRP_STAGE4280_INPUT")?;
+    let prod = stage4500_read_env_path("NSRP_STAGE4280_KEYS")?;
+    let root = stage4500_read_env_path("NSRP_STAGE4280_OUTPUT")?;
+    ensure!(!root.exists(), "Refusing previous QA workspace");
+    let guard = crate::atomic_file::open_stable_input(&input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+    ensure!(stamp.length > (10u64 << 30), "Need maximum raw NSP fixture");
+    let level = std::env::var("NSRP_STAGE4540_LEVEL")?.parse::<i32>()?;
+    ensure!((1..=22).contains(&level), "Invalid compression level");
+    let block = std::env::var("NSRP_STAGE4540_MODE").as_deref() == Ok("block");
+    let long = std::env::var("NSRP_STAGE4540_LONG").as_deref() == Ok("1");
+    let cancel = AtomicBool::new(false);
+    fs::create_dir_all(&root)?;
+    let expected = large_member_snapshot(std::slice::from_ref(&input), false)?;
+    let encoded = root.join("maximum.nsz");
+    let restored = root.join("maximum-restored.nsp");
+    let mut keys = KeySet::load_with_local_title_keys(&prod)?;
+    let mut last = 0;
+    let started = std::time::Instant::now();
+    let stats = compress_nsp(
+        &input,
+        &encoded,
+        &mut keys,
+        &CompressOptions {
+            level,
+            threads: 4,
+            block_mode: block,
+            long_mode: long,
+        },
+        &cancel,
+        &mut |p| {
+            let percent = (p.clamp(0.0, 1.0) * 100.0) as u32;
+            if percent >= last + 10 {
+                last = percent;
+                println!("MAX_PACKAGE_ENCODE {percent}%");
+            }
+        },
+        &mut |_| {},
+    )?;
+    let encode_ms = started.elapsed().as_millis();
+    ensure!(stats.ncz_count > 0, "No actual NCA compression");
+    let started = std::time::Instant::now();
+    decompress_nsz_repaired(
+        &encoded,
+        &restored,
+        &root.join("missing-helper"),
+        &prod,
+        &cancel,
+        &mut |_| {},
+        &mut |_| {},
+    )?;
+    let decode_ms = started.elapsed().as_millis();
+    assert_eq!(
+        expected,
+        large_member_snapshot(std::slice::from_ref(&restored), false)?
+    );
+    crate::atomic_file::check_stable_input(&input, &guard, &stamp)?;
+    println!(
+        "STAGE5800_MAX_ROUNDTRIP level={level} block={block} long={long} input_bytes={} output_bytes={} restored_bytes={} members={} ncz={} encode_ms={encode_ms} decode_ms={decode_ms} exact=true",
+        stamp.length,
+        stats.output_size,
+        fs::metadata(&restored)?.len(),
+        expected.len(),
+        stats.ncz_count
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "real ROM high-level encode and decode cancellation; isolated output only"]
 fn stage4720_real_high_compression_cancel() -> Result<()> {
     use crate::ops::compress::{CompressOptions, compress_nsp, decompress_nsz_repaired};
