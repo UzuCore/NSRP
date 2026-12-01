@@ -2116,7 +2116,16 @@ fn scan_romfs<R: Read + Seek>(
     size: u64,
     cancel: &AtomicBool,
 ) -> Result<RomfsPlan> {
-    scan_romfs_with_cache_limit(reader, base, size, cancel, MAX_PREFETCH_METADATA)
+    // Bound prefetch under pressure. A small page cache still avoids
+    // two physical seeks per metadata record on large trees.
+    let budget = (crate::memory_budget::available_memory_bytes() / 16) as u64;
+    scan_romfs_with_cache_limit(
+        reader,
+        base,
+        size,
+        cancel,
+        budget.min(MAX_PREFETCH_METADATA),
+    )
 }
 
 fn scan_romfs_with_cache_limit<R: Read + Seek>(
@@ -2150,30 +2159,30 @@ fn scan_romfs_with_cache_limit<R: Read + Seek>(
         h.dir_size >= 0x18 && h.data <= size,
         "RomFS layout is invalid"
     );
-    let cached = if h
+    let cache_limit = cache_limit.min(MAX_PREFETCH_METADATA);
+    let prefetch = h
         .dir_size
         .checked_add(h.file_size)
-        .is_some_and(|total| total <= cache_limit.min(MAX_PREFETCH_METADATA))
-    {
-        Some((
-            read_bounded(
-                reader,
-                base,
-                size,
-                h.dir_table,
-                usize::try_from(h.dir_size)?,
-            )?,
-            read_bounded(
-                reader,
-                base,
-                size,
-                h.file_table,
-                usize::try_from(h.file_size)?,
-            )?,
-        ))
-    } else {
-        None
-    };
+        .is_some_and(|total| total <= cache_limit);
+    let page_len = (cache_limit / 2).min(64 * 1024) as usize;
+    let mut dir_cache = RomfsTableReader::new(
+        reader,
+        base,
+        size,
+        h.dir_table,
+        h.dir_size,
+        prefetch,
+        page_len,
+    )?;
+    let mut file_cache = RomfsTableReader::new(
+        reader,
+        base,
+        size,
+        h.file_table,
+        h.file_size,
+        prefetch,
+        page_len,
+    )?;
 
     let mut seen_dirs = HashSet::new();
     let mut seen_files = HashSet::new();
@@ -2182,11 +2191,8 @@ fn scan_romfs_with_cache_limit<R: Read + Seek>(
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     let mut path_bytes = 0usize;
-    let (dir_cache, file_cache) = cached.as_ref().map_or((None, None), |(dir, file)| {
-        (Some(dir.as_slice()), Some(file.as_slice()))
-    });
-    // Borrow prefetched records directly. On the bounded streaming path,
-    // reuse the same stack records and name buffer for the entire scan.
+    // Borrow cached records directly. On the no-cache path, reuse
+    // the same stack records and name buffer for the entire scan.
     let mut dir_scratch = [0u8; 0x18];
     let mut file_scratch = [0u8; 0x20];
     let mut name_scratch = [0u8; MAX_NAME_BYTES as usize];
@@ -2200,15 +2206,7 @@ fn scan_romfs_with_cache_limit<R: Read + Seek>(
         );
         let at = u64::from(entry_offset);
         check_region(at, 0x18, h.dir_size)?;
-        let dir = read_romfs_table(
-            reader,
-            base,
-            size,
-            dir_cache,
-            h.dir_table,
-            at,
-            &mut dir_scratch,
-        )?;
+        let dir = dir_cache.read_record(reader, base, size, at, &mut dir_scratch)?;
         let sibling = read_u32(dir, 4)?;
         let child_dir = read_u32(dir, 8)?;
         let child_file = read_u32(dir, 12)?;
@@ -2219,12 +2217,10 @@ fn scan_romfs_with_cache_limit<R: Read + Seek>(
             ensure!(name_size == 0, "RomFS root must have an empty name");
             parent.clone()
         } else {
-            let name = decode_name(read_romfs_table(
+            let name = decode_name(dir_cache.read_record(
                 reader,
                 base,
                 size,
-                dir_cache,
-                h.dir_table,
                 at + 0x18,
                 &mut name_scratch[..usize::try_from(name_size)?],
             )?)?;
@@ -2251,27 +2247,17 @@ fn scan_romfs_with_cache_limit<R: Read + Seek>(
             );
             let entry_at = u64::from(current);
             check_region(entry_at, 0x20, h.file_size)?;
-            let f = read_romfs_table(
-                reader,
-                base,
-                size,
-                file_cache,
-                h.file_table,
-                entry_at,
-                &mut file_scratch,
-            )?;
+            let f = file_cache.read_record(reader, base, size, entry_at, &mut file_scratch)?;
             let next = read_u32(f, 4)?;
             let data_off = read_u64(f, 8)?;
             let data_size = read_u64(f, 0x10)?;
             let name_size = read_u32(f, 0x1c)?;
             ensure!(name_size <= MAX_NAME_BYTES, "RomFS filename too long");
             check_region(entry_at, 0x20 + u64::from(name_size), h.file_size)?;
-            let name = decode_name(read_romfs_table(
+            let name = decode_name(file_cache.read_record(
                 reader,
                 base,
                 size,
-                file_cache,
-                h.file_table,
                 entry_at + 0x20,
                 &mut name_scratch[..usize::try_from(name_size)?],
             )?)?;
@@ -2314,29 +2300,101 @@ fn charge_romfs_path(path: &Path, total: &mut usize) -> Result<()> {
     Ok(())
 }
 
-fn read_romfs_table<'a, R: Read + Seek>(
-    reader: &mut R,
-    base: u64,
-    size: u64,
-    cached: Option<&'a [u8]>,
+/// Each table owns at most one bounded page (or its full prefetched
+/// bytes). Page misses are bounded by the validated table, not the storage
+/// extent. A failed or partial refill invalidates the previous page.
+struct RomfsTableReader {
     table_offset: u64,
-    record_offset: u64,
-    scratch: &'a mut [u8],
-) -> Result<&'a [u8]> {
-    if let Some(table) = cached {
-        let start = usize::try_from(record_offset)?;
-        let end = start
-            .checked_add(scratch.len())
-            .context("RomFS record address overflow")?;
-        return table
-            .get(start..end)
-            .context("RomFS cached record truncated");
+    table_size: u64,
+    start: u64,
+    valid: usize,
+    bytes: Vec<u8>,
+    page_len: usize,
+}
+
+impl RomfsTableReader {
+    fn new<R: Read + Seek>(
+        reader: &mut R,
+        base: u64,
+        size: u64,
+        table_offset: u64,
+        table_size: u64,
+        prefetch: bool,
+        page_len: usize,
+    ) -> Result<Self> {
+        let bytes = if prefetch {
+            read_bounded(
+                reader,
+                base,
+                size,
+                table_offset,
+                usize::try_from(table_size)?,
+            )?
+        } else {
+            Vec::new()
+        };
+        let valid = bytes.len();
+        Ok(Self {
+            table_offset,
+            table_size,
+            start: 0,
+            valid,
+            bytes,
+            page_len: if prefetch { 0 } else { page_len },
+        })
     }
-    let relative = table_offset
-        .checked_add(record_offset)
-        .context("RomFS record address overflow")?;
-    read_bounded_into(reader, base, size, relative, scratch)?;
-    Ok(scratch)
+
+    fn read_record<'a, R: Read + Seek>(
+        &'a mut self,
+        reader: &mut R,
+        base: u64,
+        size: u64,
+        at: u64,
+        scratch: &'a mut [u8],
+    ) -> Result<&'a [u8]> {
+        check_region(at, scratch.len() as u64, self.table_size)?;
+        let end = at
+            .checked_add(scratch.len() as u64)
+            .context("RomFS record overflow")?;
+        if scratch.is_empty() {
+            return Ok(scratch);
+        }
+        let cached_end = self.start + self.valid as u64;
+        if at >= self.start && end <= cached_end {
+            let from = (at - self.start) as usize;
+            return Ok(&self.bytes[from..from + scratch.len()]);
+        }
+        if self.page_len != 0 && scratch.len() <= self.page_len {
+            let mut start = at / self.page_len as u64 * self.page_len as u64;
+            if end - start > self.page_len as u64 {
+                // Handle an unaligned name spanning two pages in one read.
+                start = at;
+            }
+            let len = (self.table_size - start).min(self.page_len as u64) as usize;
+            self.valid = 0;
+            if self.bytes.len() < len {
+                self.bytes
+                    .try_reserve_exact(len - self.bytes.len())
+                    .context("RomFS page allocation failed")?;
+                self.bytes.resize(len, 0);
+            }
+            let relative = self
+                .table_offset
+                .checked_add(start)
+                .context("RomFS page address overflow")?;
+            read_bounded_into(reader, base, size, relative, &mut self.bytes[..len])?;
+            self.start = start;
+            self.valid = len;
+            let from = (at - start) as usize;
+            return Ok(&self.bytes[from..from + scratch.len()]);
+        }
+        let relative = self
+            .table_offset
+            .checked_add(at)
+            .context("RomFS record address overflow")?;
+        read_bounded_into(reader, base, size, relative, scratch)?;
+        Ok(scratch)
+    }
 }
 
 fn decode_name(bytes: &[u8]) -> Result<&str> {
@@ -3761,10 +3819,10 @@ mod tests {
     }
 
     fn many_file_image(file_count: usize) -> Vec<u8> {
-        const DATA_START: usize = 0x1000;
         const FILE_BYTES: usize = 1024;
         const FILE_RECORD: usize = 0x28;
-        let mut image = vec![0u8; DATA_START + file_count * FILE_BYTES];
+        let data_start = (0x80 + file_count * FILE_RECORD).next_multiple_of(0x1000);
+        let mut image = vec![0u8; data_start + file_count * FILE_BYTES];
         for (at, value) in [
             (0usize, 0x50u64),
             (0x08, 0x50),
@@ -3775,7 +3833,7 @@ mod tests {
             (0x30, 4),
             (0x38, 0x80),
             (0x40, (file_count * FILE_RECORD) as u64),
-            (0x48, DATA_START as u64),
+            (0x48, data_start as u64),
         ] {
             image[at..at + 8].copy_from_slice(&value.to_le_bytes());
         }
@@ -3797,7 +3855,7 @@ mod tests {
             image[record + 24..record + 28].copy_from_slice(&EMPTY_NODE.to_le_bytes());
             image[record + 28..record + 32].copy_from_slice(&8u32.to_le_bytes());
             image[record + 32..record + 40].copy_from_slice(format!("f{i:03}.bin").as_bytes());
-            for (j, byte) in image[DATA_START + i * FILE_BYTES..DATA_START + (i + 1) * FILE_BYTES]
+            for (j, byte) in image[data_start + i * FILE_BYTES..data_start + (i + 1) * FILE_BYTES]
                 .iter_mut()
                 .enumerate()
             {
@@ -3805,6 +3863,73 @@ mod tests {
             }
         }
         image
+    }
+
+    #[test]
+    fn stage5350_romfs_window_cache_matches_direct_and_bounds_io() -> Result<()> {
+        struct Counted<'a> {
+            inner: Cursor<&'a [u8]>,
+            reads: usize,
+        }
+        impl Read for Counted<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                self.inner.read(out)
+            }
+        }
+        impl Seek for Counted<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        let image = many_file_image(900);
+        let cancel = AtomicBool::new(false);
+        let mut direct = Counted {
+            inner: Cursor::new(&image),
+            reads: 0,
+        };
+        let mut paged = Counted {
+            inner: Cursor::new(&image),
+            reads: 0,
+        };
+        let a = scan_romfs_with_cache_limit(&mut direct, 0, image.len() as u64, &cancel, 0)?;
+        let b = scan_romfs_with_cache_limit(&mut paged, 0, image.len() as u64, &cancel, 4096)?;
+        assert_eq!(a, b);
+        assert!(
+            paged.reads * 10 < direct.reads,
+            "{} vs {}",
+            paged.reads,
+            direct.reads
+        );
+        println!(
+            "STAGE5350_ROMFS_CACHE direct_reads={} paged_reads={}",
+            direct.reads, paged.reads
+        );
+        let bytes: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        let mut reader = Cursor::new(&bytes);
+        let mut cache =
+            RomfsTableReader::new(&mut reader, 0, bytes.len() as u64, 13, 8000, false, 1024)?;
+        let mut scratch = [0u8; 96];
+        for at in [0, 1000, 2050, 30, 7904] {
+            assert_eq!(
+                cache.read_record(&mut reader, 0, bytes.len() as u64, at, &mut scratch)?,
+                &bytes[13 + at as usize..13 + at as usize + 96]
+            );
+            assert!(cache.bytes.len() <= 1024);
+        }
+        assert!(
+            cache
+                .read_record(&mut reader, 0, bytes.len() as u64, 7905, &mut scratch)
+                .is_err()
+        );
+        let mut short = Cursor::new(&bytes[..14]);
+        assert!(
+            cache
+                .read_record(&mut short, 0, bytes.len() as u64, 0, &mut scratch)
+                .is_err()
+        );
+        assert_eq!(cache.valid, 0);
+        Ok(())
     }
 
     #[test]
@@ -3831,6 +3956,9 @@ mod tests {
             let streamed =
                 scan_romfs_with_cache_limit(&mut Cursor::new(&image), 0, size, &cancel, 0)?;
             assert_eq!(cached, streamed);
+            let paged =
+                scan_romfs_with_cache_limit(&mut Cursor::new(&image), 0, size, &cancel, 512)?;
+            assert_eq!(cached, paged);
             assert!(!cached.files.is_empty());
         }
         let mut bad = vec![
@@ -3847,7 +3975,7 @@ mod tests {
         invalid_utf8[0xa0] = 0xff;
         bad.push(invalid_utf8);
         for image in bad {
-            for limit in [0, MAX_PREFETCH_METADATA] {
+            for limit in [0, 64, MAX_PREFETCH_METADATA] {
                 assert!(
                     scan_romfs_with_cache_limit(
                         &mut Cursor::new(&image),

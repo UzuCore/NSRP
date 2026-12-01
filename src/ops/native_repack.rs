@@ -462,6 +462,7 @@ where
         let peer_abort = AtomicBool::new(false);
         std::thread::scope(|scope| -> Result<()> {
             let mut jobs = Vec::with_capacity(workers);
+            let mut first_error = None;
             for i in 0..workers {
                 let start = i as u64 * per_worker;
                 let end = count.min(start + per_worker);
@@ -470,29 +471,39 @@ where
                 }
                 let factory = &create_reader;
                 let peer_abort = &peer_abort;
-                jobs.push(scope.spawn(move || {
-                    let result = (|| -> Result<()> {
-                        if peer_abort.load(Ordering::Relaxed) {
-                            return Ok(());
+                let spawned = std::thread::Builder::new()
+                    .name(format!("nsrp-ivfc-{i}"))
+                    .spawn_scoped(scope, move || {
+                        let result = (|| -> Result<()> {
+                            if peer_abort.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            let mut local = factory()?;
+                            verify_ivfc_block_range(
+                                &mut local,
+                                parent,
+                                child,
+                                start,
+                                end,
+                                cancel,
+                                Some(peer_abort),
+                            )
+                        })();
+                        if result.is_err() {
+                            peer_abort.store(true, Ordering::Relaxed);
                         }
-                        let mut local = factory()?;
-                        verify_ivfc_block_range(
-                            &mut local,
-                            parent,
-                            child,
-                            start,
-                            end,
-                            cancel,
-                            Some(peer_abort),
-                        )
-                    })();
-                    if result.is_err() {
+                        result
+                    });
+                match spawned {
+                    Ok(job) => jobs.push(job),
+                    Err(error) => {
                         peer_abort.store(true, Ordering::Relaxed);
+                        first_error =
+                            Some(anyhow::Error::new(error).context("IVFC worker creation failed"));
+                        break;
                     }
-                    result
-                }));
+                }
             }
-            let mut first_error = None;
             for job in jobs {
                 let result = job
                     .join()

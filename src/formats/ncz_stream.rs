@@ -300,8 +300,27 @@ impl DecodeSlot {
 /// banks and do not expose stale bytes after a short read.
 fn read_decode_payload<R: Read>(reader: &mut R, bytes: &mut Vec<u8>, need: usize) -> Result<()> {
     grow_decode_buffer(bytes, need)?;
-    reader.read_exact(&mut bytes[..need])?;
+    // Keep the normal 1 MiB x 4 bank coalesced. Unusually large
+    // external blocks must not delay cancellation for a whole 64+ MiB read.
+    for chunk in bytes[..need].chunks_mut(4 * MIB) {
+        reader.read_exact(chunk)?;
+    }
     Ok(())
+}
+
+/// Most package members use four workers. Retain only that bounded pool
+/// across operations, not codec contexts or payload banks. Other explicit
+/// worker counts remain operation-local and retain their requested limit.
+fn shared_decode_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .thread_name(|i| format!("nsrp-ncz-decode-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
 }
 
 pub(crate) fn restore_prepared_ncz_region<R, W, F>(
@@ -375,10 +394,18 @@ where
         // Reuse the bounded set of buffers and zstd contexts for all blocks.
         let budget = decode_payload_budget(available_memory_bytes());
         let workers = decode_worker_count(requested_workers, block_size, count, budget);
-        let pool = (workers > 1)
-            .then(|| rayon::ThreadPoolBuilder::new().num_threads(workers).build())
-            .transpose()
-            .context("NCZBLOCK 복원 작업자 생성 실패")?;
+        let local_pool;
+        let pool = if workers == 4 {
+            shared_decode_pool()
+        } else if workers > 1 {
+            local_pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .ok();
+            local_pool.as_ref()
+        } else {
+            None
+        };
         struct DecodeBatch {
             bank: usize,
             slots: Vec<DecodeSlot>,
@@ -401,8 +428,9 @@ where
             (Duration::ZERO, Duration::ZERO, Duration::ZERO);
         let mut plain_bytes = [0usize; 2];
         let mut decoder_slots = [0usize; 2];
-        let pipelined =
-            decode_pipeline_enabled(workers, block_size, count, budget) && enable_pipeline;
+        let pipelined = pool.is_some()
+            && decode_pipeline_enabled(workers, block_size, count, budget)
+            && enable_pipeline;
         let read_batch = |reader: &mut R,
                           batch: &mut DecodeBatch,
                           index: usize,
@@ -1159,17 +1187,27 @@ fn stream_memory_plan(
         table_log: None,
         ldm_log: None,
     };
-    // The very-low-headroom path remains conservative. Never override
-    // normal high-memory defaults or add tables for a small member.
+    // Never override normal high-memory defaults or add tables for
+    // small members. The 64..128 MiB class trades ordinary search table
+    // density for one extra history bit, rather than doubling twice.
     if long_mode
         && level >= 18
-        && (128 * MIB..1024 * MIB).contains(&available)
+        && (64 * MIB..1024 * MIB).contains(&available)
         && body_total > (1u64 << original)
     {
         let source_log = (u64::BITS - body_total.saturating_sub(1).leading_zeros()).clamp(10, 27);
-        plan.window_log = source_log.min((original + 2).min(25));
-        plan.table_log = Some(original.saturating_sub(1).clamp(18, 23));
-        plan.ldm_log = Some(original.saturating_sub(3).clamp(16, 21));
+        let tight = available < 128 * MIB;
+        plan.window_log = source_log.min((original + if tight { 1 } else { 2 }).min(25));
+        plan.table_log = Some(
+            original
+                .saturating_sub(if tight { 2 } else { 1 })
+                .clamp(18, 23),
+        );
+        plan.ldm_log = Some(
+            original
+                .saturating_sub(if tight { 4 } else { 3 })
+                .clamp(16, 21),
+        );
     }
     plan
 }
@@ -1765,8 +1803,17 @@ mod stage14_tests {
             }
         );
         let low = stream_memory_plan(22, true, large, 64 * MIB);
-        assert_eq!(low.table_log, None);
-        assert_eq!(low.window_log, 21);
+        assert_eq!(
+            low,
+            StreamMemoryPlan {
+                window_log: 22,
+                table_log: Some(19),
+                ldm_log: Some(17)
+            }
+        );
+        let emergency = stream_memory_plan(22, true, large, 32 * MIB);
+        assert_eq!(emergency.table_log, None);
+        assert_eq!(emergency.window_log, 20);
         let normal = stream_memory_plan(22, true, large, 8 * 1024 * MIB);
         assert_eq!(normal.window_log, 27);
         assert_eq!(normal.table_log, None);
@@ -1810,7 +1857,7 @@ mod stage14_tests {
             content_type: 0,
         };
         let cancel = AtomicBool::new(false);
-        for available in [32 * MIB, usize::MAX] {
+        for available in [32 * MIB, 64 * MIB, usize::MAX] {
             let mut encoded = Vec::new();
             let actual = write_stream_body(
                 &mut Cursor::new(&raw),
@@ -2456,6 +2503,47 @@ mod stage14_tests {
         }
         assert!(read_decode_payload(&mut &[0x55; 3][..], &mut bank, 4).is_err());
         assert!(slot.decode(&mut bank[..4]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stage5260_shared_decode_pool_and_bounded_read_cancellation() -> Result<()> {
+        let a = shared_decode_pool().context("decode worker pool unavailable")?;
+        let b = shared_decode_pool().context("decode worker pool unavailable")?;
+        assert!(std::ptr::eq(a, b));
+        assert_eq!(a.current_num_threads(), 4);
+        struct CancelAfter<'a> {
+            cancel: &'a AtomicBool,
+            calls: usize,
+        }
+        impl Read for CancelAfter<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                assert!(bytes.len() <= 4 * MIB);
+                bytes.fill(0x51);
+                self.cancel.store(true, Ordering::Relaxed);
+                Ok(bytes.len())
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let mut source = CancelAfter {
+            cancel: &cancel,
+            calls: 0,
+        };
+        let mut buffer = Vec::new();
+        assert!(
+            read_decode_payload(
+                &mut CancelRead {
+                    reader: &mut source,
+                    cancel: &cancel
+                },
+                &mut buffer,
+                8 * MIB
+            )
+            .is_err()
+        );
+        assert_eq!(source.calls, 1);
+        assert!(buffer[..4 * MIB].iter().all(|&b| b == 0x51));
         Ok(())
     }
 

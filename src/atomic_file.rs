@@ -199,6 +199,7 @@ fn copy_exact_digest<R: Read, W: Write>(
         input
             .read_exact(&mut buf[..n])
             .context("Generated source shortened while copying")?;
+        ensure!(!cancel.load(Ordering::Relaxed), "Publication cancelled");
         output.write_all(&buf[..n])?;
         digest.update(&buf[..n]);
         remaining -= n as u64;
@@ -208,7 +209,9 @@ fn copy_exact_digest<R: Read, W: Write>(
         input.read(&mut buf[..1])? == 0,
         "Generated source grew while copying"
     );
+    ensure!(!cancel.load(Ordering::Relaxed), "Publication cancelled");
     output.flush()?;
+    ensure!(!cancel.load(Ordering::Relaxed), "Publication cancelled");
     Ok(digest.finalize().into())
 }
 
@@ -363,6 +366,94 @@ mod tests {
             .is_err()
         );
         assert!(dst.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn stage5330_publication_io_cancellation_and_write_failure() -> Result<()> {
+        use std::io::{self, Cursor};
+        struct ReadCancel<'a> {
+            cancel: &'a AtomicBool,
+        }
+        impl Read for ReadCancel<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                out.fill(9);
+                self.cancel.store(true, Ordering::Relaxed);
+                Ok(out.len())
+            }
+        }
+        struct FlushCancel<'a> {
+            cancel: &'a AtomicBool,
+            bytes: Vec<u8>,
+        }
+        impl Write for FlushCancel<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.cancel.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        struct FailWrite(usize);
+        impl Write for FailWrite {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::other("injected storage write failure"));
+                }
+                let n = bytes.len().min(self.0);
+                self.0 -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let mut scratch = [0u8; 128];
+        let mut output = Vec::new();
+        assert!(
+            copy_exact_digest(
+                &mut ReadCancel { cancel: &cancel },
+                &mut output,
+                128,
+                &mut scratch,
+                &cancel
+            )
+            .is_err()
+        );
+        assert!(output.is_empty());
+        cancel.store(false, Ordering::Relaxed);
+        let mut out = FlushCancel {
+            cancel: &cancel,
+            bytes: Vec::new(),
+        };
+        let payload = vec![9; 1000];
+        assert!(
+            copy_exact_digest(
+                &mut Cursor::new(&payload),
+                &mut out,
+                1000,
+                &mut scratch,
+                &cancel
+            )
+            .is_err()
+        );
+        assert_eq!(out.bytes, payload);
+        cancel.store(false, Ordering::Relaxed);
+        let mut fail = FailWrite(100);
+        assert!(
+            copy_exact_digest(
+                &mut Cursor::new(&payload),
+                &mut fail,
+                1000,
+                &mut scratch,
+                &cancel
+            )
+            .is_err()
+        );
+        assert_eq!(fail.0, 0);
         Ok(())
     }
 
