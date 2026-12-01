@@ -836,6 +836,29 @@ pub(crate) fn recover_legacy_counter_with_hash_headers<R: Read + Seek>(
     result
 }
 
+/// Zstd's default MT job size is four times windowLog for ordinary
+/// streams (128 MiB at windowLog=25). Multiple queued input/output jobs
+/// can therefore reserve gigabytes even at level 1. Keep level/window
+/// unchanged, but bound concurrent staging jobs and expensive contexts.
+/// These are scheduling limits, not a hard bound on zstd's total memory.
+fn stream_worker_plan(level: i32, requested: usize, long_mode: bool) -> (u32, Option<u32>) {
+    let limit = if long_mode && level >= 18 {
+        1
+    } else if long_mode || level >= 18 {
+        2
+    } else {
+        4
+    };
+    let workers = requested.clamp(1, limit);
+    if workers == 1 {
+        return (0, None);
+    }
+    // Long-distance matching selects its job size from a different
+    // heuristic; avoid increasing a small LDM job or reducing its overlap.
+    let job = (!long_mode).then_some(32 * 1024 * 1024);
+    (workers as u32, job)
+}
+
 fn write_stream_body<R, W, F>(
     reader: &mut R,
     nca_base: u64,
@@ -862,8 +885,18 @@ where
     } else {
         encoder.window_log(25)?;
     }
-    if threads > 1 {
-        encoder.multithread(threads.min(u32::MAX as usize) as u32)?;
+    let (workers, job_bytes) = stream_worker_plan(level, threads, long_mode);
+    if workers != 0 {
+        encoder.multithread(workers)?;
+        if let Some(job_bytes) = job_bytes {
+            encoder.set_parameter(zstd::zstd_safe::CParameter::JobSize(job_bytes))?;
+        }
+    }
+    if std::env::var_os("NSRP_STAGE14_PROFILE").is_some() {
+        eprintln!(
+            "STAGE4481_NCZ_STREAM_PLAN level={level} requested={threads} workers={workers} job_bytes={} long={long_mode}",
+            job_bytes.unwrap_or(0)
+        );
     }
     let mut hasher = calculate_plaintext_digest.then(Sha256::new);
     let mut processed = 0u64;
@@ -1203,6 +1236,66 @@ mod stage14_tests {
         let expected: [u8; 32] = Sha256::digest(&body).into();
         ensure!(digest == expected);
         Ok((nca, compressed.into_inner()))
+    }
+
+    #[test]
+    fn stage4481_stream_worker_plan_bounds_jobs_without_changing_level() {
+        assert_eq!(stream_worker_plan(1, 1, false), (0, None));
+        assert_eq!(stream_worker_plan(3, 2, false), (2, Some(32 * 1024 * 1024)));
+        assert_eq!(
+            stream_worker_plan(1, usize::MAX, false),
+            (4, Some(32 * 1024 * 1024))
+        );
+        assert_eq!(
+            stream_worker_plan(18, 12, false),
+            (2, Some(32 * 1024 * 1024))
+        );
+        assert_eq!(stream_worker_plan(3, 12, true), (2, None));
+        assert_eq!(stream_worker_plan(22, 12, true), (0, None));
+    }
+
+    #[test]
+    #[ignore = "multi-job streaming geometry and bounded worker policy"]
+    fn stage4482_stream_multiple_jobs_roundtrip() -> Result<()> {
+        let body_len = 70 * 1024 * 1024 + 59;
+        let mut nca = vec![0x7a; NCZ_HEADER_SIZE + body_len];
+        for (i, b) in nca[NCZ_HEADER_SIZE..].iter_mut().enumerate() {
+            *b = ((i % 103) ^ (i / 4099)) as u8;
+        }
+        let plan = NczPlan {
+            original_bytes: nca[..NCZ_HEADER_SIZE].to_vec(),
+            decrypted_recrypted_header: Vec::new(),
+            section_key: [0; 16],
+            sections: vec![NczSection {
+                offset: NCZ_HEADER_SIZE as u64,
+                size: body_len as u64,
+                crypto_type: ENC_NONE,
+                crypto_key: [0; 16],
+                crypto_counter: [0; 16],
+            }],
+            crypto_spans: Vec::new(),
+            content_type: 0,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut encoded = Cursor::new(Vec::new());
+        write_nca_region_to_ncz_unhashed(
+            &mut Cursor::new(&nca),
+            0,
+            nca.len() as u64,
+            &plan,
+            &mut encoded,
+            1,
+            32,
+            false,
+            false,
+            &cancel,
+            |_, _| {},
+        )?;
+        let size = encoded.get_ref().len() as u64;
+        let mut restored = Vec::new();
+        decompress_ncz_region_to_nca(&mut encoded, 0, size, &mut restored, &cancel, |_, _| {})?;
+        assert_eq!(restored, nca);
+        Ok(())
     }
 
     #[test]
