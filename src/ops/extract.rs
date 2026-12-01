@@ -122,21 +122,73 @@ fn verify_program_record(
         stamp.length == record.size && record.hash != [0; 32],
         "Program length or digest differs from CNMT",
     )?;
+    let fused = record.title_id.is_some()
+        && keys.prod_key("header_key").is_some()
+        && crate::formats::nca::fuse_candidate_hashes(record.size);
+    crate::integrity::require_match(
+        program_record_hash_matches(&mut file, record, keys, cancel, fused)?,
+        "Paired Program NCA digest differs from CNMT",
+    )?;
+    crate::atomic_file::check_stable_input(path, &file, &stamp)
+}
+
+/// Recheck the published Program file against CNMT before pairing. The
+/// exact and historical header states may consume one immutable body scan;
+/// no prior verification token, timestamp or header-only match is trusted.
+fn program_record_hash_matches<R: Read + Seek>(
+    file: &mut R,
+    record: &ExpectedNca,
+    keys: &KeySet,
+    cancel: &AtomicBool,
+    fused: bool,
+) -> Result<bool> {
+    use crate::formats::nca::{legacy_hash_headers_with_original, match_hash_headers};
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    if fused
+        && let Some(title) = record.title_id.as_deref()
+        && let Ok(Some((original, mut headers))) =
+            legacy_hash_headers_with_original(file, 0, record.size, title, keys)
+        && !headers.is_empty()
+    {
+        headers.insert(0, original);
+        let cap = if record.size >= 64 * 1024 * 1024
+            && crate::memory_budget::available_memory_bytes() >= 128 * 1024 * 1024
+        {
+            4 * 1024 * 1024
+        } else {
+            1024 * 1024
+        };
+        let mut scratch =
+            crate::memory_budget::try_zeroed::<u8>(record.size.clamp(1, cap) as usize)?;
+        return Ok(match_hash_headers(
+            file,
+            0,
+            record.size,
+            &headers,
+            &record.hash,
+            cancel,
+            &mut scratch,
+        )?
+        .is_some());
+    }
+    file.seek(SeekFrom::Start(0))?;
     let mut hash = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
+    let mut buf =
+        crate::memory_budget::try_zeroed::<u8>(record.size.clamp(1, 1024 * 1024) as usize)?;
+    let mut left = record.size;
+    while left > 0 {
         ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
+        let n = left.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n])?;
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         hash.update(&buf[..n]);
+        left -= n as u64;
     }
     let exact = hash.finalize().as_slice() == record.hash;
     let historical = !exact
         && record.title_id.as_deref().is_some_and(|title| {
             crate::formats::nca::validate_legacy_ticketless_nca_reader_for_hash(
-                &mut file,
+                file,
                 0,
                 record.size,
                 title,
@@ -147,11 +199,7 @@ fn verify_program_record(
             .unwrap_or(false)
         });
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    crate::integrity::require_match(
-        exact || historical,
-        "Paired Program NCA digest differs from CNMT",
-    )?;
-    crate::atomic_file::check_stable_input(path, &file, &stamp)
+    Ok(exact || historical)
 }
 
 /// Stage the unselected base privately. Publish only the fully verified
@@ -217,6 +265,106 @@ fn unpack_paired_program(
     crate::atomic_file::check_stable_input(package, &guard, &stamp)
         .context(UnverifiedProgramPair)?;
     Ok(Some((stats, base_entry.name.clone())))
+}
+
+#[cfg(test)]
+#[test]
+fn stage5880_program_record_fused_hash_preserves_exact_and_historical_checks() -> Result<()> {
+    use crate::formats::nca::NCA_XTS_HEADER_SIZE;
+    use std::io::Cursor;
+    let title = "01006d901dbc6800";
+    let mut keys = KeySet {
+        prod: Default::default(),
+        title: Default::default(),
+    };
+    keys.prod.insert("header_key".into(), (0..32u8).collect());
+    let key = keys.prod_key("header_key").unwrap();
+    let mut header = vec![0u8; NCA_XTS_HEADER_SIZE];
+    header[0x200..0x204].copy_from_slice(b"NCA3");
+    header[0x206] = 1;
+    header[0x300..0x340].fill(0x44);
+    let mut retail = header.clone();
+    retail[0x230..0x238].copy_from_slice(&hex::decode(title)?);
+    retail[0x23f] = 1;
+    retail[0x300..0x340].fill(0);
+    crate::crypto::nca_xts_transform(&mut retail, key, true)?;
+    crate::crypto::nca_xts_transform(&mut header, key, true)?;
+    let body: Vec<u8> = (0..(8 * 1024 * 1024 + 13))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let digest = |h: &[u8]| -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(h);
+        hash.update(&body);
+        hash.finalize().into()
+    };
+    let historical = digest(&retail);
+    let exact = digest(&header);
+    header.extend_from_slice(&body);
+    let cancel = AtomicBool::new(false);
+    let mut record = ExpectedNca {
+        hash: exact,
+        size: header.len() as u64,
+        title_id: Some(title.into()),
+    };
+    for fused in [false, true] {
+        for hash in [exact, historical] {
+            record.hash = hash;
+            assert!(program_record_hash_matches(
+                &mut Cursor::new(&header),
+                &record,
+                &keys,
+                &cancel,
+                fused
+            )?);
+        }
+        record.hash = [0x7f; 32];
+        assert!(!program_record_hash_matches(
+            &mut Cursor::new(&header),
+            &record,
+            &keys,
+            &cancel,
+            fused
+        )?);
+        record.hash = historical;
+        let mut corrupted = header.clone();
+        *corrupted.last_mut().unwrap() ^= 1;
+        assert!(!program_record_hash_matches(
+            &mut Cursor::new(corrupted),
+            &record,
+            &keys,
+            &cancel,
+            fused
+        )?);
+        assert!(
+            program_record_hash_matches(
+                &mut Cursor::new(&header[..header.len() - 1]),
+                &record,
+                &keys,
+                &cancel,
+                fused
+            )
+            .is_err()
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert!(
+            program_record_hash_matches(&mut Cursor::new(&header), &record, &keys, &cancel, fused)
+                .is_err()
+        );
+        cancel.store(false, Ordering::Relaxed);
+    }
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("program.nca");
+    fs::write(&path, &header)?;
+    record.hash = historical;
+    verify_program_record(&path, &record, &keys, &cancel)?;
+    record.size -= 1;
+    assert!(verify_program_record(&path, &record, &keys, &cancel).is_err());
+    record.size += 1;
+    record.hash = [0; 32];
+    assert!(verify_program_record(&path, &record, &keys, &cancel).is_err());
+    assert_eq!(fs::read(&path)?, header);
+    Ok(())
 }
 
 #[cfg(test)]

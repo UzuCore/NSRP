@@ -379,7 +379,15 @@ fn verify_ivfc_block_range<R: Read + Seek>(
     if start == end {
         return Ok(());
     }
-    let per_batch = IVFC_READ_BATCH / block;
+    // Only the dedicated two-worker digest path for large child levels
+    // gets a larger read batch. BKTR multi-reader and low-memory paths
+    // retain the original bounded scratch.
+    let read_batch = if batch_pool.is_some() && child_size >= IVFC_BATCH_PARALLEL_MIN_BYTES {
+        IVFC_READ_BATCH * 2
+    } else {
+        IVFC_READ_BATCH
+    };
+    let per_batch = read_batch / block;
     let mut data = try_zeroed::<u8>((end - start).min(per_batch as u64) as usize * block)?;
     let max_hashes = (IVFC_HASH_WINDOW / 32) as u64;
     let mut expected = try_zeroed::<u8>((end - start).min(max_hashes) as usize * 32)?;
@@ -402,6 +410,9 @@ fn verify_ivfc_block_range<R: Read + Seek>(
             let offset = (index + local) * block as u64;
             let n = (child_size - offset).min(padded as u64) as usize;
             reader.read_exact(&mut data[..n])?;
+            if !should_continue()? {
+                return Ok(());
+            }
             data[n..padded].fill(0);
             let hash_begin = local as usize * 32;
             let digests = expected[hash_begin..hash_begin + blocks * 32]

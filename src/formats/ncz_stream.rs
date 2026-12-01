@@ -1117,7 +1117,18 @@ fn block_worker_plan(
         7..=12 => 16 * MIB,
         _ => 32 * MIB,
     };
-    let limit = if long_mode { 2 } else { 16 };
+    // Long-mode blocks have independent frames. Moderate high levels
+    // can use four contexts on a well-provisioned host without changing
+    // block geometry, level, frame bytes or the memory-pressure fallback.
+    let limit = if long_mode {
+        if (18..=19).contains(&level) && count >= 16 && available >= 2 * 1024 * MIB {
+            4
+        } else {
+            2
+        }
+    } else {
+        16
+    };
     let budget = (available / 8).clamp(32 * MIB, 256 * MIB);
     let desired = requested.clamp(1, limit).min(count.max(1));
     let slots = (budget / estimate).max(1);
@@ -1571,6 +1582,7 @@ where
                     let remaining = body_total.saturating_sub(index as u64 * BLOCK as u64);
                     let take = remaining.min(BLOCK as u64) as usize;
                     reader.read_exact(&mut slot.plain[..take])?;
+                    ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
                     decrypt_chunk_in_place(&mut slot.plain[..take], absolute, &plan.crypto_spans)?;
                     if let Some(hasher) = &mut hasher {
                         hasher.update(&slot.plain[..take]);
@@ -1956,6 +1968,18 @@ mod stage14_tests {
         assert_eq!(reader.read(&mut byte)?, 1);
         assert_eq!(byte, [1]);
         Ok(())
+    }
+
+    #[test]
+    fn stage5910_high_long_block_workers_are_bounded() {
+        let enough = 2 * 1024 * MIB;
+        assert_eq!(block_worker_plan(18, 16, 100, true, enough), (4, false));
+        assert_eq!(block_worker_plan(19, 3, 100, true, enough), (3, false));
+        assert_eq!(block_worker_plan(18, 1, 100, true, enough), (1, false));
+        assert_eq!(block_worker_plan(18, 16, 100, true, enough - 1), (2, false));
+        assert_eq!(block_worker_plan(18, 16, 15, true, enough), (2, false));
+        assert_eq!(block_worker_plan(20, 16, 100, true, enough), (2, false));
+        assert_eq!(block_worker_plan(18, 16, 100, true, 64 * MIB), (1, false));
     }
 
     #[test]
