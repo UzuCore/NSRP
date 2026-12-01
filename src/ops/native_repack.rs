@@ -14,13 +14,17 @@ use crate::{
     ops::native_fs::romfs_file_index,
 };
 use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub(crate) const MAX_CONTROL_NCA: u64 = 64 * 1024 * 1024;
@@ -263,6 +267,30 @@ pub(crate) fn verify_ivfc(section: &[u8], header: &[u8], levels: &[IvfcLevel]) -
 const IVFC_READ_BATCH: usize = 2 * 1024 * 1024;
 const IVFC_HASH_WINDOW: usize = 1024 * 1024;
 const IVFC_PARALLEL_MIN_BYTES: u64 = 64 * 1024 * 1024;
+const IVFC_BATCH_PARALLEL_MIN_BYTES: u64 = 512 * 1024 * 1024;
+
+fn ivfc_batch_hash_enabled(bytes: u64, available: usize, cpus: usize) -> bool {
+    bytes >= IVFC_BATCH_PARALLEL_MIN_BYTES && available >= 128 * 1024 * 1024 && cpus >= 4
+}
+
+// Keep one sequential source cursor and parallelize only independent digests
+// within the already-read batch. No duplicate reads or source handles.
+fn ivfc_batch_hash_pool(bytes: u64) -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    if bytes < IVFC_BATCH_PARALLEL_MIN_BYTES
+        || !ivfc_batch_hash_enabled(bytes, available_memory_bytes(), num_cpus::get())
+    {
+        return None;
+    }
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .thread_name(|i| format!("nsrp-ivfc-hash-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
 
 fn checked_ivfc_levels(header: &[u8], storage_len: u64) -> Result<Vec<IvfcLevel>> {
     ensure!(
@@ -330,6 +358,7 @@ fn verify_ivfc_block_range<R: Read + Seek>(
     end: u64,
     cancel: &AtomicBool,
     peer_abort: Option<&AtomicBool>,
+    batch_pool: Option<&rayon::ThreadPool>,
 ) -> Result<()> {
     // A peer failure is only an early exit from this worker; the
     // originating error is retained by the parent scope.
@@ -375,18 +404,35 @@ fn verify_ivfc_block_range<R: Read + Seek>(
             reader.read_exact(&mut data[..n])?;
             data[n..padded].fill(0);
             let hash_begin = local as usize * 32;
-            for (bytes, digest) in data[..padded].chunks_exact(block).zip(
-                expected[hash_begin..hash_begin + blocks * 32]
-                    .as_chunks::<32>()
-                    .0,
-            ) {
-                if !should_continue()? {
-                    return Ok(());
+            let digests = expected[hash_begin..hash_begin + blocks * 32]
+                .as_chunks::<32>()
+                .0;
+            if let Some(pool) = batch_pool.filter(|_| padded >= 1024 * 1024 && blocks >= 2) {
+                pool.install(|| {
+                    data[..padded]
+                        .par_chunks_exact(block)
+                        .zip(digests.par_iter())
+                        .try_for_each(|(bytes, digest)| -> Result<()> {
+                            if !should_continue()? {
+                                return Ok(());
+                            }
+                            crate::integrity::require_match(
+                                Sha256::digest(bytes).as_slice() == digest,
+                                "IVFC child block digest mismatch",
+                            )?;
+                            Ok(())
+                        })
+                })?;
+            } else {
+                for (bytes, digest) in data[..padded].chunks_exact(block).zip(digests) {
+                    if !should_continue()? {
+                        return Ok(());
+                    }
+                    crate::integrity::require_match(
+                        Sha256::digest(bytes).as_slice() == digest,
+                        "IVFC child block digest mismatch",
+                    )?;
                 }
-                crate::integrity::require_match(
-                    Sha256::digest(bytes).as_slice() == digest,
-                    "IVFC child block digest mismatch",
-                )?;
             }
             local += blocks as u64;
         }
@@ -416,6 +462,7 @@ pub(crate) fn verify_ivfc_reader<R: Read + Seek>(
             pair[1].1.div_ceil(1u64 << pair[1].2),
             cancel,
             None,
+            ivfc_batch_hash_pool(pair[1].1),
         )?;
     }
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
@@ -455,7 +502,7 @@ where
         let child = pair[1];
         let count = child.1.div_ceil(1u64 << child.2);
         if workers < 2 || child.1 < IVFC_PARALLEL_MIN_BYTES {
-            verify_ivfc_block_range(reader, parent, child, 0, count, cancel, None)?;
+            verify_ivfc_block_range(reader, parent, child, 0, count, cancel, None, None)?;
             continue;
         }
         let per_worker = count.div_ceil(workers as u64);
@@ -487,6 +534,7 @@ where
                                 end,
                                 cancel,
                                 Some(peer_abort),
+                                None,
                             )
                         })();
                         if result.is_err() {
@@ -583,12 +631,22 @@ mod stage399_tests {
             1,
             &cancel,
             Some(&peer),
+            None,
         )?;
         assert_eq!(counts.bytes.load(Ordering::Relaxed), 0);
         assert_eq!(counts.seeks.load(Ordering::Relaxed), 0);
         assert!(
-            verify_ivfc_block_range(&mut reader, (0, 32, 9), (512, 512, 9), 0, 1, &cancel, None)
-                .is_err()
+            verify_ivfc_block_range(
+                &mut reader,
+                (0, 32, 9),
+                (512, 512, 9),
+                0,
+                1,
+                &cancel,
+                None,
+                None
+            )
+            .is_err()
         );
         cancel.store(true, Ordering::Relaxed);
         assert!(
@@ -599,7 +657,83 @@ mod stage399_tests {
                 0,
                 1,
                 &cancel,
-                Some(&peer)
+                Some(&peer),
+                None,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage5580_ivfc_batch_hash_policy_and_corruption() -> Result<()> {
+        const MIB: usize = 1024 * 1024;
+        assert!(!ivfc_batch_hash_enabled(512 * MIB as u64 - 1, 128 * MIB, 4));
+        assert!(!ivfc_batch_hash_enabled(512 * MIB as u64, 128 * MIB - 1, 4));
+        assert!(!ivfc_batch_hash_enabled(512 * MIB as u64, 128 * MIB, 3));
+        assert!(ivfc_batch_hash_enabled(512 * MIB as u64, 128 * MIB, 4));
+        let block = 4096usize;
+        let child_offset = 64 * 1024usize;
+        let size = 2 * MIB + 123;
+        let count = size.div_ceil(block);
+        let mut image = vec![0; child_offset + size];
+        for (i, b) in image[child_offset..].iter_mut().enumerate() {
+            *b = ((i * 17 + i / 257) % 251) as u8;
+        }
+        for i in 0..count {
+            let at = child_offset + i * block;
+            let end = (at + block).min(image.len());
+            let mut padded = vec![0; block];
+            padded[..end - at].copy_from_slice(&image[at..end]);
+            let digest = Sha256::digest(&padded);
+            image[i * 32..(i + 1) * 32].copy_from_slice(&digest);
+        }
+        let parent = (0, (count * 32) as u64, 12);
+        let child = (child_offset as u64, size as u64, 12);
+        let cancel = AtomicBool::new(false);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        for choice in [None, Some(&pool)] {
+            verify_ivfc_block_range(
+                &mut io::Cursor::new(&image),
+                parent,
+                child,
+                0,
+                count as u64,
+                &cancel,
+                None,
+                choice,
+            )?;
+        }
+        // A block in the full parallel batch and the final partial block
+        // must both fail, with no weakening of digest or padding semantics.
+        for at in [child_offset + 17, image.len() - 1, 7] {
+            image[at] ^= 0xff;
+            assert!(
+                verify_ivfc_block_range(
+                    &mut io::Cursor::new(&image),
+                    parent,
+                    child,
+                    0,
+                    count as u64,
+                    &cancel,
+                    None,
+                    Some(&pool),
+                )
+                .is_err()
+            );
+            image[at] ^= 0xff;
+        }
+        cancel.store(true, Ordering::Relaxed);
+        assert!(
+            verify_ivfc_block_range(
+                &mut io::Cursor::new(&image),
+                parent,
+                child,
+                0,
+                count as u64,
+                &cancel,
+                None,
+                Some(&pool),
             )
             .is_err()
         );

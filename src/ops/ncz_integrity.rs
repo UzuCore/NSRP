@@ -325,6 +325,18 @@ pub(crate) enum NczVerification {
     CounterRecovered,
 }
 
+// A larger immutable body batch amortizes scheduling of independent
+// historical header digests. Keep the established 1 MiB path on small
+// members, exact-only verification and limited available memory.
+fn decoded_hash_scratch_size(size: u64, fused: bool, available: usize) -> usize {
+    let cap = if fused && size >= 64 * 1024 * 1024 && available >= 128 * 1024 * 1024 {
+        4 * 1024 * 1024
+    } else {
+        1024 * 1024
+    };
+    size.clamp(1, cap) as usize
+}
+
 /// Validate a reconstructed entry using its full expected size and digest.
 /// Caller owns the temporary output and must discard it on error.
 #[allow(clippy::too_many_arguments)]
@@ -351,7 +363,6 @@ pub(crate) fn verify_decoded_ncz<R: Read + Seek>(
     let result = (|| -> Result<NczVerification> {
         use std::time::{Duration, Instant};
         let trace = std::env::var_os("NSRP_STAGE14_PROFILE").is_some();
-        let mut buf = crate::memory_budget::try_zeroed::<u8>(size.clamp(1, 1024 * 1024) as usize)?;
         // Historical alternatives are read-only hashes of the same body.
         // Derive them from the actual staged header before the full scan.
         // If the header is not recognizable or keys are absent, exact
@@ -367,7 +378,13 @@ pub(crate) fn verify_decoded_ncz<R: Read + Seek>(
             (Vec::new(), Vec::new())
         };
         ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-        if !headers.is_empty() && fuse_candidate_hashes(size) {
+        let fused = !headers.is_empty() && fuse_candidate_hashes(size);
+        let mut buf = crate::memory_budget::try_zeroed::<u8>(decoded_hash_scratch_size(
+            size,
+            fused,
+            crate::memory_budget::available_memory_bytes(),
+        ))?;
+        if fused {
             headers.insert(0, original);
             let matched = match_hash_headers(
                 stage,
@@ -394,6 +411,7 @@ pub(crate) fn verify_decoded_ncz<R: Read + Seek>(
                 let count = left.min(buf.len() as u64) as usize;
                 let started = trace.then(Instant::now);
                 stage.read_exact(&mut buf[..count])?;
+                ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
                 if let Some(started) = started {
                     read_time += started.elapsed();
                 }
@@ -483,6 +501,22 @@ mod tests {
         },
     };
     use std::fs;
+
+    #[test]
+    fn stage5610_decoded_hash_scratch_is_bounded_by_workload_and_headroom() {
+        const MIB: usize = 1024 * 1024;
+        for (size, fused, available, expected) in [
+            (0, false, usize::MAX, 1),
+            (123, true, usize::MAX, 123),
+            (64 * MIB as u64 - 1, true, usize::MAX, MIB),
+            (64 * MIB as u64, false, usize::MAX, MIB),
+            (64 * MIB as u64, true, 128 * MIB - 1, MIB),
+            (64 * MIB as u64, true, 128 * MIB, 4 * MIB),
+            (u64::MAX, true, usize::MAX, 4 * MIB),
+        ] {
+            assert_eq!(decoded_hash_scratch_size(size, fused, available), expected);
+        }
+    }
 
     #[test]
     fn stage4820_combined_exact_and_historical_stage_verification() -> Result<()> {

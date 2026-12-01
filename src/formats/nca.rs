@@ -758,6 +758,7 @@ pub(crate) fn match_hash_headers<R: Read + Seek>(
         let n = left.min(scratch.len() as u64) as usize;
         let started = trace.then(Instant::now);
         reader.read_exact(&mut scratch[..n])?;
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         if let Some(started) = started {
             read_time += started.elapsed();
         }
