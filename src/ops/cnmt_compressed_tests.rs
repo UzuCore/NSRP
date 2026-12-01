@@ -287,6 +287,104 @@ fn stage4550_real_high_level_package_roundtrip() -> Result<()> {
 }
 
 #[test]
+#[ignore = "real ROM high-level encode and decode cancellation; isolated output only"]
+fn stage4720_real_high_compression_cancel() -> Result<()> {
+    use crate::ops::compress::{CompressOptions, compress_nsp, decompress_nsz_repaired};
+    let input = stage4500_read_env_path("NSRP_STAGE4280_INPUT")?;
+    let encoded = stage4500_read_env_path("NSRP_STAGE4720_NCZ_INPUT")?;
+    let prod = stage4500_read_env_path("NSRP_STAGE4280_KEYS")?;
+    let root = stage4500_read_env_path("NSRP_STAGE4280_OUTPUT")?;
+    ensure!(!root.exists(), "Refusing previous QA workspace");
+    fs::create_dir_all(&root)?;
+    let raw_guard = crate::atomic_file::open_stable_input(&input)?;
+    let raw_stamp = crate::atomic_file::SourceStamp::capture(&raw_guard)?;
+    let enc_guard = crate::atomic_file::open_stable_input(&encoded)?;
+    let enc_stamp = crate::atomic_file::SourceStamp::capture(&enc_guard)?;
+    ensure!(
+        raw_stamp.length > 10 * (1u64 << 30),
+        "Need maximum raw sample"
+    );
+    let sentinel = b"prior verified output (QA only)";
+    let output = root.join("cancel.nsz");
+    fs::write(&output, sentinel)?;
+    for block_mode in [true, false] {
+        let cancel = AtomicBool::new(false);
+        let mut keys = KeySet::load_with_local_title_keys(&prod)?;
+        let mut requested = None;
+        let mut reached = 0.0f32;
+        let result = compress_nsp(
+            &input,
+            &output,
+            &mut keys,
+            &CompressOptions {
+                level: 22,
+                threads: 16,
+                block_mode,
+                long_mode: false,
+            },
+            &cancel,
+            &mut |p| {
+                reached = reached.max(p);
+                if p >= 0.005 && requested.is_none() {
+                    requested = Some(std::time::Instant::now());
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
+            &mut |_| {},
+        );
+        let wait = requested
+            .context("Cancellation callback was not reached")?
+            .elapsed();
+        assert!(result.is_err());
+        assert_eq!(fs::read(&output)?, sentinel);
+        assert_eq!(fs::read_dir(&root)?.count(), 1, "Temporary output leaked");
+        println!(
+            "STAGE4720_CANCEL mode={} level=22 progress={reached:.6} return_ms={} prior_output=true",
+            if block_mode { "block" } else { "stream" },
+            wait.as_millis()
+        );
+    }
+    fs::remove_file(&output)?;
+    let output = root.join("cancel.nsp");
+    fs::write(&output, sentinel)?;
+    let cancel = AtomicBool::new(false);
+    let mut requested = None;
+    let mut reached = 0.0f32;
+    let result = decompress_nsz_repaired(
+        &encoded,
+        &output,
+        &root.join("missing-helper"),
+        &prod,
+        &cancel,
+        &mut |p| {
+            reached = reached.max(p);
+            if p >= 0.02 && requested.is_none() {
+                requested = Some(std::time::Instant::now());
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+        &mut |_| {},
+    );
+    let wait = requested
+        .context("Decode cancellation callback was not reached")?
+        .elapsed();
+    assert!(result.is_err());
+    assert_eq!(fs::read(&output)?, sentinel);
+    assert_eq!(
+        fs::read_dir(&root)?.count(),
+        1,
+        "Temporary decode output leaked"
+    );
+    println!(
+        "STAGE4720_CANCEL mode=decode progress={reached:.6} return_ms={} prior_output=true",
+        wait.as_millis()
+    );
+    crate::atomic_file::check_stable_input(&input, &raw_guard, &raw_stamp)?;
+    crate::atomic_file::check_stable_input(&encoded, &enc_guard, &enc_stamp)?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "maximum-size user-authorized NSP; requires isolated QA volume and keys"]
 fn stage4470_real_max_nsp_nsz_roundtrip() -> Result<()> {
     use crate::ops::compress::{CompressOptions, compress_nsp, decompress_nsz_repaired};

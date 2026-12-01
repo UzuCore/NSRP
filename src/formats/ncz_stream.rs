@@ -7,7 +7,7 @@ use crate::formats::{
     },
 };
 use anyhow::{Context, Result, bail, ensure};
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use byteorder::{ByteOrder, LittleEndian, ReadBytesExt, WriteBytesExt};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
@@ -219,20 +219,31 @@ where
 // Bound the aggregate encoded + decoded payload buffers independently
 // of the caller's thread preference. Zstd context overhead is additional.
 const DECODE_PAYLOAD_BUDGET: usize = 128 * 1024 * 1024;
-fn decode_worker_count(requested: usize, block_size: usize, count: usize) -> usize {
+fn decode_payload_budget(available: usize) -> usize {
+    (available / 8).clamp(4 * MIB, DECODE_PAYLOAD_BUDGET)
+}
+fn decode_worker_count(requested: usize, block_size: usize, count: usize, budget: usize) -> usize {
     let per_slot = block_size.saturating_add(zstd::zstd_safe::compress_bound(block_size));
     requested
         .clamp(1, 8)
         .min(count)
-        .min((DECODE_PAYLOAD_BUDGET / per_slot.max(1)).max(1))
+        .min((budget / per_slot.max(1)).max(1))
 }
 /// Two banks share the same total payload budget as the serial path.
-/// Keep one bank for larger exponents or when there is only one batch.
-fn decode_pipeline_enabled(workers: usize, block_size: usize, count: usize) -> bool {
+/// At least one slot is required even under pressure; this is a scheduling
+/// hint, not a hard memory cap. Keep one bank if doubling exceeds budget.
+fn decode_pipeline_enabled(workers: usize, block_size: usize, count: usize, budget: usize) -> bool {
     let per_slot = block_size.saturating_add(zstd::zstd_safe::compress_bound(block_size));
-    workers > 1
-        && count > workers
-        && workers.saturating_mul(per_slot).saturating_mul(2) <= DECODE_PAYLOAD_BUDGET
+    workers > 1 && count > workers && workers.saturating_mul(per_slot).saturating_mul(2) <= budget
+}
+
+fn try_zeroed<T: Default + Clone>(len: usize) -> Result<Vec<T>> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(len)
+        .context("NCZ buffer allocation failed")?;
+    buffer.resize(len, T::default());
+    Ok(buffer)
 }
 
 fn grow_decode_buffer(buffer: &mut Vec<u8>, need: usize) -> Result<()> {
@@ -320,7 +331,14 @@ where
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|n| (1..=8).contains(n))
         .unwrap_or_else(|| num_cpus::get().clamp(1, 4));
-    let enable_pipeline = std::env::var("NSRP_NCZ_DECODE_PIPELINE").as_deref() != Ok("0");
+    // The extra bank pays off on large sequential reads, but small
+    // members repeatedly pay its thread/context startup and memory cost.
+    // Preserve explicit benchmark overrides.
+    let enable_pipeline = match std::env::var("NSRP_NCZ_DECODE_PIPELINE").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => prepared.body_size >= 256 * MIB as u64,
+    };
     restore_prepared_ncz_region_with_policy(
         reader,
         prepared,
@@ -370,7 +388,8 @@ where
         // Independent blocks can be decoded and encrypted concurrently,
         // while the shared input and output remain strictly ordered.
         // Reuse the bounded set of buffers and zstd contexts for all blocks.
-        let workers = decode_worker_count(requested_workers, block_size, count);
+        let budget = decode_payload_budget(available_memory_bytes());
+        let workers = decode_worker_count(requested_workers, block_size, count, budget);
         let pool = (workers > 1)
             .then(|| rayon::ThreadPoolBuilder::new().num_threads(workers).build())
             .transpose()
@@ -393,7 +412,8 @@ where
             (Duration::ZERO, Duration::ZERO, Duration::ZERO);
         let mut plain_bytes = [0usize; 2];
         let mut decoder_slots = [0usize; 2];
-        let pipelined = decode_pipeline_enabled(workers, block_size, count) && enable_pipeline;
+        let pipelined =
+            decode_pipeline_enabled(workers, block_size, count, budget) && enable_pipeline;
         let read_batch = |reader: &mut R,
                           batch: &mut DecodeBatch,
                           index: usize,
@@ -560,8 +580,12 @@ where
         }
         reader.seek(SeekFrom::Start(ncz_base + header.compressed_offset))?;
         let limited = reader.take(ncz_size - header.compressed_offset);
-        let mut decoder = zstd::stream::read::Decoder::new(limited)?;
-        let mut buffer = vec![0u8; 8 * 1024 * 1024];
+        let mut decoder = zstd::stream::read::Decoder::new(CancelRead {
+            reader: limited,
+            cancel,
+        })?;
+        let mut buffer =
+            try_zeroed::<u8>(body_expected.saturating_add(1).clamp(1, (8 * MIB) as u64) as usize)?;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 bail!("작업이 중단되었습니다");
@@ -629,17 +653,20 @@ fn parse_region_header<R: Read + Seek>(
     );
     let mut sections = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        let offset = reader.read_i64::<LittleEndian>()?;
-        let section_size = reader.read_i64::<LittleEndian>()?;
-        let crypto_type = reader.read_i64::<LittleEndian>()?;
-        let _padding = reader.read_i64::<LittleEndian>()?;
+        // A complete fixed-size section record requires one bounded read,
+        // even for callers backed directly by File rather than BufReader.
+        let mut row = [0u8; 64];
+        reader.read_exact(&mut row)?;
+        let offset = LittleEndian::read_i64(&row[0..8]);
+        let section_size = LittleEndian::read_i64(&row[8..16]);
+        let crypto_type = LittleEndian::read_i64(&row[16..24]);
         if offset < 0 || section_size <= 0 {
             bail!("비정상 NCZ section 범위");
         }
         let mut key = [0u8; 16];
         let mut counter = [0u8; 16];
-        reader.read_exact(&mut key)?;
-        reader.read_exact(&mut counter)?;
+        key.copy_from_slice(&row[32..48]);
+        counter.copy_from_slice(&row[48..64]);
         sections.push(NczSection {
             offset: offset as u64,
             size: section_size as u64,
@@ -684,7 +711,14 @@ fn parse_region_header<R: Read + Seek>(
         );
         // Byteorder reads directly into the final u32 allocation. Avoid
         // millions of tiny reads, with a bounded 64 KiB read per chunk.
-        let mut compressed_sizes = vec![0u32; block_count as usize];
+        // Reject invalid geometry before allocating or reading a large table.
+        ensure!((14..=24).contains(&exponent), "Unsafe NCZBLOCK exponent");
+        ensure!(
+            decompressed_size as u64 == body_size
+                && body_size.div_ceil(1u64 << exponent) == block_count as u64,
+            "NCZBLOCK body and block count differ"
+        );
+        let mut compressed_sizes = try_zeroed::<u32>(block_count as usize)?;
         for window in compressed_sizes.chunks_mut(16 * 1024) {
             reader.read_u32_into::<LittleEndian>(window)?;
         }
@@ -1076,9 +1110,23 @@ fn stream_worker_plan(
     (workers as u32, job)
 }
 
-/// Check the operation flag during encoder output/finish, not just before
-/// input reads. Use a non-Interrupted error so Write::write_all cannot
-/// endlessly retry after a cancellation.
+/// Check cancellation even while a stream decoder is filling its input.
+/// Use a non-Interrupted error to prevent read_exact retry loops.
+struct CancelRead<'a, R> {
+    reader: R,
+    cancel: &'a AtomicBool,
+}
+impl<R: Read> Read for CancelRead<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("NCZ reconstruction cancelled"));
+        }
+        self.reader.read(bytes)
+    }
+}
+
+/// Also check cancellation during encoder output and finish. Use a
+/// non-Interrupted error to prevent write_all retry loops.
 struct CancelWrite<'a, W> {
     out: &'a mut W,
     cancel: &'a AtomicBool,
@@ -1145,7 +1193,7 @@ where
     let mut hasher = calculate_plaintext_digest.then(Sha256::new);
     let mut processed = 0u64;
     let chunk_size = if level >= 18 { MIB } else { 8 * MIB };
-    let mut buffer = vec![0u8; usize::try_from(body_total.min(chunk_size as u64))?];
+    let mut buffer = try_zeroed::<u8>(usize::try_from(body_total.min(chunk_size as u64))?)?;
     while processed < body_total {
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
@@ -1263,8 +1311,14 @@ where
                     compressor.window_log(27)?;
                 }
                 Ok(CompressSlot {
-                    plain: vec![0; slot_capacity],
-                    encoded: Vec::with_capacity(zstd::zstd_safe::compress_bound(slot_capacity)),
+                    plain: try_zeroed::<u8>(slot_capacity)?,
+                    encoded: {
+                        let mut encoded = Vec::new();
+                        encoded
+                            .try_reserve_exact(zstd::zstd_safe::compress_bound(slot_capacity))
+                            .context("NCZ encoded buffer allocation failed")?;
+                        encoded
+                    },
                     compressor,
                     length: 0,
                 })
@@ -1280,7 +1334,10 @@ where
     let spare_batch = double_buffer.then(create_batch).transpose()?;
     let allocated_batches = 1 + usize::from(spare_batch.is_some());
 
-    let mut compressed_sizes = Vec::with_capacity(block_count);
+    let mut compressed_sizes = Vec::new();
+    compressed_sizes
+        .try_reserve_exact(block_count)
+        .context("NCZ block table allocation failed")?;
     let mut hasher = calculate_plaintext_digest.then(Sha256::new);
     let mut processed = 0u64;
     let mut block_index = 0usize;
@@ -1531,6 +1588,31 @@ mod stage14_tests {
     }
 
     #[test]
+    fn stage4715_decode_pressure_and_fallible_buffers() -> Result<()> {
+        assert_eq!(decode_payload_budget(0), 4 * MIB);
+        assert_eq!(decode_payload_budget(usize::MAX), DECODE_PAYLOAD_BUDGET);
+        let budget = decode_payload_budget(64 * MIB);
+        let workers = decode_worker_count(8, MIB, 100, budget);
+        assert!(workers <= 3);
+        assert!(!decode_pipeline_enabled(workers, MIB, 100, budget));
+        assert_eq!(decode_worker_count(8, 16 * MIB, 100, budget), 1);
+        assert!(try_zeroed::<u32>(usize::MAX).is_err());
+        assert_eq!(try_zeroed::<u8>(3)?, [0, 0, 0]);
+        let cancel = AtomicBool::new(true);
+        let mut reader = CancelRead {
+            reader: Cursor::new([1u8, 2]),
+            cancel: &cancel,
+        };
+        assert!(reader.read(&mut [0u8; 1]).is_err());
+        assert_eq!(reader.reader.position(), 0);
+        cancel.store(false, Ordering::Relaxed);
+        let mut byte = [0u8; 1];
+        assert_eq!(reader.read(&mut byte)?, 1);
+        assert_eq!(byte, [1]);
+        Ok(())
+    }
+
+    #[test]
     fn stage4565_block_context_budget_and_decode_pipeline_geometry() {
         let enough = usize::MAX;
         assert_eq!(block_worker_plan(1, 64, 100, false, enough), (16, true));
@@ -1538,10 +1620,15 @@ mod stage14_tests {
         assert_eq!(block_worker_plan(22, 64, 100, true, enough), (2, false));
         assert_eq!(block_worker_plan(22, 64, 100, false, 64 * MIB), (1, false));
         assert_eq!(block_worker_plan(1, 64, 1, false, enough), (1, false));
-        assert!(decode_pipeline_enabled(4, MIB, 100));
-        assert!(!decode_pipeline_enabled(3, 16 * MIB, 100));
-        assert!(!decode_pipeline_enabled(4, MIB, 4));
-        assert!(!decode_pipeline_enabled(1, MIB, 100));
+        assert!(decode_pipeline_enabled(4, MIB, 100, DECODE_PAYLOAD_BUDGET));
+        assert!(!decode_pipeline_enabled(
+            3,
+            16 * MIB,
+            100,
+            DECODE_PAYLOAD_BUDGET
+        ));
+        assert!(!decode_pipeline_enabled(4, MIB, 4, DECODE_PAYLOAD_BUDGET));
+        assert!(!decode_pipeline_enabled(1, MIB, 100, DECODE_PAYLOAD_BUDGET));
     }
 
     #[test]
@@ -2011,13 +2098,19 @@ mod stage14_tests {
 
     #[test]
     fn stage3800_ncz_budget_and_batched_table_writer() -> Result<()> {
-        assert_eq!(decode_worker_count(8, 1 << 20, 100), 8);
-        assert_eq!(decode_worker_count(8, 1 << 24, 100), 3);
-        assert_eq!(decode_worker_count(4, 1 << 20, 1), 1);
+        assert_eq!(
+            decode_worker_count(8, 1 << 20, 100, DECODE_PAYLOAD_BUDGET),
+            8
+        );
+        assert_eq!(
+            decode_worker_count(8, 1 << 24, 100, DECODE_PAYLOAD_BUDGET),
+            3
+        );
+        assert_eq!(decode_worker_count(4, 1 << 20, 1, DECODE_PAYLOAD_BUDGET), 1);
         for exp in 14..=24 {
             let block = 1usize << exp;
             assert!(
-                decode_worker_count(8, block, 100)
+                decode_worker_count(8, block, 100, DECODE_PAYLOAD_BUDGET)
                     * (block + zstd::zstd_safe::compress_bound(block))
                     <= DECODE_PAYLOAD_BUDGET
             );
