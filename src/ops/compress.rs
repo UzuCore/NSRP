@@ -2,7 +2,7 @@ use crate::{
     formats::{
         nca::{NCA_NCZ_HEADER_SIZE, NCA_XTS_HEADER_SIZE, make_ncz_plan_from_reader},
         ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz_unhashed},
-        pfs0::{Pfs0Index, build_from_sized_streams, build_from_streams},
+        pfs0::{Pfs0Index, build_from_minimum_streams, build_from_sized_streams},
     },
     keys::KeySet,
     ops::{
@@ -122,9 +122,25 @@ pub fn compress_nsp(
         plans.push(plan);
     }
 
+    // Compression ratios are unknown, but raw members and NCZ headers
+    // have a provable minimum size. Reject an impossible output before
+    // allocating codec contexts or starting a multi-GiB compression.
+    let minimum_payload =
+        index
+            .entries
+            .iter()
+            .zip(&plans)
+            .try_fold(0u64, |total, (entry, plan)| {
+                let minimum = plan.as_ref().map_or(entry.size, |plan| {
+                    NCA_NCZ_HEADER_SIZE as u64 + 16 + plan.sections.len() as u64 * 64
+                });
+                total
+                    .checked_add(minimum)
+                    .context("NSZ minimum payload overflow")
+            })?;
     let mut done_bytes = 0u64;
-    let mut scratch = vec![0u8; 2 * 1024 * 1024];
-    build_from_streams(&names, output, cancel, |i, out| {
+    let mut scratch = crate::memory_budget::try_zeroed::<u8>(2 * 1024 * 1024)?;
+    build_from_minimum_streams(&names, minimum_payload, output, cancel, |i, out| {
         let entry = &index.entries[i];
         let abs = index.data_start + entry.offset;
         if let Some(plan) = plans[i].as_ref() {

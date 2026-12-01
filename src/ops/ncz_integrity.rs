@@ -5,7 +5,7 @@
 use crate::{
     formats::{
         nca::{
-            NCA_XTS_HEADER_SIZE, fuse_candidate_hashes, legacy_hash_headers, match_hash_headers,
+            fuse_candidate_hashes, legacy_hash_headers_with_original, match_hash_headers,
             validate_legacy_ticketless_nca_reader_for_hash,
         },
         ncz_stream::{
@@ -351,26 +351,23 @@ pub(crate) fn verify_decoded_ncz<R: Read + Seek>(
     let result = (|| -> Result<NczVerification> {
         use std::time::{Duration, Instant};
         let trace = std::env::var_os("NSRP_STAGE14_PROFILE").is_some();
-        let mut buf = Vec::new();
-        let scratch_len = size.clamp(1, 1024 * 1024) as usize;
-        buf.try_reserve_exact(scratch_len)
-            .context("NCZ verification buffer allocation failed")?;
-        buf.resize(scratch_len, 0u8);
+        let mut buf = crate::memory_budget::try_zeroed::<u8>(size.clamp(1, 1024 * 1024) as usize)?;
         // Historical alternatives are read-only hashes of the same body.
         // Derive them from the actual staged header before the full scan.
         // If the header is not recognizable or keys are absent, exact
         // verification remains sufficient and does not require decryption.
-        let mut headers = Vec::new();
-        if let (Some(keys), Some(title_id)) = (keys, expected.title_id.as_deref())
+        let (original, mut headers) = if let (Some(keys), Some(title_id)) =
+            (keys, expected.title_id.as_deref())
             && keys.prod_key("header_key").is_some()
         {
-            headers = legacy_hash_headers(stage, start, size, title_id, keys).unwrap_or_default();
-        }
+            legacy_hash_headers_with_original(stage, start, size, title_id, keys)
+                .unwrap_or_default()
+                .unwrap_or_default()
+        } else {
+            (Vec::new(), Vec::new())
+        };
         ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         if !headers.is_empty() && fuse_candidate_hashes(size) {
-            stage.seek(SeekFrom::Start(start))?;
-            let mut original = vec![0; NCA_XTS_HEADER_SIZE];
-            stage.read_exact(&mut original)?;
             headers.insert(0, original);
             let matched = match_hash_headers(
                 stage,
@@ -475,6 +472,7 @@ pub(crate) fn verify_decoded_ncz<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::formats::nca::NCA_XTS_HEADER_SIZE;
     use crate::{
         formats::{hfs0, pfs0::Pfs0Index},
         ops::{

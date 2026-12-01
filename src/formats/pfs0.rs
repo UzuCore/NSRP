@@ -246,7 +246,23 @@ pub fn build_from_streams<F>(
 where
     F: FnMut(usize, &mut BufWriter<File>) -> Result<()>,
 {
-    build_from_streams_inner(names, None, out_path, cancel, write_entry)
+    build_from_streams_inner(names, None, 0, out_path, cancel, write_entry)
+}
+
+/// Unknown-size transforms can still prove a minimum payload (raw
+/// members and mandatory format overhead). Reject impossible requests
+/// before invoking a costly encoder, without estimating its ratio.
+pub(crate) fn build_from_minimum_streams<F>(
+    names: &[String],
+    minimum_payload: u64,
+    out_path: &Path,
+    cancel: &AtomicBool,
+    write_entry: F,
+) -> Result<()>
+where
+    F: FnMut(usize, &mut BufWriter<File>) -> Result<()>,
+{
+    build_from_streams_inner(names, None, minimum_payload, out_path, cancel, write_entry)
 }
 
 /// Known-size stream assembly checks the complete output reservation before
@@ -265,12 +281,20 @@ where
         names.len() == expected_sizes.len(),
         "PFS0 entry length plan mismatch"
     );
-    build_from_streams_inner(names, Some(expected_sizes), out_path, cancel, write_entry)
+    build_from_streams_inner(
+        names,
+        Some(expected_sizes),
+        0,
+        out_path,
+        cancel,
+        write_entry,
+    )
 }
 
 fn build_from_streams_inner<F>(
     names: &[String],
     expected_sizes: Option<&[u64]>,
+    minimum_payload: u64,
     out_path: &Path,
     cancel: &AtomicBool,
     mut write_entry: F,
@@ -313,13 +337,15 @@ where
 
     let parent = out_path.parent().context("PFS0 출력 디렉터리가 없습니다")?;
     fs::create_dir_all(parent)?;
-    if let Some(sizes) = expected_sizes {
-        let total = sizes
+    let minimum_total = if let Some(sizes) = expected_sizes {
+        sizes
             .iter()
             .try_fold(aligned_header as u64, |sum, n| sum.checked_add(*n))
-            .context("PFS0 planned output length overflow")?;
-        ensure_disk_space(parent, total)?;
+    } else {
+        (aligned_header as u64).checked_add(minimum_payload)
     }
+    .context("PFS0 planned output length overflow")?;
+    ensure_disk_space(parent, minimum_total)?;
 
     // An output name may be submitted twice. Never share a deterministic
     // .partial pathname between concurrent writes and never remove a
@@ -365,6 +391,10 @@ where
             bail!("작업이 중단되었습니다");
         }
         let end = out.stream_position()?;
+        ensure!(
+            end >= minimum_total,
+            "PFS0 stream emitted less than its minimum plan"
+        );
         out.seek(SeekFrom::Start(16))?;
         let mut rel = 0u64;
         for (index, len) in lengths.iter().enumerate() {
@@ -576,6 +606,41 @@ pub fn copy_n<R: Read, W: Write>(src: &mut R, dst: &mut W, mut remaining: u64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage5030_unknown_stream_minimum_rejects_before_encoding_and_preserves_old_output()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("existing.nsz");
+        fs::write(&dest, b"previous")?;
+        let names = vec!["program.ncz".to_owned()];
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0;
+        assert!(
+            build_from_minimum_streams(&names, u64::MAX, &dest, &cancel, |_, _| {
+                calls += 1;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 0);
+        assert_eq!(fs::read(&dest)?, b"previous");
+        assert!(
+            build_from_minimum_streams(&names, 1024, &dest, &cancel, |_, out| {
+                out.write_all(b"too short")?;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&dest)?, b"previous");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        build_from_minimum_streams(&names, 4, &dest, &cancel, |_, out| {
+            out.write_all(b"exact")?;
+            Ok(())
+        })?;
+        assert_eq!(Pfs0Index::parse(&dest)?.entries[0].size, 5);
+        Ok(())
+    }
 
     #[test]
     fn stage304_sized_stream_rejects_wrong_size_and_preserves_old_output() -> Result<()> {

@@ -10,6 +10,7 @@ use crate::{
     crypto::{nca_ctr_xcrypt_range, nca_xts_transform},
     formats::nca::{NCA_XTS_HEADER_SIZE, decrypt_header, derive_section_key},
     keys::KeySet,
+    memory_budget::{available_memory_bytes, try_zeroed},
     ops::native_fs::romfs_file_index,
 };
 use anyhow::{Context, Result, ensure};
@@ -302,7 +303,8 @@ fn verify_ivfc_master<R: Read + Seek>(
     cancel: &AtomicBool,
 ) -> Result<()> {
     let (offset, size, _) = top;
-    let mut data = vec![0; IVFC_READ_BATCH.min(usize::try_from(size).unwrap_or(IVFC_READ_BATCH))];
+    let mut data =
+        try_zeroed::<u8>(IVFC_READ_BATCH.min(usize::try_from(size).unwrap_or(IVFC_READ_BATCH)))?;
     let mut hash = Sha256::new();
     reader.seek(SeekFrom::Start(offset))?;
     let mut left = size;
@@ -327,7 +329,17 @@ fn verify_ivfc_block_range<R: Read + Seek>(
     start: u64,
     end: u64,
     cancel: &AtomicBool,
+    peer_abort: Option<&AtomicBool>,
 ) -> Result<()> {
+    // A peer failure is only an early exit from this worker; the
+    // originating error is retained by the parent scope.
+    let should_continue = || -> Result<bool> {
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        Ok(!peer_abort.is_some_and(|flag| flag.load(Ordering::Relaxed)))
+    };
+    if !should_continue()? {
+        return Ok(());
+    }
     let (child_at, child_size, log) = child;
     let block = 1usize << log;
     let count = child_size.div_ceil(block as u64);
@@ -339,19 +351,23 @@ fn verify_ivfc_block_range<R: Read + Seek>(
         return Ok(());
     }
     let per_batch = IVFC_READ_BATCH / block;
-    let mut data = vec![0; (end - start).min(per_batch as u64) as usize * block];
+    let mut data = try_zeroed::<u8>((end - start).min(per_batch as u64) as usize * block)?;
     let max_hashes = (IVFC_HASH_WINDOW / 32) as u64;
-    let mut expected = vec![0; (end - start).min(max_hashes) as usize * 32];
+    let mut expected = try_zeroed::<u8>((end - start).min(max_hashes) as usize * 32)?;
     let mut index = start;
     while index < end {
-        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        if !should_continue()? {
+            return Ok(());
+        }
         let window = (end - index).min(max_hashes);
         reader.seek(SeekFrom::Start(parent.0 + index * 32))?;
         reader.read_exact(&mut expected[..window as usize * 32])?;
         reader.seek(SeekFrom::Start(child_at + index * block as u64))?;
         let mut local = 0u64;
         while local < window {
-            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            if !should_continue()? {
+                return Ok(());
+            }
             let blocks = (window - local).min(per_batch as u64) as usize;
             let padded = blocks * block;
             let offset = (index + local) * block as u64;
@@ -364,7 +380,9 @@ fn verify_ivfc_block_range<R: Read + Seek>(
                     .as_chunks::<32>()
                     .0,
             ) {
-                ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+                if !should_continue()? {
+                    return Ok(());
+                }
                 crate::integrity::require_match(
                     Sha256::digest(bytes).as_slice() == digest,
                     "IVFC child block digest mismatch",
@@ -397,10 +415,19 @@ pub(crate) fn verify_ivfc_reader<R: Read + Seek>(
             0,
             pair[1].1.div_ceil(1u64 << pair[1].2),
             cancel,
+            None,
         )?;
     }
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     Ok(())
+}
+
+fn ivfc_worker_count(requested: usize, available: usize) -> usize {
+    // Include scratch, reader buffering and crypto state in the estimate.
+    const PER_WORKER: usize = IVFC_READ_BATCH + IVFC_HASH_WINDOW + 2 * 1024 * 1024;
+    requested
+        .clamp(1, 4)
+        .min((available / 16 / PER_WORKER).max(1))
 }
 
 /// Independent cursors verify disjoint contiguous child-block ranges.
@@ -421,17 +448,18 @@ where
 {
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     let levels = checked_ivfc_levels(header, storage_len)?;
-    let workers = workers.clamp(1, 4);
+    let workers = ivfc_worker_count(workers, available_memory_bytes());
     verify_ivfc_master(reader, header, levels[0], cancel)?;
     for pair in levels.windows(2) {
         let parent = pair[0];
         let child = pair[1];
         let count = child.1.div_ceil(1u64 << child.2);
         if workers < 2 || child.1 < IVFC_PARALLEL_MIN_BYTES {
-            verify_ivfc_block_range(reader, parent, child, 0, count, cancel)?;
+            verify_ivfc_block_range(reader, parent, child, 0, count, cancel, None)?;
             continue;
         }
         let per_worker = count.div_ceil(workers as u64);
+        let peer_abort = AtomicBool::new(false);
         std::thread::scope(|scope| -> Result<()> {
             let mut jobs = Vec::with_capacity(workers);
             for i in 0..workers {
@@ -441,9 +469,27 @@ where
                     break;
                 }
                 let factory = &create_reader;
+                let peer_abort = &peer_abort;
                 jobs.push(scope.spawn(move || {
-                    let mut local = factory()?;
-                    verify_ivfc_block_range(&mut local, parent, child, start, end, cancel)
+                    let result = (|| -> Result<()> {
+                        if peer_abort.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        let mut local = factory()?;
+                        verify_ivfc_block_range(
+                            &mut local,
+                            parent,
+                            child,
+                            start,
+                            end,
+                            cancel,
+                            Some(peer_abort),
+                        )
+                    })();
+                    if result.is_err() {
+                        peer_abort.store(true, Ordering::Relaxed);
+                    }
+                    result
                 }));
             }
             let mut first_error = None;
@@ -506,6 +552,48 @@ mod stage399_tests {
         sync::{Arc, atomic::AtomicU64},
         time::Instant,
     };
+
+    #[test]
+    fn stage5050_ivfc_pressure_and_peer_abort_do_not_read_unverified_storage() -> Result<()> {
+        assert_eq!(ivfc_worker_count(16, usize::MAX), 4);
+        assert_eq!(ivfc_worker_count(16, 32 * 1024 * 1024), 1);
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("data.bin");
+        fs::write(&path, vec![0; 1024])?;
+        let counts = Arc::new(Counters::default());
+        let mut reader = Counted::open(&path, counts.clone(), None)?;
+        let peer = AtomicBool::new(true);
+        let cancel = AtomicBool::new(false);
+        verify_ivfc_block_range(
+            &mut reader,
+            (0, 32, 9),
+            (512, 512, 9),
+            0,
+            1,
+            &cancel,
+            Some(&peer),
+        )?;
+        assert_eq!(counts.bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.seeks.load(Ordering::Relaxed), 0);
+        assert!(
+            verify_ivfc_block_range(&mut reader, (0, 32, 9), (512, 512, 9), 0, 1, &cancel, None)
+                .is_err()
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert!(
+            verify_ivfc_block_range(
+                &mut reader,
+                (0, 32, 9),
+                (512, 512, 9),
+                0,
+                1,
+                &cancel,
+                Some(&peer)
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn stage4244_ivfc_padded_digest_matches_full_zero_buffer() {

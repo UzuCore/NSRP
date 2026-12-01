@@ -234,6 +234,7 @@ pub(crate) fn publish_generated_file(
     );
     let parent = output_parent(destination);
     fs::create_dir_all(parent)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "Publication cancelled");
     if fs::rename(source, destination).is_ok() {
         return Ok(());
     }
@@ -249,7 +250,9 @@ pub(crate) fn publish_generated_file(
     let mut stage = tempfile::Builder::new()
         .prefix("nsrp_atomic_publish_")
         .tempfile_in(parent)?;
-    let mut buf = vec![0u8; (2 * 1024 * 1024u64).min(expected_len.max(1)) as usize];
+    let mut buf = crate::memory_budget::try_zeroed::<u8>(
+        (2 * 1024 * 1024u64).min(expected_len.max(1)) as usize,
+    )?;
     let expected_hash = copy_exact_digest(
         &mut input,
         stage.as_file_mut(),

@@ -7,6 +7,7 @@ mod disk_space;
 pub mod formats;
 mod integrity;
 pub mod keys;
+mod memory_budget;
 pub mod ops;
 pub mod process;
 pub mod workspace;

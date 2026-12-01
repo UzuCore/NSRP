@@ -594,17 +594,33 @@ pub(crate) fn legacy_hash_headers<R: Read + Seek>(
     title_id: &str,
     keys: &KeySet,
 ) -> Result<Vec<Vec<u8>>> {
+    Ok(
+        legacy_hash_headers_with_original(reader, offset, size, title_id, keys)?
+            .map_or_else(Vec::new, |(_, candidates)| candidates),
+    )
+}
+
+pub(crate) type HistoricalHashHeaders = (Vec<u8>, Vec<Vec<u8>>);
+
+pub(crate) fn legacy_hash_headers_with_original<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    size: u64,
+    title_id: &str,
+    keys: &KeySet,
+) -> Result<Option<HistoricalHashHeaders>> {
     if size < NCA_XTS_HEADER_SIZE as u64 {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     reader.seek(SeekFrom::Start(offset))?;
     let mut original = vec![0u8; NCA_XTS_HEADER_SIZE];
     reader.read_exact(&mut original)?;
     let info = decrypt_header(&original, keys)?;
     if info.rights_id.iter().any(|&b| b != 0) {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    legacy_retail_header_candidates(&info, title_id, keys, false)
+    let candidates = legacy_retail_header_candidates(&info, title_id, keys, false)?;
+    Ok(Some((original, candidates)))
 }
 
 fn legacy_retail_header_candidates(
@@ -674,7 +690,21 @@ pub(crate) fn fuse_candidate_hashes(size: u64) -> bool {
         && candidate_hash_pool().is_some()
 }
 
-fn update_candidate_hashes(hashes: &mut [Sha256], bytes: &[u8], pool: Option<&rayon::ThreadPool>) {
+pub(crate) fn candidate_pool_for_body(
+    body_size: u64,
+    candidates: usize,
+    scratch_len: usize,
+) -> Option<&'static rayon::ThreadPool> {
+    (candidates > 1 && body_size >= 8 * 1024 * 1024 && scratch_len >= 256 * 1024)
+        .then(candidate_hash_pool)
+        .flatten()
+}
+
+pub(crate) fn update_candidate_hashes(
+    hashes: &mut [Sha256],
+    bytes: &[u8],
+    pool: Option<&rayon::ThreadPool>,
+) {
     if let Some(pool) = pool.filter(|_| hashes.len() > 1 && bytes.len() >= 256 * 1024) {
         pool.install(|| hashes.par_iter_mut().for_each(|hash| hash.update(bytes)));
     } else {
@@ -719,9 +749,7 @@ pub(crate) fn match_hash_headers<R: Read + Seek>(
     let mut left = size - NCA_XTS_HEADER_SIZE as u64;
     // Small members are cheaper inline. Keep the pool bounded to three
     // workers even if a caller provides a larger candidate list.
-    let pool = (hashes.len() > 1 && left >= 8 * 1024 * 1024 && scratch.len() >= 256 * 1024)
-        .then(candidate_hash_pool)
-        .flatten();
+    let pool = candidate_pool_for_body(left, hashes.len(), scratch.len());
     let trace = std::env::var_os("NSRP_STAGE14_PROFILE").is_some();
     let mut read_time = Duration::ZERO;
     let mut hash_time = Duration::ZERO;

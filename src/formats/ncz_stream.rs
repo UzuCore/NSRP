@@ -6,6 +6,7 @@ use crate::formats::{
         write_section_table,
     },
 };
+use crate::memory_budget::{available_memory_bytes, try_zeroed};
 use anyhow::{Context, Result, bail, ensure};
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt, WriteBytesExt};
 use rayon::prelude::*;
@@ -132,6 +133,7 @@ where
             cancel,
             &mut progress,
             calculate_plaintext_digest,
+            available_memory_bytes(),
         )
     }
 }
@@ -235,15 +237,6 @@ fn decode_worker_count(requested: usize, block_size: usize, count: usize, budget
 fn decode_pipeline_enabled(workers: usize, block_size: usize, count: usize, budget: usize) -> bool {
     let per_slot = block_size.saturating_add(zstd::zstd_safe::compress_bound(block_size));
     workers > 1 && count > workers && workers.saturating_mul(per_slot).saturating_mul(2) <= budget
-}
-
-fn try_zeroed<T: Default + Clone>(len: usize) -> Result<Vec<T>> {
-    let mut buffer = Vec::new();
-    buffer
-        .try_reserve_exact(len)
-        .context("NCZ buffer allocation failed")?;
-    buffer.resize(len, T::default());
-    Ok(buffer)
 }
 
 fn grow_decode_buffer(buffer: &mut Vec<u8>, need: usize) -> Result<()> {
@@ -901,16 +894,19 @@ pub(crate) fn recover_legacy_counter_with_hash_headers<R: Read + Seek>(
     );
     let position = stage.stream_position()?;
     let result = (|| -> Result<bool> {
-        let mut buffer = vec![0u8; 1024 * 1024];
-        let mut digest = Sha256::new();
-        let mut virtual_digests = hash_headers
-            .iter()
-            .map(|h| {
-                let mut digest = Sha256::new();
-                digest.update(h);
-                digest
-            })
-            .collect::<Vec<_>>();
+        let mut buffer = try_zeroed::<u8>(decoded_size.clamp(1, MIB as u64) as usize)?;
+        let mut digests = Vec::with_capacity(hash_headers.len() + 1);
+        digests.push(Sha256::new());
+        digests.extend(hash_headers.iter().map(|h| {
+            let mut digest = Sha256::new();
+            digest.update(h);
+            digest
+        }));
+        let pool = crate::formats::nca::candidate_pool_for_body(
+            decoded_size.saturating_sub(crate::formats::nca::NCA_XTS_HEADER_SIZE as u64),
+            digests.len(),
+            buffer.len(),
+        );
         let mut at = 0u64;
         let transform = |bytes: &mut [u8], at: u64| -> Result<bool> {
             let end = at
@@ -951,21 +947,22 @@ pub(crate) fn recover_legacy_counter_with_hash_headers<R: Read + Seek>(
             let count = (decoded_size - at).min(buffer.len() as u64) as usize;
             stage.read_exact(&mut buffer[..count])?;
             transform(&mut buffer[..count], at)?;
-            digest.update(&buffer[..count]);
             let skip = (crate::formats::nca::NCA_XTS_HEADER_SIZE as u64)
                 .saturating_sub(at)
                 .min(count as u64) as usize;
-            for digest in &mut virtual_digests {
-                digest.update(&buffer[skip..count]);
-            }
+            // The exact state consumes the real header; historical states
+            // were seeded with their independent candidate headers.
+            digests[0].update(&buffer[..skip]);
+            crate::formats::nca::update_candidate_hashes(&mut digests, &buffer[skip..count], pool);
             at += count as u64;
         }
-        let actual_digest: [u8; 32] = digest.finalize().into();
-        if &actual_digest != expected
-            && !virtual_digests
-                .into_iter()
-                .any(|h| h.finalize().as_slice() == expected)
-        {
+        let mut completed = digests.into_iter();
+        let actual_digest: [u8; 32] = completed
+            .next()
+            .context("Missing exact recovery digest")?
+            .finalize()
+            .into();
+        if &actual_digest != expected && !completed.any(|h| h.finalize().as_slice() == expected) {
             return Ok(false);
         }
         at = 0;
@@ -1010,32 +1007,6 @@ pub(crate) fn recover_legacy_counter_with_hash_headers<R: Read + Seek>(
 }
 
 const MIB: usize = 1024 * 1024;
-
-/// Physical headroom alone can overstate allocatable memory on Windows
-/// when the commit limit is nearly exhausted. Respect both limits.
-#[cfg(any(windows, test))]
-fn memory_headroom(physical: u64, commit: u64) -> usize {
-    usize::try_from(physical.min(commit)).unwrap_or(usize::MAX)
-}
-
-/// An operation-start scheduling hint, not a reservation or hard allocator
-/// limit. Windows is the shipping platform; use a conservative fallback on
-/// other targets or if the query fails. No new process or dependency.
-fn available_memory_bytes() -> usize {
-    #[cfg(windows)]
-    {
-        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        let mut status = MEMORYSTATUSEX {
-            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: initialized structure, correct length and live pointer.
-        if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() {
-            return memory_headroom(status.ullAvailPhys, status.ullAvailPageFile);
-        }
-    }
-    2 * 1024 * MIB
-}
 
 /// Estimate per-context + payload cost from 1 MiB bulk contexts. Keep
 /// headroom above the measured 18 MiB high-level context. High levels are
@@ -1112,6 +1083,26 @@ fn stream_worker_plan(
     (workers as u32, job)
 }
 
+/// Preserve the normal 32/128 MiB maximum window when there is enough
+/// headroom. Under memory pressure, bound the expensive high-level match
+/// tables indirectly through windowLog. The requested level and LDM flag
+/// remain unchanged; a smaller window can trade compression ratio for RAM.
+/// Zstd may additionally shrink its parameters to the pledged input size.
+fn stream_window_log(level: i32, long_mode: bool, body_total: u64, available: usize) -> u32 {
+    let configured = if long_mode { 27 } else { 25 };
+    let source_log =
+        (u64::BITS - body_total.saturating_sub(1).leading_zeros()).clamp(10, configured);
+    let estimated_multiplier = match level {
+        20.. => 8,
+        18..=19 => 6,
+        _ => 4,
+    };
+    let budget = (available / 4).clamp(8 * MIB, 1024 * MIB);
+    let affordable_window = (budget / estimated_multiplier).max(MIB);
+    let memory_log = affordable_window.ilog2().clamp(20, configured);
+    source_log.min(memory_log)
+}
+
 /// Check cancellation even while a stream decoder is filling its input.
 /// Use a non-Interrupted error to prevent read_exact retry loops.
 struct CancelRead<'a, R> {
@@ -1160,6 +1151,7 @@ fn write_stream_body<R, W, F>(
     cancel: &AtomicBool,
     progress: &mut F,
     calculate_plaintext_digest: bool,
+    available: usize,
 ) -> Result<Option<[u8; 32]>>
 where
     R: Read + Seek,
@@ -1173,11 +1165,9 @@ where
     encoder.include_contentsize(false)?;
     if long_mode {
         encoder.long_distance_matching(true)?;
-        encoder.window_log(27)?;
-    } else {
-        encoder.window_log(25)?;
     }
-    let available = available_memory_bytes();
+    let window_log = stream_window_log(level, long_mode, body_total, available);
+    encoder.window_log(window_log)?;
     let (workers, job_bytes) = stream_worker_plan(level, threads, long_mode, body_total, available);
     if workers != 0 {
         encoder.multithread(workers)?;
@@ -1187,7 +1177,7 @@ where
     }
     if std::env::var_os("NSRP_STAGE14_PROFILE").is_some() {
         eprintln!(
-            "STAGE4481_NCZ_STREAM_PLAN level={level} requested={threads} workers={workers} job_bytes={} long={long_mode} available_mib={} body_bytes={body_total}",
+            "STAGE4481_NCZ_STREAM_PLAN level={level} requested={threads} workers={workers} job_bytes={} long={long_mode} available_mib={} body_bytes={body_total} window_log={window_log}",
             job_bytes.unwrap_or(0),
             available / MIB
         );
@@ -1504,7 +1494,7 @@ where
 #[cfg(test)]
 mod stage14_tests {
     use super::*;
-    use crate::formats::nca::NczPlan;
+    use crate::{formats::nca::NczPlan, memory_budget::memory_headroom};
     use anyhow::ensure;
     use std::io::Cursor;
 
@@ -1587,6 +1577,150 @@ mod stage14_tests {
             stream_worker_plan(18, 16, false, body, 256 * MIB),
             (0, None)
         );
+    }
+
+    #[test]
+    fn stage4975_parallel_legacy_recovery_requires_independent_full_digest() -> Result<()> {
+        let key = [0x21; 16];
+        let mut counter = [0u8; 16];
+        counter[7] = 0xa1;
+        let header = vec![0x37u8; NCZ_HEADER_SIZE];
+        let original: Vec<u8> = (0..(9 * MIB + 73))
+            .map(|i| ((i * 19 + i / 113) % 251) as u8)
+            .collect();
+        let mut legacy_plain = original.clone();
+        crate::crypto::legacy_ncz_ctr_xcrypt_range(
+            &mut legacy_plain,
+            &key,
+            &counter,
+            NCZ_HEADER_SIZE as u64,
+        )?;
+        let section = NczSection {
+            offset: NCZ_HEADER_SIZE as u64,
+            size: original.len() as u64,
+            crypto_type: ENC_AES_CTR,
+            crypto_key: key,
+            crypto_counter: counter,
+        };
+        let mut encoded = header.clone();
+        write_section_table(&mut encoded, &[section])?;
+        encoded.extend_from_slice(&zstd::stream::encode_all(Cursor::new(legacy_plain), 1)?);
+        let mut input = Cursor::new(&encoded);
+        let cancel = AtomicBool::new(false);
+        let mut stage = tempfile::tempfile()?;
+        let prefix = b"private prefix";
+        let suffix = b"private suffix";
+        stage.write_all(prefix)?;
+        let size = decompress_ncz_region_to_nca(
+            &mut input,
+            0,
+            encoded.len() as u64,
+            &mut stage,
+            &cancel,
+            |_, _| {},
+        )?;
+        stage.write_all(suffix)?;
+        stage.flush()?;
+        let position = stage.stream_position()?;
+        let snapshot = |file: &mut std::fs::File| -> Result<Vec<u8>> {
+            file.seek(SeekFrom::Start(0))?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            file.seek(SeekFrom::Start(position))?;
+            Ok(bytes)
+        };
+        let before = snapshot(&mut stage)?;
+        let header_size = crate::formats::nca::NCA_XTS_HEADER_SIZE;
+        let candidates = vec![vec![0x11; header_size], vec![0x22; header_size]];
+        let mut h = Sha256::new();
+        h.update(&candidates[1]);
+        h.update(&header[header_size..]);
+        h.update(&original);
+        let expected: [u8; 32] = h.finalize().into();
+        assert!(!recover_legacy_counter_with_hash_headers(
+            &mut input,
+            0,
+            encoded.len() as u64,
+            &mut stage,
+            prefix.len() as u64,
+            size,
+            &[0x45; 32],
+            &candidates,
+            &cancel,
+        )?);
+        assert_eq!(stage.stream_position()?, position);
+        assert_eq!(snapshot(&mut stage)?, before);
+        assert!(recover_legacy_counter_with_hash_headers(
+            &mut input,
+            0,
+            encoded.len() as u64,
+            &mut stage,
+            prefix.len() as u64,
+            size,
+            &expected,
+            &candidates,
+            &cancel,
+        )?);
+        assert_eq!(stage.stream_position()?, position);
+        let mut wanted = prefix.to_vec();
+        wanted.extend_from_slice(&header);
+        wanted.extend_from_slice(&original);
+        wanted.extend_from_slice(suffix);
+        assert_ne!(before, wanted);
+        assert_eq!(snapshot(&mut stage)?, wanted);
+        Ok(())
+    }
+
+    #[test]
+    fn stage5000_stream_window_pressure_retains_level_and_exact_bytes() -> Result<()> {
+        let huge = 8 * 1024 * MIB as u64;
+        assert_eq!(stream_window_log(22, true, huge, usize::MAX), 27);
+        assert_eq!(stream_window_log(22, false, huge, usize::MAX), 25);
+        assert_eq!(stream_window_log(22, true, huge, 2 * 1024 * MIB), 26);
+        assert_eq!(stream_window_log(22, true, huge, 256 * MIB), 23);
+        assert_eq!(stream_window_log(22, true, huge, 0), 20);
+        assert_eq!(stream_window_log(22, true, 0, 0), 10);
+        assert_eq!(stream_window_log(22, true, MIB as u64 + 1, usize::MAX), 21);
+        let mut raw = vec![0x53; NCZ_HEADER_SIZE];
+        let body: Vec<u8> = (0..(5 * MIB + 173))
+            .map(|i| ((i * 31 + i / 257) % 251) as u8)
+            .collect();
+        raw.extend_from_slice(&body);
+        let plan = NczPlan {
+            original_bytes: raw[..NCZ_HEADER_SIZE].to_vec(),
+            decrypted_recrypted_header: Vec::new(),
+            section_key: [0; 16],
+            sections: vec![NczSection {
+                offset: NCZ_HEADER_SIZE as u64,
+                size: body.len() as u64,
+                crypto_type: ENC_NONE,
+                crypto_key: [0; 16],
+                crypto_counter: [0; 16],
+            }],
+            crypto_spans: vec![],
+            content_type: 0,
+        };
+        let cancel = AtomicBool::new(false);
+        for available in [32 * MIB, usize::MAX] {
+            let mut encoded = Vec::new();
+            let actual = write_stream_body(
+                &mut Cursor::new(&raw),
+                0,
+                body.len() as u64,
+                &plan,
+                &mut encoded,
+                22,
+                16,
+                true,
+                &cancel,
+                &mut |_, _| {},
+                true,
+                available,
+            )?;
+            assert_eq!(actual, Some(Sha256::digest(&body).into()));
+            assert_eq!(zstd::stream::decode_all(Cursor::new(encoded))?, body);
+        }
+        Ok(())
     }
 
     #[test]

@@ -14,6 +14,13 @@ pub(crate) fn ensure_disk_space(directory: &Path, requested: u64) -> Result<()> 
     }
     #[cfg(windows)]
     {
+        // A filename without a directory component resolves relative to
+        // the current directory; GetDiskFreeSpaceExW does not accept "".
+        let directory = if directory.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            directory
+        };
         use std::os::windows::ffi::OsStrExt;
         use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::PCWSTR};
 
@@ -49,6 +56,12 @@ pub(crate) fn ensure_disk_space(directory: &Path, requested: u64) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage5031_relative_output_uses_current_directory_for_preflight() -> Result<()> {
+        ensure_disk_space(Path::new(""), 1024)?;
+        Ok(())
+    }
 
     #[test]
     fn no_reservation_for_empty_output() -> Result<()> {
