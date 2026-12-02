@@ -157,20 +157,21 @@ being falsely claimed as exercised.
 
 ## GitHub safety and third-party licensing
 
-- GitHub default branch: `main`; source root contains Cargo, src, ui,
+- GitHub default branch: `main`; source root contains Cargo, src,
   scripts, assets, licenses, workflow and docs, like NSL.
 - Build is manual; publishing a public GitHub Release is an additional
   **opt-in** input (`publish_release`, default false).
 - `git push` never bundles personal keys, settings, game images or historical
   QA/handoff files; review the Git staged path allowlist before pushing.
-- Native Program/Control repacking no longer includes or invokes `hacpack.exe`.
-  The remaining default and optional external helper tools have separate attribution and
-  license notices (including hactool's Mbed TLS Apache-2.0): see
-  `THIRD_PARTY_NOTICES.md`. Slint's desktop
-  royalty-free license is explicitly elected and its `AboutSlint` badge is
-  implemented in the Help menu. Verify those conditions before Release.
-  Unsupported NCA structures
-  fail safely instead of invoking an unverified fallback.
+- All build profiles process ROMs natively and embed or invoke no external
+  ROM helper executable. The egui runtime and bundled library notices are
+  checked against `THIRD_PARTY_NOTICES.md` and `licenses/runtime-crates.json`.
+  Historical notices retained for source provenance do not imply an executable
+  dependency. Unsupported NCA structures fail safely.
+- Migration branches can run the complete build and upload the verified ZIP
+  with `publish_release=false`. Public Release publication additionally requires
+  the reviewed commit on `main` and `publish_release=true`; setting that input
+  on a migration branch does not publish or run the build.
 - **Do not push old local `master` or archived Stage61 publication branches:**
   they contain a historic GPL binary. The public `main` must descend solely
   from the remote initial README and a clean GPL-free source snapshot.

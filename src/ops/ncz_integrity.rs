@@ -78,17 +78,17 @@ pub(crate) fn discover_expected_ncas(
 ) -> Result<ExpectedNcas> {
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     let entries = list_entries(input, false)?;
-    if !entries
-        .iter()
-        .any(|entry| entry.name.to_ascii_lowercase().ends_with(".ncz"))
-    {
-        return Ok(ExpectedNcas::new());
-    }
-    let stage = crate::workspace::temp_workspace("nsrp_ncz_integrity_")?;
     let meta_count = entries
         .iter()
         .filter(|e| is_cnmt_container_entry(&e.name))
         .count();
+    // An NSZ/XCZ may contain only raw NCAs. Its metadata still supplies
+    // independent digests; the absence of an NCZ must not bypass them.
+    // Containers without metadata need neither keys nor a scratch folder.
+    if meta_count == 0 {
+        return Ok(ExpectedNcas::new());
+    }
+    let stage = crate::workspace::temp_workspace("nsrp_ncz_integrity_")?;
     match extract_and_parse_cnmts_best_effort(
         input,
         &entries,
@@ -129,6 +129,32 @@ pub(crate) fn copy_raw_member_verified<R: Read + Seek, W: Read + Write + Seek>(
     scratch: &mut [u8],
     cancel: &AtomicBool,
 ) -> Result<Option<NczVerification>> {
+    copy_raw_member_verified_with_progress(
+        reader,
+        offset,
+        size,
+        out,
+        expected,
+        keys,
+        scratch,
+        cancel,
+        &mut |_, _| {},
+    )
+}
+
+/// The unchanged-container path reports large raw copies incrementally,
+/// including cancellation requested from its progress callback.
+pub(crate) fn copy_raw_member_verified_with_progress<R: Read + Seek, W: Read + Write + Seek>(
+    reader: &mut R,
+    offset: u64,
+    size: u64,
+    out: &mut BufWriter<W>,
+    expected: Option<&ExpectedNca>,
+    keys: Option<&KeySet>,
+    scratch: &mut [u8],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<Option<NczVerification>> {
     ensure!(!scratch.is_empty(), "Empty copy buffer");
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     if let Some(record) = expected {
@@ -151,6 +177,7 @@ pub(crate) fn copy_raw_member_verified<R: Read + Seek, W: Read + Write + Seek>(
         }
         out.write_all(&scratch[..n])?;
         left -= n as u64;
+        progress(size - left, size);
     }
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     let (Some(record), Some(hash)) = (expected, digest) else {
@@ -796,6 +823,206 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    fn raw_xcz_fixture(
+        root: &Path,
+        files: &[(String, std::path::PathBuf)],
+        nested: bool,
+    ) -> Result<std::path::PathBuf> {
+        let secure = root.join("raw_secure.hfs0");
+        if nested {
+            let members = root.join("members.hfs0");
+            hfs0::build_from_paths_layout(files, &members, 0x200, 1)?;
+            hfs0::build_from_paths_layout(&[("data".into(), members)], &secure, 0x200, 1)?;
+        } else {
+            hfs0::build_from_paths_layout(files, &secure, 0x200, 1)?;
+        }
+        let partitions = root.join("raw_root.hfs0");
+        hfs0::build_from_paths_layout(&[("secure".into(), secure)], &partitions, 0x200, 1)?;
+        let mut bytes = vec![0x5a; 0x200];
+        bytes[0x100..0x104].copy_from_slice(b"HEAD");
+        bytes[0x130..0x138].copy_from_slice(&0x200u64.to_le_bytes());
+        // Deliberately preserve noncanonical gamecard fields and a tail.
+        // An unchanged verified copy must not normalize them.
+        bytes.extend_from_slice(&fs::read(partitions)?);
+        bytes.extend_from_slice(b"original trailing bytes");
+        let path = root.join("raw.xcz");
+        fs::write(&path, bytes)?;
+        Ok(path)
+    }
+
+    #[test]
+    fn raw_only_repaired_restores_discover_cnmt_and_reject_corrupt_members() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let fixture = crate::ops::cnmt::compressed_tests::fixture(temp.path(), false)?;
+        let prod = temp.path().join("synthetic.keys");
+        fs::write(
+            &prod,
+            fixture
+                .keys
+                .prod
+                .iter()
+                .map(|(name, value)| format!("{name} = {}", hex::encode(value)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        let missing_tool = temp.path().join("missing-helper.exe");
+        let previous = b"previous complete output";
+        for (label, invalid) in [("valid", 0), ("wrong_hash", 1), ("wrong_size", 2)] {
+            let case = temp.path().join(label);
+            fs::create_dir(&case)?;
+            let mut files = vec![(fixture.meta_name.clone(), fixture.nca_path.clone())];
+            files.extend(fixture.content_paths.iter().cloned());
+            if invalid != 0 {
+                let mut bytes = fs::read(&files[1].1)?;
+                if invalid == 1 {
+                    *bytes.last_mut().unwrap() ^= 0x80;
+                } else {
+                    bytes.push(0x5a);
+                }
+                files[1].1 = case.join("changed.nca");
+                fs::write(&files[1].1, bytes)?;
+            }
+            let nsz = case.join("raw.nsz");
+            crate::formats::pfs0::build_from_paths(&files, &nsz)?;
+            let xcz = raw_xcz_fixture(&case, &files, false)?;
+            let nested = case.join("nested");
+            fs::create_dir(&nested)?;
+            let nested_xcz = raw_xcz_fixture(&nested, &files, true)?;
+            for (index, (input, extension)) in [(&nsz, "nsp"), (&xcz, "xci"), (&nested_xcz, "xci")]
+                .into_iter()
+                .enumerate()
+            {
+                assert!(list_entries(input, false)?.iter().all(|entry| {
+                    !crate::formats::name::ends_with_ascii_case(&entry.name, ".ncz")
+                }));
+                let original = fs::read(input)?;
+                let cancel = AtomicBool::new(false);
+                let expected =
+                    discover_expected_ncas(input, &missing_tool, &prod, &cancel, &mut |_| {})?;
+                assert_eq!(expected.len(), fixture.content_paths.len());
+                let output = case.join(format!("restored_{index}.{extension}"));
+                fs::write(&output, previous)?;
+                let restore = |cancel: &AtomicBool, progress: &mut dyn FnMut(f32)| {
+                    if extension == "nsp" {
+                        decompress_nsz_repaired(
+                            input,
+                            &output,
+                            &missing_tool,
+                            &prod,
+                            cancel,
+                            progress,
+                            &mut |_| {},
+                        )
+                    } else {
+                        decompress_xcz_repaired(
+                            input,
+                            &output,
+                            &missing_tool,
+                            &prod,
+                            cancel,
+                            progress,
+                            &mut |_| {},
+                        )
+                        .map(|_| ())
+                    }
+                };
+                let result = restore(&cancel, &mut |_| {});
+                if invalid == 0 {
+                    result?;
+                    for (name, path) in &fixture.content_paths {
+                        assert_eq!(member(&output, name)?, fs::read(path)?);
+                    }
+                    if extension == "xci" {
+                        assert_eq!(fs::read(&output)?, original);
+                    }
+                    fs::write(&output, previous)?;
+                    let result = restore(&cancel, &mut |done| {
+                        if done > 0.0 {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    });
+                    assert!(result.is_err(), "Raw copy ignored cancellation");
+                } else {
+                    let error = result.expect_err("Raw content bypassed discovered CNMT");
+                    assert!(crate::integrity::is_mismatch(&error), "{error:#}");
+                }
+                assert_eq!(fs::read(&output)?, previous);
+                assert_eq!(fs::read(input)?, original);
+                assert!(fs::read_dir(&case)?.all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("nsrp_verified_")
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_only_discovery_preserves_unknown_and_metadata_only_members() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let fixture = crate::ops::cnmt::compressed_tests::fixture(temp.path(), false)?;
+        let prod = temp.path().join("synthetic.keys");
+        fs::write(
+            &prod,
+            fixture
+                .keys
+                .prod
+                .iter()
+                .map(|(name, value)| format!("{name} = {}", hex::encode(value)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        let opaque = temp.path().join("opaque.bin");
+        fs::write(&opaque, b"raw unknown content has no promised digest")?;
+        let missing = temp.path().join("not-installed");
+        for (label, files, keys, known) in [
+            (
+                "no_metadata",
+                vec![("opaque.nca".into(), opaque.clone())],
+                &missing,
+                0,
+            ),
+            (
+                "unreadable_metadata",
+                vec![
+                    ("broken.cnmt.nca".into(), opaque.clone()),
+                    ("opaque.nca".into(), opaque.clone()),
+                ],
+                &prod,
+                0,
+            ),
+            (
+                "metadata_only",
+                vec![(fixture.meta_name.clone(), fixture.nca_path.clone())],
+                &prod,
+                3,
+            ),
+        ] {
+            let input = temp.path().join(format!("{label}.nsz"));
+            crate::formats::pfs0::build_from_paths(&files, &input)?;
+            let cancel = AtomicBool::new(false);
+            let expected = discover_expected_ncas(&input, &missing, keys, &cancel, &mut |_| {})?;
+            assert_eq!(expected.len(), known);
+            let output = temp.path().join(format!("{label}.nsp"));
+            decompress_nsz_repaired(
+                &input,
+                &output,
+                &missing,
+                keys,
+                &cancel,
+                &mut |_| {},
+                &mut |_| {},
+            )?;
+            for (name, path) in files {
+                assert_eq!(member(&output, &name)?, fs::read(path)?);
+            }
+        }
         Ok(())
     }
 

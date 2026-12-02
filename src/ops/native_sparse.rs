@@ -1373,6 +1373,116 @@ mod tests {
     }
 
     #[test]
+    fn stage8005_compacted_bktr_keeps_sparse_hole_boundaries() -> Result<()> {
+        use crate::ops::native_bktr::BktrVirtualReader;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir()?;
+        let base_path = dir.path().join("sparse-base.bin");
+        let patch_path = dir.path().join("plain-patch.bin");
+        fs::write(&base_path, b"abcdefghi")?;
+        // A validated 12-byte virtual section stored in only nine bytes.
+        let map = SparseMap {
+            spans: vec![
+                Span {
+                    start: 0,
+                    end: 6,
+                    physical: Some(0),
+                },
+                Span {
+                    start: 6,
+                    end: 9,
+                    physical: None,
+                },
+                Span {
+                    start: 9,
+                    end: 12,
+                    physical: Some(6),
+                },
+            ],
+            size: 12,
+            physical_base: 0,
+        };
+        let put64 = |bytes: &mut [u8], at: usize, n: u64| {
+            bytes[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        };
+        let mut patch = vec![0u8; 0x200 + 2 * NODE];
+        let tree = &mut patch[0x200..];
+        tree[4..8].copy_from_slice(&1u32.to_le_bytes());
+        put64(tree, 8, 12);
+        tree[NODE + 4..NODE + 8].copy_from_slice(&12u32.to_le_bytes());
+        put64(tree, NODE + 8, 12);
+        for i in 0..12 {
+            let record = NODE + 16 + i * 20;
+            put64(tree, record, i as u64);
+            put64(tree, record + 8, i as u64);
+        }
+        fs::write(&patch_path, &patch)?;
+        let mut header = [0u8; 0x200];
+        header[2..6].copy_from_slice(&[0, 3, 1, 0]);
+        header[8..12].copy_from_slice(b"IVFC");
+        header[0x10..0x14].copy_from_slice(&32u32.to_le_bytes());
+        header[0xc8] = 1;
+        put64(&mut header, 0x100, 0x200);
+        put64(&mut header, 0x108, (2 * NODE) as u64);
+        header[0x110..0x114].copy_from_slice(b"BKTR");
+        header[0x114..0x118].copy_from_slice(&1u32.to_le_bytes());
+        header[0x118..0x11c].copy_from_slice(&12u32.to_le_bytes());
+        let base_section = NcaSection {
+            index: 0,
+            offset: 0,
+            size: 12,
+            encryption_type: 1,
+            counter: [0; 16],
+        };
+        let patch_section = NcaSection {
+            index: 0,
+            offset: 0,
+            size: patch.len() as u64,
+            encryption_type: 1,
+            counter: [0; 16],
+        };
+        let mut reader = BktrVirtualReader::open_with_storage(
+            &base_path,
+            &patch_path,
+            &base_section,
+            &patch_section,
+            &header,
+            None,
+            None,
+            Some(Arc::new(map)),
+            [0; 16],
+            false,
+            None,
+        )?;
+        let mut actual = [0u8; 12];
+        let mut filled = 0;
+        let mut calls = 0;
+        while filled < actual.len() {
+            let read = reader.read(&mut actual[filled..])?;
+            assert!(read > 0);
+            filled += read;
+            calls += 1;
+        }
+        assert_eq!(&actual, b"abcdef\0\0\0ghi");
+        assert_eq!(
+            calls, 3,
+            "one compact relocation must retain three sparse spans"
+        );
+        reader.seek(SeekFrom::Start(5))?;
+        let mut across = [0u8; 6];
+        reader.read_exact(&mut across)?;
+        assert_eq!(&across, b"f\0\0\0gh");
+        let template = reader.shared_template(&base_path, &patch_path)?;
+        let mut worker = template.open()?;
+        let mut independent = [0u8; 12];
+        worker.read_exact(&mut independent)?;
+        assert_eq!(actual, independent);
+        template.validate_sources()?;
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "independent Stage414/415 legacy header references"]
     fn stage416_legacy_nca2_reference_matrix() -> Result<()> {
         let qa = std::env::current_dir()?.join("_qa");

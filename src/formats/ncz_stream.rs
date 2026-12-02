@@ -1657,13 +1657,26 @@ where
         .transpose()
         .context("NCZBLOCK 작업자 생성 실패")?;
 
-    // Persist Zstd contexts and buffers across all blocks. Two bounded
-    // banks (when enabled) let the caller prepare the next batch and write
-    // the previous one during compression, without changing the layout.
+    // The compression thread processes one bank at a time. Keep one
+    // context per worker independently of the payload banks so overlapping
+    // reads/writes do not retain a second set of expensive match tables.
+    // compress_to_buffer starts an independent frame for every block.
+    let mut compressors: Vec<zstd::bulk::Compressor<'static>> = (0..worker_count)
+        .map(|_| {
+            let mut compressor = zstd::bulk::Compressor::new(level)?;
+            if long_mode {
+                compressor.long_distance_matching(true)?;
+                compressor.window_log(27)?;
+            }
+            Ok(compressor)
+        })
+        .collect::<Result<_>>()?;
+    let compressor_contexts = compressors.len();
+    // Two bounded payload banks (when enabled) let the caller prepare the
+    // next batch and write the previous one during compression.
     struct CompressSlot {
         plain: Vec<u8>,
         encoded: Vec<u8>,
-        compressor: zstd::bulk::Compressor<'static>,
         length: usize,
         absolute: u64,
     }
@@ -1676,11 +1689,6 @@ where
     let create_batch = || -> Result<CompressBatch> {
         let slots: Result<Vec<CompressSlot>> = (0..worker_count)
             .map(|_| {
-                let mut compressor = zstd::bulk::Compressor::new(level)?;
-                if long_mode {
-                    compressor.long_distance_matching(true)?;
-                    compressor.window_log(27)?;
-                }
                 Ok(CompressSlot {
                     plain: try_zeroed::<u8>(slot_capacity)?,
                     encoded: {
@@ -1690,7 +1698,6 @@ where
                             .context("NCZ encoded buffer allocation failed")?;
                         encoded
                     },
-                    compressor,
                     length: 0,
                     absolute: 0,
                 })
@@ -1744,9 +1751,13 @@ where
         }
         Ok(())
     };
-    let compress_batch = |batch: &mut CompressBatch| -> Result<()> {
+    let mut compress_batch = |batch: &mut CompressBatch| -> Result<()> {
         let start = trace.then(Instant::now);
-        let compress = |slot: &mut CompressSlot| -> Result<()> {
+        let compress = |(slot, compressor): (
+            &mut CompressSlot,
+            &mut zstd::bulk::Compressor<'static>,
+        )|
+         -> Result<()> {
             ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
             if parallel_decrypt {
                 decrypt_chunk_in_place(
@@ -1757,19 +1768,20 @@ where
                 ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
             }
             slot.encoded.clear();
-            slot.compressor
-                .compress_to_buffer(&slot.plain[..slot.length], &mut slot.encoded)?;
+            compressor.compress_to_buffer(&slot.plain[..slot.length], &mut slot.encoded)?;
             Ok(())
         };
         if let Some(pool) = &pool {
             pool.install(|| {
                 batch.slots[..batch.count]
                     .par_iter_mut()
+                    .zip(compressors[..batch.count].par_iter_mut())
                     .try_for_each(compress)
             })?;
         } else {
             batch.slots[..batch.count]
                 .iter_mut()
+                .zip(compressors[..batch.count].iter_mut())
                 .try_for_each(compress)?;
         }
         batch.zstd_elapsed = start.map(|s| s.elapsed()).unwrap_or_default();
@@ -1877,8 +1889,12 @@ where
     }
 
     if let Some(total_start) = total_start {
+        let compressor_bytes = compressors
+            .iter_mut()
+            .map(|compressor| compressor.context_mut().sizeof())
+            .sum::<usize>();
         eprintln!(
-            "STAGE14_NCZ_COMPRESS_PROFILE blocks={block_count} workers={worker_count} allocated_batches={allocated_batches} total_ms={} read_decrypt_hash_ms={} zstd_ms={} write_ms={} level={level} long={long_mode} inline={inline} parallel_decrypt={parallel_decrypt} available_mib={}",
+            "STAGE14_NCZ_COMPRESS_PROFILE blocks={block_count} workers={worker_count} allocated_batches={allocated_batches} compressor_contexts={compressor_contexts} compressor_bytes={compressor_bytes} total_ms={} read_decrypt_hash_ms={} zstd_ms={} write_ms={} level={level} long={long_mode} inline={inline} parallel_decrypt={parallel_decrypt} available_mib={}",
             total_start.elapsed().as_millis(),
             prepare_time.as_millis(),
             zstd_time.as_millis(),
@@ -2928,6 +2944,202 @@ mod stage14_tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stage7900_reused_contexts_preserve_independent_frames_across_banks() -> Result<()> {
+        let body_len = 9 * MIB + 137;
+        let mut raw = vec![0x5a; NCZ_HEADER_SIZE + body_len];
+        let mut state = 0xa7c3_195du32;
+        for (i, byte) in raw[NCZ_HEADER_SIZE..].iter_mut().enumerate() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = match (i / MIB) % 3 {
+                0 => (i % 31) as u8,
+                1 => state as u8,
+                _ => ((i * 13 + i / 113) % 251) as u8,
+            };
+        }
+        let plan = NczPlan {
+            original_bytes: raw[..NCZ_HEADER_SIZE].to_vec(),
+            decrypted_recrypted_header: Vec::new(),
+            section_key: [0; 16],
+            sections: vec![NczSection {
+                offset: NCZ_HEADER_SIZE as u64,
+                size: body_len as u64,
+                crypto_type: ENC_NONE,
+                crypto_key: [0; 16],
+                crypto_counter: [0; 16],
+            }],
+            crypto_spans: Vec::new(),
+            content_type: 0,
+        };
+        let count = body_len.div_ceil(MIB);
+        for (level, long) in [(3, false), (17, true)] {
+            // Independent fresh contexts are the reference, so retained
+            // state from any preceding raw/full/tail block cannot pass.
+            let mut frames = Vec::new();
+            for plain in raw[NCZ_HEADER_SIZE..].chunks(MIB) {
+                let mut codec = zstd::bulk::Compressor::new(level)?;
+                if long {
+                    codec.long_distance_matching(true)?;
+                    codec.window_log(27)?;
+                }
+                let encoded = codec.compress(plain)?;
+                frames.push(if encoded.len() < plain.len() {
+                    encoded
+                } else {
+                    plain.to_vec()
+                });
+            }
+            assert!(frames.iter().any(|frame| frame.len() == MIB));
+            assert!(frames.iter().any(|frame| frame.len() < 1024));
+            let mut expected = plan.original_bytes.clone();
+            write_section_table(&mut expected, &plan.sections)?;
+            expected.write_all(BLOCK_MAGIC)?;
+            expected.write_all(&[2, 2, 0, 20])?;
+            expected.write_i32::<LittleEndian>(count as i32)?;
+            expected.write_i64::<LittleEndian>(body_len as i64)?;
+            for frame in &frames {
+                expected.write_u32::<LittleEndian>(frame.len() as u32)?;
+            }
+            for frame in frames {
+                expected.extend_from_slice(&frame);
+            }
+            for workers in [1, 4] {
+                let cancel = AtomicBool::new(false);
+                let mut encoded = Cursor::new(Vec::new());
+                let digest = write_nca_region_to_ncz(
+                    &mut Cursor::new(&raw),
+                    0,
+                    raw.len() as u64,
+                    &plan,
+                    &mut encoded,
+                    level,
+                    workers,
+                    true,
+                    long,
+                    &cancel,
+                    |_, _| {},
+                )?;
+                assert_eq!(digest, Sha256::digest(&raw[NCZ_HEADER_SIZE..])[..]);
+                assert_eq!(encoded.get_ref(), &expected);
+                let size = encoded.get_ref().len() as u64;
+                let mut restored = Vec::new();
+                decompress_ncz_region_to_nca(
+                    &mut encoded,
+                    0,
+                    size,
+                    &mut restored,
+                    &cancel,
+                    |_, _| {},
+                )?;
+                assert_eq!(restored, raw);
+            }
+            // Cancellation while another bank is in flight must drain
+            // the worker without publishing the remaining bank.
+            let cancel = AtomicBool::new(false);
+            assert!(
+                write_nca_region_to_ncz_unhashed(
+                    &mut Cursor::new(&raw),
+                    0,
+                    raw.len() as u64,
+                    &plan,
+                    &mut Cursor::new(Vec::new()),
+                    level,
+                    4,
+                    true,
+                    long,
+                    &cancel,
+                    |done, _| {
+                        if done >= MIB as u64 {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    },
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "bounded codec context allocation matrix; run without concurrent compilation"]
+    fn stage7920_block_context_memory_qualification() -> Result<()> {
+        let mut body = vec![0u8; 16 * MIB + 137];
+        let mut state = 0x35a7_19cdu32;
+        for (i, byte) in body.iter_mut().enumerate() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = match (i / MIB) % 4 {
+                0 => 0,
+                1 => state as u8,
+                2 => (i % 251) as u8,
+                _ => ((i * 17 + i / 257) % 251) as u8,
+            };
+        }
+        let codec = |level: i32, long: bool| -> Result<zstd::bulk::Compressor<'static>> {
+            let mut compressor = zstd::bulk::Compressor::new(level)?;
+            if long {
+                compressor.long_distance_matching(true)?;
+                compressor.window_log(27)?;
+            }
+            Ok(compressor)
+        };
+        // Measure the actual CCtx allocations for the previous bank-local
+        // topology and the shared topology separately. This is not RSS:
+        // payload buffers, allocator overhead and thread stacks are excluded.
+        for long in [false, true] {
+            let (workers, double) = block_worker_plan(17, 4, 17, long, usize::MAX);
+            assert!(double);
+            let mut results = Vec::new();
+            for banks in [2, 1] {
+                let mut contexts = (0..workers * banks)
+                    .map(|_| codec(17, long))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut output_hash = Sha256::new();
+                for (index, plain) in body.chunks(MIB).enumerate() {
+                    let slot = (index / workers % banks) * workers + index % workers;
+                    let encoded = contexts[slot].compress(plain)?;
+                    let stored = if encoded.len() < plain.len() {
+                        encoded.as_slice()
+                    } else {
+                        plain
+                    };
+                    output_hash.update((stored.len() as u32).to_le_bytes());
+                    output_hash.update(stored);
+                }
+                let bytes: usize = contexts.iter_mut().map(|c| c.context_mut().sizeof()).sum();
+                results.push((bytes, <[u8; 32]>::from(output_hash.finalize())));
+            }
+            assert_eq!(results[0].1, results[1].1);
+            assert!(results[1].0 < results[0].0);
+            println!(
+                "STAGE7920_CONTEXT_BANKS level=17 long={long} workers={workers} legacy_contexts={} shared_contexts={workers} legacy_bytes={} shared_bytes={} identical=true",
+                workers * 2,
+                results[0].0,
+                results[1].0,
+            );
+        }
+        for level in 18..=22 {
+            for long in [false, true] {
+                let mut compressor = codec(level, long)?;
+                let mut peak = 0usize;
+                for plain in body.chunks(MIB) {
+                    let encoded = compressor.compress(plain)?;
+                    assert_eq!(zstd::bulk::decompress(&encoded, plain.len())?, plain);
+                    peak = peak.max(compressor.context_mut().sizeof());
+                }
+                println!(
+                    "STAGE7920_HIGH_CONTEXT level={level} long={long} blocks=17 context_peak_bytes={peak} retained_after_tail={} payload_bytes={} roundtrip=true",
+                    compressor.context_mut().sizeof(),
+                    MIB + zstd::zstd_safe::compress_bound(MIB),
+                );
+            }
+        }
         Ok(())
     }
 

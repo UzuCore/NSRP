@@ -133,6 +133,61 @@ pub(crate) fn span_index<T>(
     *hint = i;
     Ok(i)
 }
+
+/// Validate every original record before removing redundant boundaries.
+/// Adjacent records can share a read only when both their virtual and source
+/// ranges are contiguous in the same storage. Crypto and sparse boundaries
+/// remain independent and are still enforced by the read path.
+fn validate_and_compact_relocations(
+    relocation: &mut BktrRelocationTable,
+    base_size: u64,
+    patch_size: u64,
+) -> Result<()> {
+    ensure!(
+        relocation.virtual_size > 0
+            && relocation.entries.first().map(|entry| entry.virtual_offset) == Some(0),
+        "BKTR overlay has no complete mapping"
+    );
+    for (i, entry) in relocation.entries.iter().enumerate() {
+        let end = relocation
+            .entries
+            .get(i + 1)
+            .map_or(relocation.virtual_size, |next| next.virtual_offset);
+        let length = end
+            .checked_sub(entry.virtual_offset)
+            .filter(|&length| length > 0)
+            .ok_or_else(|| anyhow::anyhow!("BKTR relocation entries not increasing"))?;
+        let limit = if entry.from_patch {
+            patch_size
+        } else {
+            base_size
+        };
+        // A missing base has length zero. Never turn its references into
+        // holes, or let compaction hide an out-of-bounds original record.
+        ensure!(
+            end <= relocation.virtual_size
+                && entry
+                    .source_offset
+                    .checked_add(length)
+                    .is_some_and(|end| end <= limit),
+            "BKTR relocation region exceeds its source"
+        );
+    }
+    let original_count = relocation.entries.len();
+    relocation.entries.dedup_by(|next, previous| {
+        next.from_patch == previous.from_patch
+            && previous
+                .source_offset
+                .checked_add(next.virtual_offset - previous.virtual_offset)
+                == Some(next.source_offset)
+    });
+    if relocation.entries.len() != original_count {
+        // The immutable table is shared by all extraction workers. Release
+        // the removed records once here, rather than retaining peak storage.
+        relocation.entries.shrink_to_fit();
+    }
+    Ok(())
+}
 // Measured with real compressed BKTR reads: 256 KiB avoids excessive
 // read-ahead for short mapped spans, and 2 handles x 4 workers use ~2 MiB
 // instead of the former ~8 MiB of physical reader buffers.
@@ -394,7 +449,7 @@ impl BktrVirtualReader {
                     .is_some_and(|v| v <= patch_size),
             "BKTR NCA section exceeds physical file"
         );
-        let (relocation, crypto) = if plain {
+        let (mut relocation, crypto) = if plain {
             crate::formats::bktr::collect_plain_indirect(
                 &mut patch,
                 0,
@@ -445,36 +500,10 @@ impl BktrVirtualReader {
             (relocation, crypto)
         };
         ensure!(
-            relocation.virtual_size > 0
-                && !relocation.entries.is_empty()
-                && !crypto.entries.is_empty(),
-            "BKTR overlay has no mapping"
+            !crypto.entries.is_empty(),
+            "BKTR overlay has no crypto mapping"
         );
-        // Bounds-check every relocation span before exposing the reader.
-        for (i, entry) in relocation.entries.iter().enumerate() {
-            let end = relocation
-                .entries
-                .get(i + 1)
-                .map_or(relocation.virtual_size, |next| next.virtual_offset);
-            let length = end
-                .checked_sub(entry.virtual_offset)
-                .ok_or_else(|| anyhow::anyhow!("BKTR relocation entries not increasing"))?;
-            let max = if entry.from_patch {
-                crypto.bktr_offset
-            } else {
-                base_section.size
-            };
-            // LibHac NullStorage semantics: an absent matching base is
-            // represented by a zero-length source. Reject every reference
-            // to it; never manufacture zero bytes or read a different slot.
-            ensure!(
-                entry
-                    .source_offset
-                    .checked_add(length)
-                    .is_some_and(|v| v <= max),
-                "BKTR relocation region exceeds its source"
-            );
-        }
+        validate_and_compact_relocations(&mut relocation, base_section.size, crypto.bktr_offset)?;
         ensure!(
             SourceStamp::capture(&base)? == base_stamp
                 && SourceStamp::capture(&patch)? == patch_stamp,
@@ -1388,7 +1417,13 @@ mod tests {
             None,
             key,
         )?;
-        assert_eq!(reader.relocation.entries.len(), 1367);
+        assert_eq!(
+            u32::from_le_bytes(fs_header[0x118..0x11c].try_into()?),
+            1367,
+            "original relocation record count changed"
+        );
+        let compact_relocations = reader.relocation.entries.len();
+        assert!((1..=1367).contains(&compact_relocations));
         assert_eq!(reader.crypto.entries.len(), 2816);
         let template = reader.shared_template(&base_path, &patch_path)?;
         let mut actual = Vec::new();
@@ -1493,7 +1528,7 @@ mod tests {
         assert_eq!(fs::read(&patch_path)?, pristine);
         eprintln!("STAGE274_ROOT_AND_SOURCE_CHECKS PASS");
         eprintln!(
-            "STAGE253_COMPOSITE raw={} logical={} relocation=1367 crypto=2816 raw_us={} decode_us={} workers_plus_random_us={}",
+            "STAGE253_COMPOSITE raw={} logical={} relocation=1367->{compact_relocations} crypto=2816 raw_us={} decode_us={} workers_plus_random_us={}",
             expected_raw.len(),
             expected.len(),
             raw_time.as_micros(),
@@ -1627,6 +1662,204 @@ mod tests {
             template.open().is_err(),
             "changed BKTR source length was silently accepted"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stage8005_compacted_bktr_preserves_crypto_boundaries_and_random_reads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base_path = dir.path().join("base.bin");
+        let patch_path = dir.path().join("patch.bin");
+        let base_plain: Vec<u8> = (0..1024).map(|i| ((i * 17 + 5) % 251) as u8).collect();
+        let patch_plain: Vec<u8> = (0..1024).map(|i| ((i * 29 + 11) % 253) as u8).collect();
+        let base_key = [0x31; 16];
+        let patch_key = [0x42; 16];
+        let base_section = NcaSection {
+            index: 0,
+            offset: 64,
+            size: 1024,
+            encryption_type: 3,
+            counter: aes_ctr_ex_counter(0x10203040, 3),
+        };
+        let patch_section = NcaSection {
+            index: 0,
+            offset: 128,
+            size: 1024,
+            encryption_type: 6,
+            counter: [0; 16],
+        };
+        let crypto = Arc::new(BktrSectionInfo {
+            section_offset: patch_section.offset,
+            section_size: patch_section.size,
+            bktr_offset: patch_section.size,
+            secure_value: 0x11223344,
+            entries: [(0, true, 3), (97, false, 3), (211, true, 7), (514, true, 3)]
+                .into_iter()
+                .map(|(offset, encrypted, generation)| AesCtrExEntry {
+                    offset,
+                    encrypted,
+                    generation,
+                })
+                .collect(),
+        });
+        let mut base_bytes = vec![0x9a; base_section.offset as usize];
+        base_bytes.extend_from_slice(&base_plain);
+        nca_ctr_xcrypt_range(
+            &mut base_bytes[base_section.offset as usize..],
+            &base_key,
+            &base_section.counter,
+            base_section.offset,
+        )?;
+        fs::write(&base_path, base_bytes)?;
+        let mut patch_bytes = vec![0xb7; patch_section.offset as usize];
+        patch_bytes.extend_from_slice(&patch_plain);
+        for (i, entry) in crypto.entries.iter().enumerate() {
+            let end = crypto.entries.get(i + 1).map_or(1024, |next| next.offset);
+            if entry.encrypted {
+                let start = patch_section.offset + entry.offset;
+                nca_ctr_xcrypt_range(
+                    &mut patch_bytes[start as usize..(patch_section.offset + end) as usize],
+                    &patch_key,
+                    &aes_ctr_ex_counter(crypto.secure_value, entry.generation),
+                    start,
+                )?;
+            }
+        }
+        fs::write(&patch_path, patch_bytes)?;
+        let base_stamp = SourceStamp::capture(&File::open(&base_path)?)?;
+        let patch_stamp = SourceStamp::capture(&File::open(&patch_path)?)?;
+        let mut fragmented = BktrRelocationTable {
+            virtual_size: 2176,
+            entries: Vec::new(),
+        };
+        for (virtual_start, source_start, length, step, from_patch) in [
+            (0, 0, 512, 7, false),
+            (512, 0, 1024, 5, true),
+            (1536, 256, 256, 11, false),
+            (1792, 768, 128, 11, false),
+            (1920, 512, 256, 11, true),
+        ] {
+            for offset in (0..length).step_by(step) {
+                fragmented.entries.push(BktrRelocationEntry {
+                    virtual_offset: virtual_start + offset,
+                    source_offset: source_start + offset,
+                    from_patch,
+                });
+            }
+        }
+        let mut compact = fragmented.clone();
+        validate_and_compact_relocations(&mut compact, 1024, 1024)?;
+        assert_eq!(compact.entries.len(), 5);
+        let original_records = fragmented.entries.len();
+        let expected = [
+            &base_plain[..512],
+            &patch_plain[..],
+            &base_plain[256..512],
+            &base_plain[768..896],
+            &patch_plain[512..768],
+        ]
+        .concat();
+        let make_reader = |relocation| {
+            BktrVirtualReader::from_validated_parts(
+                open_stable_input(&base_path)?,
+                open_stable_input(&patch_path)?,
+                base_stamp.clone(),
+                patch_stamp.clone(),
+                base_section.clone(),
+                patch_section.clone(),
+                Some(base_key),
+                None,
+                None,
+                None,
+                patch_key,
+                Arc::new(relocation),
+                Arc::clone(&crypto),
+                Instant::now(),
+            )
+        };
+        let mut original = make_reader(fragmented)?;
+        let mut reader = make_reader(compact)?;
+        let mut read_counts = Vec::new();
+        for current in [&mut original, &mut reader] {
+            current.profile = Some(BktrReaderProfile::default());
+            let mut actual = vec![0; expected.len()];
+            current.read_exact(&mut actual)?;
+            assert_eq!(actual, expected);
+            assert_eq!(current.read(&mut [0; 1])?, 0);
+            read_counts.push(current.profile.as_ref().unwrap().reads);
+            current.profile = None;
+        }
+        assert_eq!(
+            read_counts[1], 9,
+            "clear and crypto boundaries still split reads"
+        );
+        assert!(read_counts[0] > read_counts[1] * 8);
+        let template = reader.shared_template(&base_path, &patch_path)?;
+        for worker in 0..4 {
+            let mut current = template.open()?;
+            for i in 0..64 {
+                let from = (i * 7919 + worker * 167) % (expected.len() - 65);
+                current.seek(SeekFrom::Start(from as u64))?;
+                let mut actual = [0; 65];
+                current.read_exact(&mut actual)?;
+                assert_eq!(&actual[..], &expected[from..from + actual.len()]);
+            }
+        }
+        let mut legacy = template.open()?;
+        legacy.slice_legacy_prefix(7)?;
+        let mut sliced = Vec::new();
+        legacy.read_to_end(&mut sliced)?;
+        assert_eq!(sliced, expected[7..]);
+        template.validate_sources()?;
+        eprintln!(
+            "STAGE8005_BKTR_COMPACT records={original_records}->5 read_calls={}->{} exact=true clear_crypto_random_prefix=true",
+            read_counts[0], read_counts[1]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage8005_compaction_checks_original_bounds_and_large_offsets() -> Result<()> {
+        let entry = |virtual_offset, source_offset, from_patch| BktrRelocationEntry {
+            virtual_offset,
+            source_offset,
+            from_patch,
+        };
+        let boundary = 1u64 << 32;
+        let mut large = BktrRelocationTable {
+            virtual_size: boundary + 32,
+            entries: vec![
+                entry(0, 16, false),
+                entry(boundary - 1, boundary + 15, false),
+                entry(boundary + 1, boundary + 17, false),
+            ],
+        };
+        validate_and_compact_relocations(&mut large, boundary + 48, 0)?;
+        assert_eq!(large.virtual_size, boundary + 32);
+        assert_eq!(large.entries, vec![entry(0, 16, false)]);
+        for (size, entries, base_limit, patch_limit) in [
+            (16, vec![], 16, 16),
+            (16, vec![entry(1, 0, false)], 16, 16),
+            (16, vec![entry(0, 0, false), entry(0, 0, false)], 16, 16),
+            (16, vec![entry(0, 0, false), entry(16, 16, false)], 32, 32),
+            (16, vec![entry(0, 0, false), entry(8, 8, false)], 15, 16),
+            (16, vec![entry(0, 0, true), entry(8, 8, true)], 16, 15),
+            (16, vec![entry(0, 0, false)], 0, 16),
+            (16, vec![entry(0, u64::MAX - 8, false)], u64::MAX, 16),
+        ] {
+            let mut invalid = BktrRelocationTable {
+                virtual_size: size,
+                entries,
+            };
+            let before = invalid.entries.clone();
+            assert!(
+                validate_and_compact_relocations(&mut invalid, base_limit, patch_limit).is_err()
+            );
+            assert_eq!(
+                invalid.entries, before,
+                "invalid records were compacted before validation"
+            );
+        }
         Ok(())
     }
 }
