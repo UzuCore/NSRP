@@ -35,7 +35,7 @@ const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
 /// The final five bytes are always literals and the final match starts at
 /// least twelve bytes before the end, as required by the LZ4 block format.
 /// No external codec or executable is needed.
-fn encode_lz4_block(src: &[u8], table: &mut [usize], out: &mut Vec<u8>) {
+fn encode_lz4_block(src: &[u8], table: &mut [u16], out: &mut Vec<u8>) {
     fn length(out: &mut Vec<u8>, mut n: usize) {
         while n >= 255 {
             out.push(255);
@@ -43,18 +43,25 @@ fn encode_lz4_block(src: &[u8], table: &mut [usize], out: &mut Vec<u8>) {
         }
         out.push(n as u8);
     }
-    table.fill(usize::MAX);
+    // A block is at most 64 KiB, and a match starts at least 12 bytes
+    // before its end. The sentinel therefore cannot be a valid position.
+    // A compact table reduces the per-block reset from 512 to 128 KiB
+    // on 64-bit hosts without changing the hash or match selection.
+    debug_assert!(src.len() <= MAX_BLOCK);
+    table.fill(u16::MAX);
     out.clear();
     let mut anchor = 0usize;
     let mut i = 0usize;
     while i + 12 <= src.len() {
         let word = u32::from_le_bytes(src[i..i + 4].try_into().unwrap());
         let hash = (word.wrapping_mul(0x9e3779b1) >> 16) as usize;
-        let prior = std::mem::replace(&mut table[hash], i);
-        if prior == usize::MAX
-            || i - prior > u16::MAX as usize
-            || src[prior..prior + 4] != src[i..i + 4]
-        {
+        let prior = std::mem::replace(&mut table[hash], i as u16);
+        if prior == u16::MAX {
+            i += 1;
+            continue;
+        }
+        let prior = usize::from(prior);
+        if i - prior > u16::MAX as usize || src[prior..prior + 4] != src[i..i + 4] {
             i += 1;
             continue;
         }
@@ -82,6 +89,46 @@ fn encode_lz4_block(src: &[u8], table: &mut [usize], out: &mut Vec<u8>) {
         length(out, literals - 15);
     }
     out.extend_from_slice(&src[anchor..]);
+}
+
+// Use a non-Interrupted error for cancellation: read_exact/write_all
+// automatically retry Interrupted. Check again after a successful final
+// short read/write, including paths that would otherwise return None.
+fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(io::Error::other("operation cancelled"))
+    } else {
+        Ok(())
+    }
+}
+
+struct CancelIo<'a, T> {
+    inner: &'a mut T,
+    cancel: &'a AtomicBool,
+}
+
+impl<T: Read> Read for CancelIo<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        check_cancel(self.cancel)?;
+        let n = self.inner.read(buf)?;
+        check_cancel(self.cancel)?;
+        Ok(n)
+    }
+}
+
+impl<T: Write> Write for CancelIo<'_, T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        check_cancel(self.cancel)?;
+        let n = self.inner.write(buf)?;
+        check_cancel(self.cancel)?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        check_cancel(self.cancel)?;
+        self.inner.flush()?;
+        check_cancel(self.cancel)
+    }
 }
 
 /// Description of a compressed physical data layer (data + BucketTree).
@@ -114,6 +161,7 @@ pub(crate) fn encode_storage<R: Read, W: Write>(
     output: &mut W,
     cancel: &AtomicBool,
 ) -> Result<Option<EncodedStorage>> {
+    check_cancel(cancel)?;
     ensure!(
         (1..=MAX_IMAGE).contains(&length),
         "Compression logical size outside supported range"
@@ -129,12 +177,21 @@ pub(crate) fn encode_storage<R: Read, W: Write>(
     {
         return Ok(None);
     }
-    let mut index = vec![0u8; index_bytes];
+    let mut index = crate::memory_budget::try_zeroed::<u8>(index_bytes)?;
     index[4..8].copy_from_slice(&(buckets as u32).to_le_bytes());
     index[8..16].copy_from_slice(&length.to_le_bytes());
-    let mut buffer = vec![0u8; MAX_BLOCK];
-    let mut dictionary = vec![usize::MAX; 65536];
-    let mut encoded = Vec::with_capacity(MAX_BLOCK + 512);
+    let mut buffer = crate::memory_budget::try_zeroed::<u8>(MAX_BLOCK)?;
+    let mut dictionary = crate::memory_budget::try_zeroed::<u16>(65536)?;
+    let mut encoded = Vec::new();
+    encoded.try_reserve_exact(MAX_BLOCK + 512)?;
+    let mut source = CancelIo {
+        inner: source,
+        cancel,
+    };
+    let mut output = CancelIo {
+        inner: output,
+        cancel,
+    };
     let mut physical = 0u64;
     for i in 0..count {
         ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
@@ -181,6 +238,7 @@ pub(crate) fn encode_storage<R: Read, W: Write>(
         // Physical storage only grows, so there is no later savings once
         // the maximum possible final size has already been reached.
         if physical + index_bytes as u64 >= length {
+            check_cancel(cancel)?;
             return Ok(None);
         }
     }
@@ -188,6 +246,7 @@ pub(crate) fn encode_storage<R: Read, W: Write>(
     let index_offset = physical + padding;
     let size = index_offset + index_bytes as u64;
     if size >= length {
+        check_cancel(cancel)?;
         return Ok(None);
     }
     output.write_all(&[0; 512][..padding as usize])?;
@@ -221,7 +280,7 @@ pub(crate) struct CompressedBktrReader<R> {
     data_offset: u64,
     logical_size: u64,
     physical_virtual_size: u64,
-    entries: Arc<[Entry]>,
+    entries: Arc<Vec<Entry>>,
     position: u64,
     mapping_hint: usize,
     source_next: Option<u64>,
@@ -240,7 +299,7 @@ pub(crate) struct CompressedBktrIndex {
     data_offset: u64,
     logical_size: u64,
     physical_virtual_size: u64,
-    entries: Arc<[Entry]>,
+    entries: Arc<Vec<Entry>>,
 }
 
 #[derive(Default)]
@@ -477,25 +536,31 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
         let count = layout.entry_count;
         let per_leaf = (NODE_SIZE - 0x10) / RECORD_SIZE;
         let bucket_count = layout.bucket_count;
+        debug_assert_eq!(layout.index_bytes, (bucket_count + 1) * NODE_SIZE);
         source.seek(SeekFrom::Start(
             data_offset
                 .checked_add(index_offset)
                 .context("compression index position overflow")?,
         ))?;
-        let mut index = vec![0u8; layout.index_bytes];
-        source.read_exact(&mut index)?;
-        let logical_size = read_u64(&index, 8)?;
+        // Keep only the root and one entry leaf in memory. The validated
+        // layout fixes the total number of full nodes; short reads fail
+        // before a mapping can be published to a worker.
+        let mut root = crate::memory_budget::try_zeroed::<u8>(NODE_SIZE)?;
+        let mut leaf = crate::memory_budget::try_zeroed::<u8>(NODE_SIZE)?;
+        source.read_exact(&mut root)?;
+        let logical_size = read_u64(&root, 8)?;
         ensure!(
-            read_u32(&index, 0)? == 0
-                && read_u32(&index, 4)? as usize == bucket_count
+            read_u32(&root, 0)? == 0
+                && read_u32(&root, 4)? as usize == bucket_count
                 && (1..=MAX_IMAGE).contains(&logical_size),
             "compressed BKTR BucketTree root invalid"
         );
-        let mut entries = Vec::with_capacity(count);
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(count)?;
         let mut previous_bucket_end = 0u64;
         for bucket in 0..bucket_count {
-            let start = (bucket + 1) * NODE_SIZE;
-            let leaf = &index[start..start + NODE_SIZE];
+            source.read_exact(&mut leaf)?;
+            let leaf = leaf.as_slice();
             let local_count = (count - bucket * per_leaf).min(per_leaf);
             let leaf_end = read_u64(leaf, 8)?;
             ensure!(
@@ -560,11 +625,9 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
                     .all(|w| w[0].virtual_offset < w[1].virtual_offset),
             "compressed BKTR mappings are not strictly ordered"
         );
-        crate::formats::bktr::validate_declared_root_offsets(
-            &index[..NODE_SIZE],
-            bucket_count,
-            |i| entries[i * per_leaf].virtual_offset,
-        )?;
+        crate::formats::bktr::validate_declared_root_offsets(&root, bucket_count, |i| {
+            entries[i * per_leaf].virtual_offset
+        })?;
         for (i, entry) in entries.iter().enumerate() {
             let end = entries
                 .get(i + 1)
@@ -607,7 +670,9 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
             data_offset,
             logical_size,
             physical_virtual_size,
-            entries: Arc::from(entries),
+            // Move the vector into the shared owner instead of allocating
+            // and copying the entire mapping into an Arc<[Entry]>.
+            entries: Arc::new(entries),
         };
         Ok(Self::from_index(source, &index, started.elapsed()))
     }
@@ -898,7 +963,7 @@ mod tests {
 
     #[test]
     fn stage613_lz4_encoder_boundaries_and_incompressible_storage() -> Result<()> {
-        let mut table = vec![usize::MAX; 65536];
+        let mut table = vec![u16::MAX; 65536];
         let mut encoded = Vec::new();
         let mut state = 0x12345678u32;
         for size in [1, 5, 11, 12, 15, 16, 255, 256, 4095, 65535, 65536] {
@@ -946,6 +1011,66 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stage11001_compressed_storage_cancels_short_io_and_final_io() -> Result<()> {
+        struct StopRead<'a> {
+            cancel: &'a AtomicBool,
+            calls: usize,
+            full: bool,
+        }
+        impl Read for StopRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                self.cancel.store(true, Ordering::Relaxed);
+                let n = if self.full { buf.len() } else { 1 };
+                buf[..n].fill(0x31);
+                Ok(n)
+            }
+        }
+        struct StopWrite<'a> {
+            cancel: &'a AtomicBool,
+            calls: usize,
+            full: bool,
+        }
+        impl Write for StopWrite<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.calls += 1;
+                self.cancel.store(true, Ordering::Relaxed);
+                Ok(if self.full { buf.len() } else { 1 })
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for full in [false, true] {
+            let cancel = AtomicBool::new(false);
+            let mut source = StopRead {
+                cancel: &cancel,
+                calls: 0,
+                full,
+            };
+            let mut output = Vec::new();
+            assert!(
+                encode_storage(&mut source, (3 * MAX_BLOCK) as u64, &mut output, &cancel).is_err()
+            );
+            assert_eq!(source.calls, 1);
+            assert!(output.is_empty());
+
+            let cancel = AtomicBool::new(false);
+            let bytes = vec![0x31; 3 * MAX_BLOCK];
+            let mut source = Cursor::new(&bytes);
+            let mut output = StopWrite {
+                cancel: &cancel,
+                calls: 0,
+                full,
+            };
+            assert!(encode_storage(&mut source, bytes.len() as u64, &mut output, &cancel).is_err());
+            assert_eq!(output.calls, 1);
+            assert_eq!(source.position(), MAX_BLOCK as u64);
+        }
         Ok(())
     }
 
@@ -1082,6 +1207,19 @@ mod tests {
 
     #[test]
     fn stage23_multiple_compressed_bktr_leaves_and_corrupt_boundary() -> Result<()> {
+        // The index reader must not allocate or request the complete tree.
+        struct NodeReader(Cursor<Vec<u8>>);
+        impl Read for NodeReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert!(buf.len() <= NODE_SIZE);
+                self.0.read(buf)
+            }
+        }
+        impl Seek for NodeReader {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
         let per = (NODE_SIZE - 0x10) / RECORD_SIZE;
         let count = per + 1;
         let logical_size = count as u64;
@@ -1122,7 +1260,8 @@ mod tests {
             raw[at..at + 8].copy_from_slice(&(i as u64).to_le_bytes());
             raw[at + 0x10] = 1; // zero-filled span, no physical data
         }
-        let mut reader = CompressedBktrReader::open(Cursor::new(raw.clone()), &fs, physical_size)?;
+        let mut reader =
+            CompressedBktrReader::open(NodeReader(Cursor::new(raw.clone())), &fs, physical_size)?;
         assert_eq!(reader.logical_size(), logical_size);
         let mut decoded = vec![1u8; count];
         reader.read_exact(&mut decoded)?;
@@ -1131,6 +1270,13 @@ mod tests {
         let mut crossing = [0xff; 2];
         reader.read_exact(&mut crossing)?;
         assert_eq!(crossing, [0, 0]);
+
+        let mut truncated = raw.clone();
+        truncated.pop();
+        assert!(
+            CompressedBktrReader::open(NodeReader(Cursor::new(truncated)), &fs, physical_size)
+                .is_err()
+        );
 
         let second_leaf = root + 2 * NODE_SIZE;
         let mut wrong_leaf = raw.clone();
