@@ -6,7 +6,8 @@ use crate::{
     },
     keys::KeySet,
     ops::ncz_integrity::{
-        ExpectedNcas, NczVerification, discover_expected_ncas, verify_decoded_ncz,
+        ExpectedNcas, NczVerification, copy_raw_member_verified, discover_expected_ncas,
+        verify_decoded_ncz,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -221,14 +222,17 @@ fn transform_xci_staged(
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<XczStats> {
-    let input_size = fs::metadata(input)?.len();
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let file = crate::atomic_file::open_stable_input(input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+    let input_size = stamp.length;
     let (root, header_base) = hfs0::find_xci_root_with_header_base(input)?;
     let out_parent = output.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(out_parent)?;
     let temp = tempfile::Builder::new()
         .prefix("nsrp_xcz_")
         .tempdir_in(out_parent)?;
-    let mut source = BufReader::with_capacity(8 * 1024 * 1024, File::open(input)?);
+    let mut source = BufReader::with_capacity(8 * 1024 * 1024, file);
 
     if let Some((keys, _)) = compress.as_mut() {
         collect_xci_ticket_keys(&mut source, input_size, &root, keys)?;
@@ -381,7 +385,40 @@ fn transform_xci_staged(
                         sub_paths.push((name, path));
                     } else {
                         let path = subdir.join(format!("{file_index}.bin"));
-                        copy_region(&mut source, file_abs, file_entry.size, &path, cancel)?;
+                        if let Some((expected, keys)) = verification
+                            && let Some(record) = expected.get(&lower)
+                        {
+                            let file = fs::OpenOptions::new()
+                                .create_new(true)
+                                .read(true)
+                                .write(true)
+                                .open(&path)?;
+                            let mut out = BufWriter::with_capacity(0, file);
+                            let mut scratch = crate::memory_budget::try_zeroed::<u8>(
+                                file_entry.size.clamp(1, 2 * 1024 * 1024) as usize,
+                            )?;
+                            let result = copy_raw_member_verified(
+                                &mut source,
+                                file_abs,
+                                file_entry.size,
+                                &mut out,
+                                Some(record),
+                                keys,
+                                &mut scratch,
+                                cancel,
+                            )?;
+                            out.flush()?;
+                            if let Some(result) = result
+                                && result != NczVerification::Exact
+                            {
+                                log(format!(
+                                    "Verified historical NCA: {} ({result:?})",
+                                    file_entry.name
+                                ));
+                            }
+                        } else {
+                            copy_region(&mut source, file_abs, file_entry.size, &path, cancel)?;
+                        }
                         sub_paths.push((file_entry.name.clone(), path));
                     }
                     sub_done += file_entry.size;
@@ -434,6 +471,8 @@ fn transform_xci_staged(
         bail!("작업이 중단되었습니다");
     }
     staged.as_file_mut().sync_all()?;
+    crate::atomic_file::check_stable_input(input, source.get_ref(), &stamp)?;
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     staged
         .persist(output)
         .map_err(|err| err.error)
@@ -527,3 +566,198 @@ fn replace_extension(name: &str, extension: &str) -> String {
 #[cfg(test)]
 #[path = "xcz_bktr_tests.rs"]
 mod bktr_tests;
+
+#[cfg(test)]
+mod raw_integrity_tests {
+    use super::*;
+    use crate::formats::ncz::{ENC_NONE, NCZ_HEADER_SIZE, NczSection, build_streaming};
+    use crate::ops::{container::list_entries, ncz_integrity::ExpectedNca};
+
+    fn make_package(dir: &Path, raw: &[u8], mixed: bool) -> Result<PathBuf> {
+        let raw_path = dir.join("raw.nca");
+        fs::write(&raw_path, raw)?;
+        let mut members = vec![("Program.NCA".into(), raw_path)];
+        if mixed {
+            let packed = dir.join("packed.ncz");
+            fs::write(
+                &packed,
+                build_streaming(
+                    &raw[..NCZ_HEADER_SIZE],
+                    &raw[NCZ_HEADER_SIZE..],
+                    &[NczSection {
+                        offset: NCZ_HEADER_SIZE as u64,
+                        size: (raw.len() - NCZ_HEADER_SIZE) as u64,
+                        crypto_type: ENC_NONE,
+                        crypto_key: [0; 16],
+                        crypto_counter: [0; 16],
+                    }],
+                    3,
+                )?,
+            )?;
+            members.push(("packed.ncz".into(), packed));
+        }
+        let secure = dir.join("secure.hfs0");
+        hfs0::build_from_paths_layout(&members, &secure, 0x200, 1)?;
+        let root = dir.join("root.hfs0");
+        hfs0::build_from_paths_layout(&[("secure".into(), secure)], &root, 0x200, 1)?;
+        let mut bytes = vec![0u8; 0x200];
+        bytes[0x100..0x104].copy_from_slice(b"HEAD");
+        bytes[0x130..0x138].copy_from_slice(&0x200u64.to_le_bytes());
+        bytes.extend_from_slice(&fs::read(root)?);
+        let input = dir.join("source.xcz");
+        fs::write(&input, bytes)?;
+        Ok(input)
+    }
+
+    fn read_member(container: &Path, name: &str) -> Result<Vec<u8>> {
+        let entries = list_entries(container, false)?;
+        let entry = entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+            .unwrap();
+        let mut file = File::open(container)?;
+        file.seek(SeekFrom::Start(entry.offset))?;
+        let mut bytes = vec![0; entry.size as usize];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[test]
+    fn compatibility_writer_rejects_source_mutation_before_publication() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = make_package(temp.path(), &vec![0x42; NCZ_HEADER_SIZE + 4096], true)?;
+        let original = fs::read(&input)?;
+        let output = temp.path().join("previous.xci");
+        fs::write(&output, b"previous complete output")?;
+        let cancel = AtomicBool::new(false);
+        let mut mutation = None;
+        let result = transform_xci_staged(
+            &input,
+            &output,
+            None,
+            None,
+            &cancel,
+            &mut |_| {
+                if mutation.is_none() {
+                    let attempt = fs::OpenOptions::new()
+                        .append(true)
+                        .open(&input)
+                        .and_then(|mut file| file.write_all(b"source changed"));
+                    // Windows prevents mutation while the stable handle is
+                    // open. Cancel this attempted edit; portable platforms
+                    // must detect the changed stamp before publication.
+                    if attempt.is_err() {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    mutation = Some(attempt);
+                }
+            },
+            &mut |_| {},
+        );
+        assert!(mutation.is_some());
+        #[cfg(windows)]
+        {
+            assert!(mutation.as_ref().unwrap().is_err());
+            assert_eq!(fs::read(&input)?, original);
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(mutation.as_ref().unwrap().is_ok());
+            assert_ne!(fs::read(&input)?, original);
+        }
+        assert!(result.is_err());
+        assert_eq!(fs::read(&output)?, b"previous complete output");
+        assert!(fs::read_dir(temp.path())?.all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("nsrp_xcz_")
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn xcz_raw_cnmt_validation_covers_mixed_and_unchanged_writers() -> Result<()> {
+        for mixed in [false, true] {
+            for staged in [false, true] {
+                let temp = tempfile::tempdir()?;
+                let original = vec![0x42; NCZ_HEADER_SIZE + 4096];
+                let input = make_package(temp.path(), &original, mixed)?;
+                let output = temp.path().join("output.xci");
+                let record = ExpectedNca {
+                    hash: Sha256::digest(&original).into(),
+                    size: original.len() as u64,
+                    title_id: None,
+                };
+                let mut expected = ExpectedNcas::from([("program.nca".into(), record.clone())]);
+                let cancel = AtomicBool::new(false);
+                let run = |expected: &ExpectedNcas| {
+                    if staged {
+                        transform_xci_staged(
+                            &input,
+                            &output,
+                            None,
+                            Some((expected, None)),
+                            &cancel,
+                            &mut |_| {},
+                            &mut |_| {},
+                        )
+                    } else {
+                        streaming::transform_xci_streamed(
+                            &input,
+                            &output,
+                            None,
+                            Some((expected, None)),
+                            &cancel,
+                            &mut |_| {},
+                            &mut |_| {},
+                        )
+                    }
+                };
+                run(&expected)?;
+                assert_eq!(read_member(&output, "Program.NCA")?, original);
+                if mixed {
+                    assert_eq!(read_member(&output, "packed.nca")?, original);
+                } else if !staged {
+                    assert_eq!(fs::read(&output)?, fs::read(&input)?);
+                }
+                let previous = fs::read(&output)?;
+                for invalid in [
+                    ExpectedNca {
+                        size: record.size + 1,
+                        ..record.clone()
+                    },
+                    ExpectedNca {
+                        hash: [0; 32],
+                        ..record.clone()
+                    },
+                ] {
+                    expected.insert("program.nca".into(), invalid);
+                    let error = run(&expected).expect_err("Invalid raw metadata must be rejected");
+                    assert!(crate::integrity::is_mismatch(&error));
+                    assert_eq!(fs::read(&output)?, previous);
+                }
+                expected.insert("program.nca".into(), record);
+                let mut corrupted = original.clone();
+                *corrupted.last_mut().unwrap() ^= 0x80;
+                make_package(temp.path(), &corrupted, mixed)?;
+                let error =
+                    run(&expected).expect_err("Known raw content must match its CNMT digest");
+                assert!(crate::integrity::is_mismatch(&error));
+                assert_eq!(fs::read(&output)?, previous);
+                expected.clear();
+                run(&expected)?;
+                assert_eq!(read_member(&output, "Program.NCA")?, corrupted);
+                assert!(fs::read_dir(temp.path())?.all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("nsrp_xcz_")
+                }));
+            }
+        }
+        Ok(())
+    }
+}

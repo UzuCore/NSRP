@@ -5,15 +5,16 @@ history/QA in the parent workspace is **not** part of the GitHub source.
 
 ## Main program
 
-`src/main.rs` wires the Slint GUI and job pipeline. It delegates to:
+`src/main.rs` wires the egui/eframe GUI and job pipeline. It delegates to:
 
-- `src/drop_support.rs`, `drop_runtime.rs`, `native_drop_win.rs`: file/folder
-  drop routing, native Windows messages and tab-epoch validation.
-- `src/gui_scale.rs`: Windows DPI/window boundary handling.
+- `src/egui_runtime.rs`, `src/egui_runtime/`: view rendering, UI contracts,
+  font selection, DPI handling and Windows integration.
+- `src/drop_support.rs`, `src/drop_runtime.rs`: file/folder drop routing
+  and tab-epoch validation, with OLE integration in `egui_runtime/win.rs`.
 - `src/recovery_ui.rs`: recovery journal rendering and guarded actions.
 - `src/updater.rs`: trusted release metadata, commit comparison, bounded ZIP
   extraction, SHA-256 manifest verification and staged installer handshake.
-- `src/update_ui.rs`: Help menu's update UX; no file writes on the Slint thread.
+- `src/update_ui.rs`: Help menu's update UX and background update work.
 
 ## Processing library
 
@@ -33,25 +34,54 @@ history/QA in the parent workspace is **not** part of the GitHub source.
   data discovery prefers the actual private key location over source assets.
   Changed runtime resources are written to a synced same-directory temporary
   file before atomic publication; an interrupted write cannot truncate a
-  previously installed helper.
+  previously installed resource.
 
-## Native-first routing and remaining compatibility boundary
+## Current native routing and compatibility boundary
 
-| Operation | Native path | Compatibility path retained |
+| Operation | Native path | Unsupported-input behavior |
 | --- | --- | --- |
-| CNMT inspection | Bounded NCA/NCZ region reader, declared PartitionFS data-layer bounds; rights-free NCA3 XTS two-layer SHA256 PartitionFS with full digest verification | LibHac for unsupported metadata storage |
-| Ordinary Program extraction | Selective RomFS/ExeFS reader in `native_fs.rs`; bounded standalone CompressionStorage with matching FS header digest; verified XTS PartitionFS reads | LibHac for unsupported sparse, indirect, crypto and metadata storage |
-| BKTR Program extraction | Native-first at every base size; ExeFS-only skips unrelated base RomFS; verified overlays and supported compressed storage; per-reader mapping and physical-cursor hints; exact leaf counts and contiguous relocation bounds | LibHac for unsupported variants, including unverified compressed-base composition; large-ROM performance equivalence pending |
-| Control metadata and RomFS | Native NCA region reader | LibHac for unsupported sections |
+| CNMT inspection | Bounded NCA/NCZ region reader, declared PartitionFS data-layer bounds and authenticated native metadata storage | Reject unverified storage; no external decoder fallback |
+| Ordinary Program extraction | Selective RomFS/ExeFS reader in `native_fs.rs`, authenticated native storage readers and bounded decompression | Preserve raw NCA or prior output when required storage cannot be verified |
+| BKTR Program extraction | Verified overlays and supported compressed storage; bounded physical mappings; self-contained updates or a validated base | Reject missing inherited data and unverified layouts |
+| Control metadata and RomFS | Native NCA region reader | Reject unsupported sections |
 | CNMT payload edits | Standard SHA256 PartitionFS in native_cnmt_edit.rs; select unique CNMT across standard sections, verify selected hierarchy and exact payload, preserve other sections byte-identically | No external edit fallback; unqualified layouts fail without publishing a modified archive |
-| Default XCI packaging | Native direct or virtual streaming; verified nonempty .bin/.dat auxiliary files including secure with an NCA, system .tik/.cert/.bin/.dat; empty logo, verified public `PackageID` and `InitialDataHash` overrides, physical leaf-sector and complete child-index hash readback; exact preflight | hacbuild for unverified presets and historical layouts, only in explicit legacy-xci-builder profiles |
+| Default XCI packaging | Native direct or virtual streaming with bounded HFS0 indexes, verified preset inputs and readback checks | Reject unqualified presets; `legacy-xci-builder` only enables historical Windows INI syntax for the native writer |
 
-Stage 350 retires hactool from all build profiles and runtime launches.
-The default embeds LibHac only; the all-features compatibility build retains
-hacbuild for unqualified layouts. The native-only profile refuses all helper
-launches. These are dependency profiles, not an assertion of complete
-native NCA support. Requested Program trees must contain verified regular
-files before publication; partial failures are not successful extraction.
+All current profiles embed and launch zero external ROM processing tools.
+The historical NCA feature names are inert compatibility aliases. Ignored
+local reference tests may use an independently verified oracle, but it is
+not a runtime dependency or a release input. Requested Program trees must
+contain verified regular files before publication; partial failures are not
+successful extraction. This is not a claim of universal native NCA support.
+
+## Batch outputs and verified restoration
+
+Conversion and merge plan their final destination against every original
+source before staging or publication. GUI conversion/compression/restore
+batches also reject duplicate output destinations before processing begins,
+including when a destination would replace a different input in the batch.
+File identity checks include hard links. This preflight does not reserve a
+destination against unrelated concurrent processes.
+
+When CNMT expectations are available, NSZ and both XCZ writers validate raw
+members as well as reconstructed NCZ members. A failed size or digest check
+does not replace a prior output. Historical header verification remains a
+full-body digest comparison; it does not silently accept altered payloads.
+Members without an independently known expectation retain their existing
+copy behavior.
+
+The decompression tab's manual worker preference is scoped to its operation
+thread. Auto retains the existing scheduling policy, and both choices remain
+subject to the decoder's memory budget. Failed update preparation owns and
+removes its partial download directory; verified updates and recovery data
+from other attempts are retained.
+
+## Historical validation notes
+
+The stage notes below describe behavior and evidence at earlier revisions.
+References to removed helper fallbacks or earlier feature defaults are
+historical; the current routing above and native-only checkpoint below
+describe the active source.
 
 The PFS0 index validates the full table size against its bounded container
 before allocating entry and string tables. Sparse QA files exercise 64-bit

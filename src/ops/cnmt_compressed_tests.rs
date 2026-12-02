@@ -2065,6 +2065,14 @@ fn stage343_real_native_small_package_workflows() -> Result<()> {
     println!(
         "STAGE343_WORKFLOW_MATRIX nsp={converted_nsp} xci={converted_xci} splits={splits} program_ok={program_checked} program_failed={program_failed} failures={failures}"
     );
+    ensure!(
+        converted_nsp > 0 && converted_xci > 0 && splits > 0,
+        "Real workflow matrix did not exercise every required operation"
+    );
+    ensure!(
+        failures == 0 && program_failed == 0,
+        "Real workflow matrix reported failed operations"
+    );
     Ok(())
 }
 

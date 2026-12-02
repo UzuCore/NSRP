@@ -1,6 +1,7 @@
 #![allow(clippy::too_many_arguments)]
 
 mod atomic_file;
+pub use atomic_file::ensure_distinct_output;
 pub mod config;
 pub mod crypto;
 mod disk_space;

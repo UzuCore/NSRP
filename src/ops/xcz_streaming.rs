@@ -10,14 +10,16 @@ use crate::{
         ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz_unhashed},
     },
     keys::KeySet,
-    ops::ncz_integrity::{ExpectedNcas, NczVerification, verify_decoded_ncz},
+    ops::ncz_integrity::{
+        ExpectedNcas, NczVerification, copy_raw_member_verified, verify_decoded_ncz,
+    },
 };
 use anyhow::{Context, Result, bail};
 use byteorder::{LittleEndian, WriteBytesExt};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -155,7 +157,9 @@ pub(super) fn transform_xci_streamed(
             }
         }
     }
-    if !planned_changes {
+    // Known raw digests still require the verified member path. Its
+    // no-transform finish below restores the original container bytes.
+    if !planned_changes && verification.is_none_or(|(expected, _)| expected.is_empty()) {
         crate::disk_space::ensure_disk_space(output_parent, input_size)?;
         let out = temporary.as_file_mut();
         source.seek(SeekFrom::Start(0))?;
@@ -402,6 +406,33 @@ pub(super) fn transform_xci_streamed(
                             }
                             stats.ncz_count += 1;
                             log(format!("NCZ 해제: {}", entry.name));
+                        } else if compress.is_none()
+                            && let Some((expected, keys)) = verification
+                            && let Some(record) =
+                                expected.get(&names[entry_index].to_ascii_lowercase())
+                        {
+                            // Reuse the shared verifier without adding a
+                            // second payload buffer to the direct writer.
+                            let mut direct = BufWriter::with_capacity(0, &mut *out);
+                            let result = copy_raw_member_verified(
+                                &mut source,
+                                file_abs,
+                                entry.size,
+                                &mut direct,
+                                Some(record),
+                                keys,
+                                &mut scratch,
+                                cancel,
+                            )?;
+                            direct.flush()?;
+                            if let Some(result) = result
+                                && result != NczVerification::Exact
+                            {
+                                log(format!(
+                                    "Verified historical NCA: {} ({result:?})",
+                                    entry.name
+                                ));
+                            }
                         } else {
                             copy_region(
                                 &mut source,

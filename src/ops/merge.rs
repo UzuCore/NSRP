@@ -1,9 +1,9 @@
 use crate::{
-    atomic_file::publish_generated_file,
+    atomic_file::{ensure_distinct_output, publish_generated_file},
     formats::{
         nca::validate_legacy_ticketless_nca_region_for_hash,
         ncz_stream::{decompress_ncz_region_to_nca, reconstructed_nca_size},
-        pfs0::build_from_paths,
+        pfs0::{Pfs0Source, build_from_sources},
     },
     keys::KeySet,
     ops::{
@@ -308,6 +308,16 @@ pub fn merge_packages(
             Some(tag) => sanitize_filename(&format!("[Merged] {game_title} {tag}")),
             None => sanitize_filename(&format!("[Merged] {game_title}")),
         };
+        let final_path = group_output_dir.join(format!(
+            "{base_name}.{}",
+            options
+                .output_format
+                .output_extension(options.compress_after)
+        ));
+        // A prior merged package can itself be an input, and an existing
+        // output may be a hard link to any source in this batch. The staged
+        // writers cannot detect that relationship after materialization.
+        ensure_distinct_output(inputs.iter().map(PathBuf::as_path), &final_path)?;
 
         if options.output_format == MergeFormat::Xci {
             let preset = game_info_preset_data(resource_dir)?;
@@ -320,11 +330,11 @@ pub fn merge_packages(
                     "XCI 병합: 원본 패키지 영역 직접 스트리밍 (콘텐츠 NCA 임시 추출 0개, 제목용 Control NCA 임시 {}, NCZ→XCI 직접 {ncz_count}개)",
                     if title_control_staged { 1 } else { 0 }
                 ));
-                let final_path = if options.compress_after {
-                    let path = group_output_dir.join(format!("{base_name}.xcz"));
+                ensure_distinct_output(inputs.iter().map(PathBuf::as_path), &final_path)?;
+                if options.compress_after {
                     compress_xci_verified(
                         &xci,
-                        &path,
+                        &final_path,
                         keys,
                         &XczOptions {
                             level: options.compression.level,
@@ -335,12 +345,9 @@ pub fn merge_packages(
                         cancel,
                         log,
                     )?;
-                    path
                 } else {
-                    let path = group_output_dir.join(format!("{base_name}.xci"));
-                    publish_verified_xci(&xci, &path, cancel)?;
-                    path
-                };
+                    publish_verified_xci(&xci, &final_path, cancel)?;
+                }
                 outputs.push(final_path);
                 progress(0.20 + 0.80 * (group_index + 1) as f32 / group_count as f32);
                 continue;
@@ -412,7 +419,13 @@ pub fn merge_packages(
         let intermediate = match options.output_format {
             MergeFormat::Nsp => {
                 let intermediate_nsp = group_dir.join(format!("{base_name}.nsp"));
-                build_from_paths(&files, &intermediate_nsp)?;
+                let members = files
+                    .iter()
+                    .map(|(name, path)| (name.clone(), Pfs0Source::File(path.clone())))
+                    .collect::<Vec<_>>();
+                // Preserve cancellation during the final, potentially multi-GiB
+                // package copy instead of constructing an uncancellable writer.
+                build_from_sources(&members, &intermediate_nsp, cancel)?;
                 log(format!(
                     "병합 NSP 구성 완료: {base_id} ({}개 엔트리)",
                     files.len()
@@ -437,26 +450,24 @@ pub fn merge_packages(
                 xci
             }
         };
-        let final_path = if options.compress_after {
+        ensure_distinct_output(inputs.iter().map(PathBuf::as_path), &final_path)?;
+        if options.compress_after {
             match options.output_format {
                 MergeFormat::Nsp => {
-                    let path = group_output_dir.join(format!("{base_name}.nsz"));
                     compress_nsp(
                         &intermediate,
-                        &path,
+                        &final_path,
                         keys,
                         &options.compression,
                         cancel,
                         &mut |_| {},
                         log,
                     )?;
-                    path
                 }
                 MergeFormat::Xci => {
-                    let path = group_output_dir.join(format!("{base_name}.xcz"));
                     compress_xci_verified(
                         &intermediate,
-                        &path,
+                        &final_path,
                         keys,
                         &XczOptions {
                             level: options.compression.level,
@@ -467,22 +478,15 @@ pub fn merge_packages(
                         cancel,
                         log,
                     )?;
-                    path
                 }
             }
         } else {
-            let ext = match options.output_format {
-                MergeFormat::Nsp => "nsp",
-                MergeFormat::Xci => "xci",
-            };
-            let path = group_output_dir.join(format!("{base_name}.{ext}"));
             if matches!(options.output_format, MergeFormat::Xci) {
-                publish_verified_xci(&intermediate, &path, cancel)?;
+                publish_verified_xci(&intermediate, &final_path, cancel)?;
             } else {
-                publish_generated_file(&intermediate, &path, cancel)?;
+                publish_generated_file(&intermediate, &final_path, cancel)?;
             }
-            path
-        };
+        }
         outputs.push(final_path);
         progress(0.20 + 0.80 * (group_index + 1) as f32 / group_count as f32);
     }
@@ -1341,7 +1345,7 @@ fn meta_order(value: ContentMetaType) -> u8 {
 mod tests {
     use super::*;
     use crate::formats::hfs0;
-    use crate::formats::pfs0::Pfs0Index;
+    use crate::formats::pfs0::{Pfs0Index, build_from_paths};
     use crate::ops::cnmt::CnmtContent;
     use crate::ops::cnmt::compressed_tests::fixture as encrypted_cnmt_fixture;
     use std::collections::HashMap;
@@ -1822,6 +1826,101 @@ mod tests {
         assert_eq!(partition_for_meta(ContentMetaType::Update), "secure");
         assert_eq!(partition_for_meta(ContentMetaType::Dlc), "secure");
         assert_eq!(partition_for_meta(ContentMetaType::Other(0x90)), "secure");
+    }
+
+    #[test]
+    fn merge_rejects_original_and_cross_input_output_aliases() -> Result<()> {
+        use crate::crypto::nca_ctr_xcrypt_range;
+        use crate::formats::{ncz::NCZ_HEADER_SIZE, pfs0::Pfs0Index};
+        use std::io::Cursor;
+
+        let temp = tempfile::tempdir()?;
+        let fixture = encrypted_cnmt_fixture(temp.path(), false)?;
+        let base = temp.path().join("[Merged] Game [B+U131072].nsp");
+        fs::copy(&fixture.nsp, &base)?;
+
+        // Derive a valid synthetic update CNMT from the encrypted base
+        // fixture so the real multi-source merge reaches destination planning.
+        let mut update_meta = fixture.nca.clone();
+        let mut counter = [0u8; 16];
+        counter[..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
+        let section = &mut update_meta[NCZ_HEADER_SIZE..];
+        nca_ctr_xcrypt_range(section, &[0x42; 16], &counter, NCZ_HEADER_SIZE as u64)?;
+        let index = Pfs0Index::parse_reader(&mut Cursor::new(&*section), 0, section.len() as u64)?;
+        let cnmt = index
+            .entry("metadata.cnmt")
+            .context("Missing synthetic CNMT")?;
+        let at = (index.data_start + cnmt.offset) as usize;
+        section[at..at + 8].copy_from_slice(&0x0100_1234_5678_0800u64.to_le_bytes());
+        section[at + 8..at + 12].copy_from_slice(&131_072u32.to_le_bytes());
+        section[at + 0x0c] = 0x81;
+        nca_ctr_xcrypt_range(section, &[0x42; 16], &counter, NCZ_HEADER_SIZE as u64)?;
+        let meta_path = temp.path().join("update.cnmt.nca");
+        fs::write(&meta_path, update_meta)?;
+        let update = temp.path().join("update.nsp");
+        let members = std::iter::once(("update.cnmt.nca".to_owned(), meta_path))
+            .chain(fixture.content_paths.iter().cloned())
+            .collect::<Vec<_>>();
+        build_from_paths(&members, &update)?;
+        let prod_keys = temp.path().join("synthetic.keys");
+        fs::write(
+            &prod_keys,
+            fixture
+                .keys
+                .prod
+                .iter()
+                .map(|(name, bytes)| format!("{name} = {}", hex::encode(bytes)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        let original_base = fs::read(&base)?;
+        let original_update = fs::read(&update)?;
+        let inputs = [base.clone(), update.clone()];
+        let mut keys = fixture.keys.clone();
+        for (output_format, compress_after) in [
+            (MergeFormat::Nsp, false),
+            (MergeFormat::Nsp, true),
+            (MergeFormat::Xci, false),
+            (MergeFormat::Xci, true),
+        ] {
+            let destination = temp.path().join(format!(
+                "[Merged] Game [B+U131072].{}",
+                output_format.output_extension(compress_after)
+            ));
+            if destination != base {
+                fs::hard_link(&update, &destination)?;
+            }
+            let error = merge_packages(
+                &inputs,
+                temp.path(),
+                true,
+                temp.path(),
+                &temp.path().join("no-tools"),
+                &prod_keys,
+                &mut keys,
+                &MergeOptions {
+                    output_format,
+                    compress_after,
+                    use_game_title: false,
+                    decompression_threads: 1,
+                    compression: CompressOptions::default(),
+                },
+                &AtomicBool::new(false),
+                &mut |_| {},
+                &mut |_| {},
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("overwrite an input file"),
+                "{error:#}"
+            );
+            assert_eq!(fs::read(&base)?, original_base);
+            assert_eq!(fs::read(&update)?, original_update);
+            if destination != base {
+                assert_eq!(fs::read(destination)?, original_update);
+            }
+        }
+        Ok(())
     }
 
     #[test]

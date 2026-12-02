@@ -10,7 +10,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const API_URL: &str = "https://api.github.com/repos/UzuCore/NSRP/releases/latest";
@@ -318,6 +318,23 @@ fn extract_verified_zip(archive: &Path, output: &Path, expected_commit: &str) ->
     verify_manifest(output, expected_commit)
 }
 
+fn prepare_update_task(
+    workspace_root: &Path,
+    prepare: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    let updates = workspace_root.join("updates");
+    fs::create_dir_all(&updates)?;
+    // Failed downloads and rejected ZIPs can otherwise leave hundreds of
+    // MiB behind on every retry. Own only this attempt, and retain it only
+    // after the complete package has passed verification.
+    let task = tempfile::Builder::new()
+        .prefix(&format!("nsrp_update_{}_", std::process::id()))
+        .tempdir_in(&updates)
+        .context("업데이트 작업 폴더 생성 실패")?;
+    prepare(task.path())?;
+    Ok(task.keep())
+}
+
 pub fn download_and_prepare(info: &UpdateInfo, workspace_root: &Path) -> Result<PathBuf> {
     ensure!(
         valid_commit(&info.commit),
@@ -332,38 +349,33 @@ pub fn download_and_prepare(info: &UpdateInfo, workspace_root: &Path) -> Result<
         trusted_release_url(&info.url, tag),
         "허용되지 않은 다운로드 주소"
     );
-    let micros = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros();
-    let updates = workspace_root.join("updates");
-    fs::create_dir_all(&updates)?;
-    let task = updates.join(format!("nsrp_update_{}_{}", std::process::id(), micros));
-    fs::create_dir(&task).context("업데이트 작업 폴더 생성 실패")?;
-    let archive = task.join("update.zip");
-    let response = hidden_curl(&[
-        "--location",
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-        "120",
-        "--max-filesize",
-        "314572800",
-        "--header",
-        "User-Agent: NSRP",
-        "--output",
-        archive
-            .to_str()
-            .context("업데이트 ZIP 파일 경로 인코딩 오류")?,
-        &info.url,
-    ])?;
-    ensure!(response.status.success(), "GitHub 업데이트 다운로드 실패");
-    extract_verified_zip(&archive, &task.join("package"), &info.commit)?;
-    Ok(task)
+    prepare_update_task(workspace_root, |task| {
+        let archive = task.join("update.zip");
+        hidden_curl(&[
+            "--location",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "120",
+            "--max-filesize",
+            "314572800",
+            "--header",
+            "User-Agent: NSRP",
+            "--output",
+            archive
+                .to_str()
+                .context("업데이트 ZIP 파일 경로 인코딩 오류")?,
+            &info.url,
+        ])?;
+        extract_verified_zip(&archive, &task.join("package"), &info.commit)
+    })
 }
 
 #[cfg(windows)]
@@ -536,6 +548,29 @@ mod tests {
     }
 
     #[test]
+    fn failed_update_attempt_removes_only_its_own_partial_download() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let previous = workspace.path().join("updates/nsrp_update_prior");
+        fs::create_dir_all(&previous)?;
+        fs::write(
+            previous.join("recovery.txt"),
+            b"keep existing recovery data",
+        )?;
+        let error = prepare_update_task(workspace.path(), |task| {
+            fs::write(task.join("update.zip"), b"incomplete download")?;
+            bail!("injected download failure")
+        })
+        .expect_err("failed downloads must not be retained");
+        assert!(error.to_string().contains("injected download failure"));
+        assert_eq!(fs::read_dir(workspace.path().join("updates"))?.count(), 1);
+        assert_eq!(
+            fs::read(previous.join("recovery.txt"))?,
+            b"keep existing recovery data"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn staged_zip_sha_and_archive_allowlist_are_enforced() -> Result<()> {
         let test = tempfile::tempdir()?;
         let commit = "a".repeat(40);
@@ -569,6 +604,26 @@ mod tests {
 
         let corrupted = make_zip("tampered.zip", b"modified executable bytes", None)?;
         assert!(extract_verified_zip(&corrupted, &test.path().join("bad_sha"), &commit).is_err());
+        let workspace = test.path().join("workspace");
+        assert!(
+            prepare_update_task(&workspace, |task| {
+                fs::copy(&corrupted, task.join("update.zip"))?;
+                extract_verified_zip(&task.join("update.zip"), &task.join("package"), &commit)
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(workspace.join("updates"))?.count(), 0);
+        let retained = prepare_update_task(&workspace, |task| {
+            extract_verified_zip(&good, &task.join("package"), &commit)
+        })?;
+        assert_eq!(fs::read(retained.join("package/nsrp.exe"))?, exe_data);
+        assert_eq!(retained.parent(), Some(workspace.join("updates").as_path()));
+        assert!(
+            retained
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("nsrp_update_"))
+        );
         let sneaky = make_zip("with_keys.zip", exe_data, Some("prod.keys"))?;
         assert!(extract_verified_zip(&sneaky, &test.path().join("bad_file"), &commit).is_err());
         let traversal = make_zip("traversal.zip", exe_data, Some("../nsrp.exe"))?;

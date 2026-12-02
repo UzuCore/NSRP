@@ -9,8 +9,8 @@ use crate::{
         cnmt::{discover_game_metadata, extract_and_parse_cnmts},
         container::list_entries,
         ncz_integrity::{
-            ExpectedNcas, NczPreflightCache, NczVerification, discover_expected_ncas,
-            prepare_verified_ncz_region, verify_decoded_ncz,
+            ExpectedNcas, NczPreflightCache, NczVerification, copy_raw_member_verified,
+            discover_expected_ncas, prepare_verified_ncz_region, verify_decoded_ncz,
         },
     },
 };
@@ -439,6 +439,12 @@ pub(crate) fn decompress_nsz_verified(
             planned.push(prepared.size());
             preflight.retain(i, prepared);
         } else {
+            if let Some(record) = expected.get(&name.to_ascii_lowercase()) {
+                crate::integrity::require_match(
+                    record.size == entry.size && record.hash != [0; 32],
+                    "Raw content size or digest differs from CNMT",
+                )?;
+            }
             planned.push(entry.size);
             largest_raw = largest_raw.max(entry.size);
         }
@@ -499,6 +505,27 @@ pub(crate) fn decompress_nsz_verified(
                 }
             }
             log(format!("NCZ 해제: {}", entry.name));
+        } else if let Some(record) = expected.get(&names[i].to_ascii_lowercase()) {
+            // A package can mix compressed and unchanged NCAs. Known
+            // CNMT digests must protect both before atomic publication.
+            let verification = copy_raw_member_verified(
+                &mut source,
+                abs,
+                entry.size,
+                out,
+                Some(record),
+                keys,
+                &mut scratch,
+                cancel,
+            )?;
+            if let Some(result) = verification
+                && result != NczVerification::Exact
+            {
+                log(format!(
+                    "Verified historical NCA: {} ({result:?})",
+                    entry.name
+                ));
+            }
         } else {
             copy_plain_region(&mut source, abs, entry.size, out, &mut scratch, cancel)?;
         }
@@ -1266,6 +1293,149 @@ mod tests {
         assert_eq!(fs::read(&output)?, b"old complete output");
         assert!(fs::read_dir(tmp.path())?.all(|e| {
             !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("nsrp_pfs0_")
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_nsz_raw_cnmt_validation_preserves_previous_package() -> Result<()> {
+        use crate::formats::ncz::{ENC_NONE, NCZ_HEADER_SIZE, NczSection, build_streaming};
+        use crate::ops::ncz_integrity::ExpectedNca;
+        use sha2::{Digest, Sha256};
+
+        let temp = tempfile::tempdir()?;
+        let raw = temp.path().join("program.nca");
+        let original = synthetic_nca(&raw, &synthetic_keys())?;
+        let packed = temp.path().join("packed.ncz");
+        fs::write(
+            &packed,
+            build_streaming(
+                &original[..NCZ_HEADER_SIZE],
+                &original[NCZ_HEADER_SIZE..],
+                &[NczSection {
+                    offset: NCZ_HEADER_SIZE as u64,
+                    size: (original.len() - NCZ_HEADER_SIZE) as u64,
+                    crypto_type: ENC_NONE,
+                    crypto_key: [0; 16],
+                    crypto_counter: [0; 16],
+                }],
+                3,
+            )?,
+        )?;
+        let note = temp.path().join("note.xml");
+        fs::write(&note, b"unchanged auxiliary")?;
+        let source = temp.path().join("source.nsz");
+        build_from_paths(
+            &[
+                ("packed.ncz".into(), packed),
+                ("Program.NCA".into(), raw),
+                ("note.xml".into(), note),
+            ],
+            &source,
+        )?;
+        let record = ExpectedNca {
+            hash: Sha256::digest(&original).into(),
+            size: original.len() as u64,
+            title_id: None,
+        };
+        let mut expected = ExpectedNcas::from([
+            ("packed.nca".into(), record.clone()),
+            ("program.nca".into(), record.clone()),
+        ]);
+        let output = temp.path().join("output.nsp");
+        let cancel = AtomicBool::new(false);
+        decompress_nsz_verified(
+            &source,
+            &output,
+            &expected,
+            None,
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )?;
+        let index = Pfs0Index::parse(&output)?;
+        for name in ["packed.nca", "Program.NCA"] {
+            assert_eq!(
+                index.read_entry(&output, index.entry(name).unwrap())?,
+                original
+            );
+        }
+        let previous = fs::read(&output)?;
+        for invalid in [
+            ExpectedNca {
+                size: record.size + 1,
+                ..record.clone()
+            },
+            ExpectedNca {
+                hash: [0; 32],
+                ..record.clone()
+            },
+        ] {
+            expected.insert("program.nca".into(), invalid);
+            let mut callbacks = 0;
+            let error = decompress_nsz_verified(
+                &source,
+                &output,
+                &expected,
+                None,
+                &cancel,
+                &mut |_| callbacks += 1,
+                &mut |_| {},
+            )
+            .expect_err("Raw metadata mismatch must fail preflight");
+            assert!(crate::integrity::is_mismatch(&error));
+            assert_eq!(callbacks, 0);
+            assert_eq!(fs::read(&output)?, previous);
+        }
+        expected.insert("program.nca".into(), record);
+        let source_index = Pfs0Index::parse(&source)?;
+        let entry = source_index.entry("Program.NCA").unwrap();
+        let mut corrupted = original.clone();
+        *corrupted.last_mut().unwrap() ^= 0x80;
+        {
+            let mut file = fs::OpenOptions::new().write(true).open(&source)?;
+            file.seek(SeekFrom::Start(source_index.data_start + entry.offset))?;
+            file.write_all(&corrupted)?;
+        }
+        let error = decompress_nsz_verified(
+            &source,
+            &output,
+            &expected,
+            None,
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )
+        .expect_err("Known raw digest must reject same-length corruption");
+        assert!(crate::integrity::is_mismatch(&error));
+        assert_eq!(fs::read(&output)?, previous);
+
+        // Unknown content retains the standard byte-preserving copy path.
+        expected.remove("program.nca");
+        decompress_nsz_verified(
+            &source,
+            &output,
+            &expected,
+            None,
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )?;
+        let index = Pfs0Index::parse(&output)?;
+        assert_eq!(
+            index.read_entry(&output, index.entry("Program.NCA").unwrap())?,
+            corrupted
+        );
+        assert_eq!(
+            index.read_entry(&output, index.entry("note.xml").unwrap())?,
+            b"unchanged auxiliary"
+        );
+        assert!(fs::read_dir(temp.path())?.all(|entry| {
+            !entry
+                .unwrap()
                 .file_name()
                 .to_string_lossy()
                 .starts_with("nsrp_pfs0_")

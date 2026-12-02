@@ -76,13 +76,13 @@ Build output:
     dist\nsrp-win64.zip
     dist\SHA256SUMS.txt
 
-All compiler resources are inside this repository (`bin`, `assets`, `ui`).
-The SHA verifier checks exact binary blobs before compiling:
+All compiler resources are inside this repository (`bin`, `assets`, `src`).
+The SHA verifier checks the four listed resource inputs before compiling:
 
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\verify_embedded_inputs.ps1
 
-The third-party gate verifies the exact pinned Slint 1.17.1 royalty-free
-license text and genuine top-menu Help > About `AboutSlint` UI wiring:
+The third-party gate verifies notices for the pinned egui/eframe runtime
+dependency tree and rejects retired Slint dependencies:
 
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\check-third-party-attribution.ps1
 
@@ -95,20 +95,21 @@ archives or local root files are copied into the ZIP.**
 
 ```bat
 cargo fmt --all --check
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-features --all-targets -- -D warnings
 cargo test --locked --lib
-cargo test --locked --bin nsrp
-cargo test --locked --bin nsrp stage60_drop_output_state_and_tab_epoch_are_preserved -- --ignored --test-threads=1
-cargo test --locked --bin nsrp stage63_help_about_opens_slint_attribution_dialog -- --ignored --test-threads=1
+cargo test --locked --no-default-features --lib
+cargo test --locked --all-features --lib
+cargo test --locked --bin nsrp -- --test-threads=1
+cargo test --locked --features legacy-hactoolnet --bin nsrp -- --test-threads=1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\verify-package.ps1 -PackageZip dist\nsrp-win64.zip -StagingDir build\package
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\check-third-party-attribution.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\test-auto-update.ps1 -RunDelayedFailure
 ```
 
-Slint/Winit's GUI event loop cannot be recreated multiple times in the
-same test process; the explicitly ignored Stage60 GUI test must be run in
-its own fresh test process. This does **not** mean the test is skipped in
-GitHub Actions: the workflow runs it separately.
+Windows GUI and OLE integration tests run serially to protect process-wide
+GUI state. The workflow runs the current egui binary suites directly.
+Ignored local reference and real-package tests require their documented
+fixtures; a passing default suite does not imply that those tests ran.
 
 ## Local workstation Release mirroring
 

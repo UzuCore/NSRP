@@ -1,5 +1,5 @@
 use crate::{
-    atomic_file::publish_generated_file,
+    atomic_file::{ensure_distinct_output, publish_generated_file},
     formats::{ncz_stream::restore_prepared_ncz_region, pfs0::build_from_sized_streams},
     keys::KeySet,
     ops::{
@@ -93,6 +93,19 @@ pub fn convert(
 
     let already_target = matches!(options.target, TargetFormat::Nsp) && ext == "nsp"
         || matches!(options.target, TargetFormat::Xci) && ext == "xci";
+    let final_extension = match (options.target, options.compress_after) {
+        (TargetFormat::Nsp, false) => "nsp",
+        (TargetFormat::Nsp, true) => "nsz",
+        (TargetFormat::Xci, false) => "xci",
+        (TargetFormat::Xci, true) => "xcz",
+    };
+    let final_path = output_dir.join(format!("{stem}.{final_extension}"));
+    // Recompression reads from an intermediate package, so its lower-level
+    // source guard cannot protect the original NSZ/XCZ. Check the actual
+    // destination before any transform while preserving the raw no-op case.
+    if !already_target || options.compress_after {
+        ensure_distinct_output([input], &final_path)?;
+    }
     if already_target {
         if !options.compress_after {
             log(format!(
@@ -108,14 +121,6 @@ pub fn convert(
         // The input is already the right container. Compress it directly
         // instead of copying an entire multi-gigabyte NSP/XCI to a temporary
         // file and immediately reading it back.
-        let final_path = output_dir.join(format!(
-            "{stem}.{}",
-            if options.target == TargetFormat::Nsp {
-                "nsz"
-            } else {
-                "xcz"
-            }
-        ));
         match options.target {
             TargetFormat::Nsp => {
                 compress_nsp(
@@ -268,10 +273,10 @@ pub fn convert(
         }
     }
 
+    ensure_distinct_output([input], &final_path)?;
     if options.compress_after {
         match options.target {
             TargetFormat::Nsp => {
-                let final_path = output_dir.join(format!("{stem}.nsz"));
                 compress_nsp(
                     &intermediate,
                     &final_path,
@@ -284,7 +289,6 @@ pub fn convert(
                 Ok(final_path)
             }
             TargetFormat::Xci => {
-                let final_path = output_dir.join(format!("{stem}.xcz"));
                 let xcz_options = XczOptions {
                     level: options.compression.level,
                     threads: options.compression.threads,
@@ -304,7 +308,6 @@ pub fn convert(
             }
         }
     } else {
-        let final_path = output_dir.join(intermediate.file_name().unwrap());
         if matches!(options.target, TargetFormat::Xci) {
             if ext == "xcz" {
                 publish_decoded_xci(&intermediate, &final_path, cancel)?;
@@ -779,6 +782,68 @@ mod tests {
             Hfs0Index::parse_at(&mut file, root.data_start + secure.offset, file_size)?;
         let payload_preserved = secure_index.entry("payload.bin").is_some();
         assert!(payload_preserved);
+        Ok(())
+    }
+
+    #[test]
+    fn conversion_rejects_original_output_aliases_before_staging() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let mut keys = KeySet::default();
+        for (target, extension) in [(TargetFormat::Nsp, "nsz"), (TargetFormat::Xci, "xcz")] {
+            let input = temp.path().join(format!("original.{extension}"));
+            fs::write(&input, b"original compressed source must survive")?;
+            let error = convert(
+                &input,
+                temp.path(),
+                temp.path(),
+                &temp.path().join("unused.keys"),
+                &mut keys,
+                &ConvertOptions {
+                    target,
+                    compress_after: true,
+                    compression: CompressOptions::default(),
+                },
+                &cancel,
+                &mut |_| panic!("alias preflight must precede transforms"),
+                &mut |_| {},
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("overwrite an input file"));
+            assert_eq!(
+                fs::read(&input)?,
+                b"original compressed source must survive"
+            );
+        }
+
+        // A differently named destination can still refer to the same file.
+        // Reject both raw and compressed conversion targets before decoding.
+        let input = temp.path().join("linked.nsz");
+        fs::write(&input, b"hard-linked original")?;
+        for (compress_after, extension) in [(false, "xci"), (true, "xcz")] {
+            let alias = temp.path().join(format!("linked.{extension}"));
+            fs::hard_link(&input, &alias)?;
+            let error = convert(
+                &input,
+                temp.path(),
+                temp.path(),
+                &temp.path().join("unused.keys"),
+                &mut keys,
+                &ConvertOptions {
+                    target: TargetFormat::Xci,
+                    compress_after,
+                    compression: CompressOptions::default(),
+                },
+                &cancel,
+                &mut |_| panic!("alias preflight must precede transforms"),
+                &mut |_| {},
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("overwrite an input file"));
+            assert_eq!(fs::read(&input)?, b"hard-linked original");
+            assert_eq!(fs::read(&alias)?, b"hard-linked original");
+        }
+        assert_eq!(fs::read_dir(temp.path())?.count(), 5);
         Ok(())
     }
 

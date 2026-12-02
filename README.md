@@ -1,6 +1,6 @@
 # NSRP — Nintendo Switch 패키지 처리 도구
 
-**NSRP**는 사용자가 제공한 Nintendo Switch 게임 패키지·컨테이너 파일을 검사하고 처리하는 **Windows GUI 프로그램**입니다. Rust 처리 엔진과 egui/eframe 기반의 화면을 사용하며, 자체 스트리밍 파서·생성기와 필요한 일부 호환성 도구로 작업을 수행합니다.
+**NSRP**는 사용자가 제공한 Nintendo Switch 게임 패키지·컨테이너 파일을 검사하고 처리하는 **Windows GUI 프로그램**입니다. Rust 처리 엔진과 egui/eframe 기반의 화면을 사용하며, 자체 스트리밍 파서·생성기로 ROM을 처리합니다. 외부 ROM 처리 실행파일은 필요하지 않습니다.
 
 > **주의:** 저장소와 배포 파일에는 게임 이미지, 콘솔 키(`prod.keys`, `title.keys`), 티켓, 사용자 데이터베이스가 포함되지 않습니다. 사용 권한이 있는 콘텐츠만 처리해야 합니다.
 
@@ -39,7 +39,7 @@ NSRP/
 │   ├── updater.rs                       # GitHub 자산 및 SHA-256 검증
 │   ├── update_ui.rs                      # 업데이트 UI
 │   └── workspace.rs                      # 사용자별 작업 공간
-├── bin/                                # 체크섬을 검증하는 호환성 도구
+├── bin/                                # 검증된 프리셋과 역사적 라이선스 고지
 ├── assets/                             # 프로그램 아이콘
 ├── licenses/                           # 외부 구성 요소 라이선스
 ├── scripts/                            # 빌드·패키징·검증·롤백 테스트
@@ -71,7 +71,7 @@ NSZ 및 XCZ의 복원은 NCZ 메타데이터에서 전체 출력 길이를 계�
 build.bat
 ```
 
-스크립트는 내장 입력 6개의 SHA-256을 검증하고, 고정된 의존성으로 Release를 빌드한 뒤 허용된 파일만 `dist/nsrp-win64.zip`으로 패키징합니다.
+스크립트는 체크섬 목록의 입력 4개의 SHA-256을 검증하고, 고정된 의존성으로 Release를 빌드한 뒤 허용된 파일만 `dist/nsrp-win64.zip`으로 패키징합니다.
 
 개별 검수 명령:
 

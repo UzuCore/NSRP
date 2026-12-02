@@ -380,6 +380,33 @@ fn shared_decode_pool(workers: usize) -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
+thread_local! {
+    static DECODE_WORKER_PREFERENCE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Apply a manual decoder preference to nested work on the operation thread.
+/// `None` keeps the existing automatic/environment policy. A manual value
+/// takes precedence over the environment, while the decoder's memory budget
+/// still bounds the actual worker count. No process-wide setting is changed.
+pub fn with_decode_worker_preference<T>(
+    workers: Option<usize>,
+    operation: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DECODE_WORKER_PREFERENCE.set(self.0);
+        }
+    }
+    let _restore = Restore(DECODE_WORKER_PREFERENCE.replace(workers.map(|n| n.clamp(1, 8))));
+    operation()
+}
+
+fn selected_decode_workers(automatic: usize, environment: Option<usize>) -> (usize, bool) {
+    let explicit = DECODE_WORKER_PREFERENCE.get().or(environment);
+    (explicit.unwrap_or(automatic), explicit.is_some())
+}
+
 pub(crate) fn restore_prepared_ncz_region<R, W, F>(
     reader: &mut R,
     prepared: PreparedNczRegion,
@@ -400,12 +427,13 @@ where
         prepared.header.block.as_ref().map_or((1, false), |block| {
             automatic_decode_policy(block, num_cpus::get())
         });
-    let requested_workers = explicit_workers.unwrap_or(auto_workers);
+    let (requested_workers, manual_workers) =
+        selected_decode_workers(auto_workers, explicit_workers);
     // A manual worker preference preserves the former pipeline default.
     // Both manual and automatic choices remain bounded by memory below.
     let enable_pipeline = std::env::var("NSRP_NCZ_DECODE_PIPELINE")
         .map(|value| value != "0")
-        .unwrap_or(explicit_workers.is_some() || auto_pipeline);
+        .unwrap_or(manual_workers || auto_pipeline);
     restore_prepared_ncz_region_with_policy(
         reader,
         prepared,
@@ -3610,5 +3638,58 @@ mod stage14_tests {
             "cancelled NCZ encoder completed as success"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod decode_worker_preference_tests {
+    use super::*;
+
+    #[test]
+    fn manual_decode_preference_overrides_environment_and_restores_nested_scopes() {
+        assert_eq!(selected_decode_workers(4, None), (4, false));
+        assert_eq!(selected_decode_workers(4, Some(8)), (8, true));
+        with_decode_worker_preference(Some(1), || {
+            assert_eq!(selected_decode_workers(4, Some(8)), (1, true));
+            with_decode_worker_preference(Some(3), || {
+                assert_eq!(selected_decode_workers(4, Some(8)), (3, true));
+            });
+            with_decode_worker_preference(None, || {
+                assert_eq!(selected_decode_workers(4, None), (4, false));
+            });
+            assert_eq!(selected_decode_workers(4, None), (1, true));
+        });
+        assert_eq!(selected_decode_workers(4, None), (4, false));
+        with_decode_worker_preference(Some(64), || {
+            assert_eq!(selected_decode_workers(4, None), (8, true));
+            // The preference cannot bypass the existing aggregate memory cap.
+            assert_eq!(decode_worker_count(8, 16 * MIB, 100, 4 * MIB), 1);
+        });
+    }
+
+    #[test]
+    fn decode_preference_is_thread_local_and_restored_after_failure_or_panic() {
+        with_decode_worker_preference(Some(1), || {
+            let worker = std::thread::spawn(|| {
+                assert_eq!(selected_decode_workers(4, None), (4, false));
+                with_decode_worker_preference(Some(2), || {
+                    assert_eq!(selected_decode_workers(4, None), (2, true));
+                });
+                assert_eq!(selected_decode_workers(4, None), (4, false));
+            });
+            worker.join().unwrap();
+            let failed: Result<()> =
+                with_decode_worker_preference(Some(3), || anyhow::bail!("failure"));
+            assert!(failed.is_err());
+            assert_eq!(selected_decode_workers(4, None), (1, true));
+            assert!(
+                std::panic::catch_unwind(|| {
+                    with_decode_worker_preference(Some(8), || panic!("test unwind"));
+                })
+                .is_err()
+            );
+            assert_eq!(selected_decode_workers(4, None), (1, true));
+        });
+        assert_eq!(selected_decode_workers(4, None), (4, false));
     }
 }

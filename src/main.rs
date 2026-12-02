@@ -102,6 +102,7 @@ struct OperationRequest {
     output_dir: PathBuf,
     output_dir_explicit: bool,
     compression: CompressOptions,
+    decompression_workers: Option<usize>,
     remove_source: bool,
     notify_done: bool,
     save_log: bool,
@@ -1587,7 +1588,6 @@ fn collect_request(ui: &AppWindow, tab: i32) -> Result<OperationRequest> {
     } else {
         PathBuf::from(ui.get_output_dir().as_str())
     };
-    fs::create_dir_all(&output_dir)?;
     let selected_level = ui.get_compression_level().round().clamp(1.0, 23.0) as i32;
     let long_mode = selected_level >= 23;
     let level = selected_level.min(22);
@@ -1625,7 +1625,7 @@ fn collect_request(ui: &AppWindow, tab: i32) -> Result<OperationRequest> {
     } else {
         0
     };
-    Ok(OperationRequest {
+    let request = OperationRequest {
         tab,
         inputs,
         patches,
@@ -1637,6 +1637,9 @@ fn collect_request(ui: &AppWindow, tab: i32) -> Result<OperationRequest> {
             block_mode: ui.get_block_mode(),
             long_mode,
         },
+        // The slider's value above the CPU count means Auto. Keep it
+        // distinct from an explicit worker count for the native decoder.
+        decompression_workers: (selected_threads <= core_count).then_some(threads),
         remove_source: ui.get_remove_source(),
         notify_done: ui.get_notify_done(),
         save_log: ui.get_save_log(),
@@ -1652,7 +1655,102 @@ fn collect_request(ui: &AppWindow, tab: i32) -> Result<OperationRequest> {
         title_japanese: nonempty(ui.get_title_japanese().as_str()),
         title_korean: nonempty(ui.get_title_korean().as_str()),
         title_icon: nonempty(ui.get_title_icon().as_str()).map(PathBuf::from),
-    })
+    };
+    validate_batch_outputs(&request)?;
+    fs::create_dir_all(&request.output_dir)?;
+    Ok(request)
+}
+
+// Resolve existing parent aliases even when a planned output does not exist
+// yet. Windows output names are case-insensitive, including within a batch.
+fn batch_output_key(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut existing = absolute.as_path();
+    let mut suffix = Vec::new();
+    while !existing.try_exists()? {
+        suffix.push(
+            existing
+                .file_name()
+                .context("출력 파일 경로를 확인할 수 없습니다")?
+                .to_os_string(),
+        );
+        existing = existing
+            .parent()
+            .context("출력 폴더를 확인할 수 없습니다")?;
+    }
+    let mut resolved = fs::canonicalize(existing)?;
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    #[cfg(windows)]
+    let resolved = PathBuf::from(
+        // File names need context-independent casing: word-final capital
+        // sigma and ordinary small sigma must keep the same output key.
+        resolved
+            .to_string_lossy()
+            .chars()
+            .flat_map(char::to_lowercase)
+            .collect::<String>(),
+    );
+    Ok(resolved)
+}
+
+fn validate_batch_outputs(request: &OperationRequest) -> Result<()> {
+    if !matches!(request.tab, 4..=6) {
+        return Ok(());
+    }
+    let mut planned = std::collections::HashSet::new();
+    for input in &request.inputs {
+        let source_extension = extension(input);
+        let output_extension = match request.tab {
+            4 => {
+                let target = match request.target_format.to_ascii_lowercase().as_str() {
+                    "nsp" => "nsp",
+                    "xci" => "xci",
+                    _ => bail!("지원하지 않는 변환 출력 포맷: {}", request.target_format),
+                };
+                // The converter returns this source unchanged in this case.
+                // It remains protected against every other batch output.
+                if !request.compress_after && source_extension == target {
+                    continue;
+                }
+                if request.compress_after {
+                    if target == "nsp" { "nsz" } else { "xcz" }
+                } else {
+                    target
+                }
+            }
+            5 => match source_extension.as_str() {
+                "nsp" => "nsz",
+                "xci" => "xcz",
+                _ => continue,
+            },
+            6 => match source_extension.as_str() {
+                "nsz" => "nsp",
+                "xcz" => "xci",
+                _ => continue,
+            },
+            _ => unreachable!(),
+        };
+        let stem = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
+        let output =
+            per_input_output_dir(request, input).join(format!("{stem}.{output_extension}"));
+        // A path that does not exist cannot alias an existing source. Avoid
+        // quadratic file-ID probes for ordinary large batches of new files.
+        if output.try_exists()? {
+            nsrp::ensure_distinct_output(request.inputs.iter().map(PathBuf::as_path), &output)?;
+        }
+        if !planned.insert(batch_output_key(&output)?) {
+            bail!(
+                "여러 입력의 출력 파일 경로가 겹칩니다: {}. 파일명을 바꾸거나 각 입력 폴더에 출력하세요.",
+                output.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn per_input_output_dir(request: &OperationRequest, input: &Path) -> PathBuf {
@@ -1690,6 +1788,8 @@ fn run_operation(
     cancel: &AtomicBool,
     weak: &egui_runtime::Weak<AppWindow>,
 ) -> Result<String> {
+    // Recheck at execution time before key updates or source removal.
+    validate_batch_outputs(&request)?;
     if request.tab == 3 {
         if request.inputs.len() != 1 {
             bail!("헤더 검사는 입력 파일 1개만 선택하세요");
@@ -1925,80 +2025,83 @@ fn run_operation(
             }
             finish_batch("압축", succeeded, failed)
         }
-        6 => {
-            let count = request.inputs.len() as f32;
-            let mut succeeded = 0usize;
-            let mut failed = 0usize;
-            for (i, input) in request.inputs.iter().enumerate() {
-                let item_output_dir = per_input_output_dir(&request, input);
-                let ext = extension(input);
-                let stem = input
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("output");
-                let result = match ext.as_str() {
-                    "nsz" => {
-                        let out = item_output_dir.join(format!("{stem}.nsp"));
-                        compress::decompress_nsz_repaired(
-                            input,
-                            &out,
-                            &hactool,
-                            &prod_keys,
-                            cancel,
-                            &mut |p| progress((i as f32 + p) / count),
-                            &mut log,
-                        )
-                    }
-                    "xcz" => {
-                        let out = item_output_dir.join(format!("{stem}.xci"));
-                        xcz::decompress_xcz_repaired(
-                            input,
-                            &out,
-                            &hactool,
-                            &prod_keys,
-                            cancel,
-                            &mut |p| progress((i as f32 + p) / count),
-                            &mut log,
-                        )
-                        .map(|_| ())
-                    }
-                    _ => Err(anyhow::anyhow!(
-                        "압축 해제 입력은 NSZ/XCZ만 지원합니다: {}",
-                        input.display()
-                    )),
-                };
-                match result {
-                    Ok(()) => {
-                        succeeded += 1;
-                        if request.remove_source
-                            && input.exists()
-                            && let Err(err) = fs::remove_file(input)
-                        {
+        6 => nsrp::formats::ncz_stream::with_decode_worker_preference(
+            request.decompression_workers,
+            || {
+                let count = request.inputs.len() as f32;
+                let mut succeeded = 0usize;
+                let mut failed = 0usize;
+                for (i, input) in request.inputs.iter().enumerate() {
+                    let item_output_dir = per_input_output_dir(&request, input);
+                    let ext = extension(input);
+                    let stem = input
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("output");
+                    let result = match ext.as_str() {
+                        "nsz" => {
+                            let out = item_output_dir.join(format!("{stem}.nsp"));
+                            compress::decompress_nsz_repaired(
+                                input,
+                                &out,
+                                &hactool,
+                                &prod_keys,
+                                cancel,
+                                &mut |p| progress((i as f32 + p) / count),
+                                &mut log,
+                            )
+                        }
+                        "xcz" => {
+                            let out = item_output_dir.join(format!("{stem}.xci"));
+                            xcz::decompress_xcz_repaired(
+                                input,
+                                &out,
+                                &hactool,
+                                &prod_keys,
+                                cancel,
+                                &mut |p| progress((i as f32 + p) / count),
+                                &mut log,
+                            )
+                            .map(|_| ())
+                        }
+                        _ => Err(anyhow::anyhow!(
+                            "압축 해제 입력은 NSZ/XCZ만 지원합니다: {}",
+                            input.display()
+                        )),
+                    };
+                    match result {
+                        Ok(()) => {
+                            succeeded += 1;
+                            if request.remove_source
+                                && input.exists()
+                                && let Err(err) = fs::remove_file(input)
+                            {
+                                log(format!(
+                                    "  └ [경고] 원본 삭제 실패: {} ({err})",
+                                    input
+                                        .file_name()
+                                        .and_then(|name| name.to_str())
+                                        .unwrap_or("input")
+                                ));
+                            }
+                        }
+                        Err(err) if cancel.load(Ordering::Relaxed) => return Err(err),
+                        Err(err) => {
+                            failed += 1;
                             log(format!(
-                                "  └ [경고] 원본 삭제 실패: {} ({err})",
+                                "  ✗ {} → 실패 ({err:#})",
                                 input
                                     .file_name()
                                     .and_then(|name| name.to_str())
                                     .unwrap_or("input")
                             ));
+                            progress((i + 1) as f32 / count);
                         }
                     }
-                    Err(err) if cancel.load(Ordering::Relaxed) => return Err(err),
-                    Err(err) => {
-                        failed += 1;
-                        log(format!(
-                            "  ✗ {} → 실패 ({err:#})",
-                            input
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .unwrap_or("input")
-                        ));
-                        progress((i + 1) as f32 / count);
-                    }
                 }
-            }
-            finish_batch("압축 해제", succeeded, failed)
-        }
+                finish_batch("압축 해제", succeeded, failed)
+            },
+        ),
         7 => {
             let format = if request.target_format.eq_ignore_ascii_case("NSP") {
                 MergeFormat::Nsp
@@ -2593,6 +2696,180 @@ mod instance_guard_tests {
         assert!(try_instance_guard(mutex_name)?.is_none());
         drop(first);
         assert!(try_instance_guard(mutex_name)?.is_some());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod batch_output_safety_tests {
+    use super::*;
+
+    fn input_pair(root: &Path, extension: &str) -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for (folder, bytes) in [
+            ("first", b"first original".as_slice()),
+            ("second", b"second original".as_slice()),
+        ] {
+            let parent = root.join(folder);
+            fs::create_dir_all(&parent)?;
+            let path = parent.join(format!("game.{extension}"));
+            fs::write(&path, bytes)?;
+            paths.push(path);
+        }
+        Ok(paths)
+    }
+
+    #[test]
+    fn conflicting_batch_outputs_fail_before_directory_creation_or_source_removal() -> Result<()> {
+        for (tab, extension) in [(4, "xci"), (5, "nsp"), (6, "nsz")] {
+            let temp = tempfile::tempdir()?;
+            let inputs = input_pair(temp.path(), extension)?;
+            let output = temp.path().join("new_output");
+            let ui = AppWindow::new()?;
+            ui.set_input_paths(join_paths(&inputs).into());
+            ui.set_output_dir(output.to_string_lossy().into_owned().into());
+            ui.set_target_format("NSP".into());
+            ui.set_remove_source(true);
+            let error = collect_request(&ui, tab).unwrap_err();
+            assert!(
+                error.to_string().contains("출력 파일 경로가 겹칩니다"),
+                "{error:#}"
+            );
+            assert!(!output.exists());
+            assert_eq!(fs::read(&inputs[0])?, b"first original");
+            assert_eq!(fs::read(&inputs[1])?, b"second original");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conversion_batch_cannot_overwrite_another_input_even_when_it_is_a_noop() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let xci = temp.path().join("game.xci");
+        let nsp = temp.path().join("game.nsp");
+        fs::write(&xci, b"source xci")?;
+        fs::write(&nsp, b"source nsp")?;
+        let ui = AppWindow::new()?;
+        ui.set_input_paths(join_paths(&[xci.clone(), nsp.clone()]).into());
+        ui.set_target_format("NSP".into());
+        assert!(collect_request(&ui, 4).is_err());
+        assert_eq!(fs::read(xci)?, b"source xci");
+        assert_eq!(fs::read(nsp)?, b"source nsp");
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_output_folders_and_single_unrelated_replacement_remain_valid() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let inputs = input_pair(temp.path(), "nsp")?;
+        let ui = AppWindow::new()?;
+        ui.set_input_paths(join_paths(&inputs).into());
+        let request = collect_request(&ui, 5)?;
+        assert!(!request.output_dir_explicit);
+        assert_eq!(request.inputs, inputs);
+        let output = temp.path().join("existing_output");
+        fs::create_dir(&output)?;
+        fs::write(output.join("game.nsz"), b"previous result")?;
+        ui.set_input_paths(join_paths(&inputs[..1]).into());
+        ui.set_output_dir(output.to_string_lossy().into_owned().into());
+        collect_request(&ui, 5)?;
+        assert_eq!(fs::read(output.join("game.nsz"))?, b"previous result");
+        Ok(())
+    }
+
+    #[test]
+    fn execution_rechecks_batch_paths_before_key_load_or_existing_output_changes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let inputs = input_pair(temp.path(), "nsp")?;
+        let output = temp.path().join("output");
+        fs::create_dir(&output)?;
+        let previous = output.join("game.nsz");
+        fs::write(&previous, b"previous complete result")?;
+        let ui = AppWindow::new()?;
+        ui.set_input_paths(join_paths(&inputs[..1]).into());
+        ui.set_output_dir(output.to_string_lossy().into_owned().into());
+        ui.set_remove_source(true);
+        let mut request = collect_request(&ui, 5)?;
+        request.inputs.push(inputs[1].clone());
+        let paths = AppPaths {
+            app_dir: temp.path().to_path_buf(),
+            resource_dir: temp.path().join("resources"),
+            data_dir: temp.path().join("missing_keys"),
+            workspace_root: temp.path().join("workspace"),
+            config_path: temp.path().join("settings.json"),
+        };
+        let error =
+            run_operation(request, &paths, &AtomicBool::new(false), &ui.as_weak()).unwrap_err();
+        assert!(
+            error.to_string().contains("출력 파일 경로가 겹칩니다"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(previous)?, b"previous complete result");
+        assert_eq!(fs::read(&inputs[0])?, b"first original");
+        assert_eq!(fs::read(&inputs[1])?, b"second original");
+        assert!(!paths.workspace_root.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn decompression_request_distinguishes_manual_worker_count_from_auto() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("game.nsz");
+        fs::write(&source, b"input")?;
+        let ui = AppWindow::new()?;
+        ui.set_input_paths(join_paths(&[source]).into());
+        ui.set_core_count(4);
+        ui.set_thread_count(1.0);
+        assert_eq!(collect_request(&ui, 6)?.decompression_workers, Some(1));
+        ui.set_thread_count(3.0);
+        assert_eq!(collect_request(&ui, 6)?.decompression_workers, Some(3));
+        ui.set_thread_count(5.0);
+        assert_eq!(collect_request(&ui, 6)?.decompression_workers, None);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_contextual_unicode_case_cannot_hide_batch_output_collisions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let first_dir = temp.path().join("first");
+        let second_dir = temp.path().join("second");
+        fs::create_dir(&first_dir)?;
+        fs::create_dir(&second_dir)?;
+        let first = first_dir.join("\u{391}\u{3a3}-.nsp");
+        let second = second_dir.join("\u{391}\u{3c3}-.nsp");
+        fs::write(&first, b"first original")?;
+        fs::write(&second, b"second original")?;
+        let ui = AppWindow::new()?;
+        ui.set_input_paths(join_paths(&[first.clone(), second.clone()]).into());
+        ui.set_remove_source(true);
+        collect_request(&ui, 5)?;
+        let output = temp.path().join("new_output");
+        ui.set_output_dir(output.to_string_lossy().into_owned().into());
+        let error = collect_request(&ui, 5).unwrap_err();
+        assert!(
+            error.to_string().contains("출력 파일 경로가 겹칩니다"),
+            "{error:#}"
+        );
+        assert!(!output.exists());
+        assert_eq!(fs::read(first)?, b"first original");
+        assert_eq!(fs::read(second)?, b"second original");
+        Ok(())
+    }
+
+    #[test]
+    fn planned_output_keys_resolve_parent_aliases_and_windows_case() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().join("parent");
+        fs::create_dir(&parent)?;
+        let first = parent.join("../new/game.nsz");
+        let second = temp.path().join("new/game.nsz");
+        assert_eq!(batch_output_key(&first)?, batch_output_key(&second)?);
+        #[cfg(windows)]
+        assert_eq!(
+            batch_output_key(&second)?,
+            batch_output_key(&temp.path().join("NEW/GAME.NSZ"))?
+        );
         Ok(())
     }
 }

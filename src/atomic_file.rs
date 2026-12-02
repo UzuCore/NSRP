@@ -66,6 +66,31 @@ fn write_atomic_unlocked(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Reject an output that would replace an original input, including aliases.
+/// Call before staging: lower-level writers only know their temporary source.
+/// Existing paths must be readable so failed identity checks are not treated
+/// as proof of distinct files. This does not lock the destination; recheck it
+/// before publication after callbacks or other lengthy preparation.
+pub fn ensure_distinct_output<'a>(
+    inputs: impl IntoIterator<Item = &'a Path>,
+    destination: &Path,
+) -> Result<()> {
+    let _destination = match File::open(destination) {
+        Ok(file) => Some(file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).context("Cannot inspect output identity"),
+    };
+    for input in inputs {
+        let _source = File::open(input).context("Cannot inspect input identity")?;
+        ensure!(
+            !same_file(input, destination)?,
+            "Output would overwrite an input file: {}",
+            destination.display()
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn same_file(source: &Path, destination: &Path) -> Result<bool> {
     if source == destination {
         return Ok(true);

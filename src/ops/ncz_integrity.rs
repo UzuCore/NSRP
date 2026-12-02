@@ -119,11 +119,11 @@ pub(crate) fn discover_expected_ncas(
 /// Copy an unchanged NCA or auxiliary member directly to a private output.
 /// Hash during the copy, not in another full read. A historical header is
 /// only compared against the written bytes when the exact digest fails.
-pub(crate) fn copy_raw_member_verified<R: Read + Seek>(
+pub(crate) fn copy_raw_member_verified<R: Read + Seek, W: Read + Write + Seek>(
     reader: &mut R,
     offset: u64,
     size: u64,
-    out: &mut BufWriter<File>,
+    out: &mut BufWriter<W>,
     expected: Option<&ExpectedNca>,
     keys: Option<&KeySet>,
     scratch: &mut [u8],
@@ -132,10 +132,10 @@ pub(crate) fn copy_raw_member_verified<R: Read + Seek>(
     ensure!(!scratch.is_empty(), "Empty copy buffer");
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     if let Some(record) = expected {
-        ensure!(
+        crate::integrity::require_match(
             record.size == size && record.hash != [0; 32],
-            "Raw content size or digest is invalid"
-        );
+            "Raw content size or digest is invalid",
+        )?;
     }
     let start = out.stream_position()?;
     reader.seek(SeekFrom::Start(offset))?;
@@ -180,7 +180,7 @@ pub(crate) fn copy_raw_member_verified<R: Read + Seek>(
         }
     }
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    anyhow::bail!("Raw NCA SHA256 does not match CNMT")
+    crate::integrity::require_match(false, "Raw NCA SHA256 does not match CNMT").map(|()| None)
 }
 
 /// Bound cached NCZ preflight metadata independently of package size.
@@ -250,6 +250,12 @@ pub(crate) fn planned_decoded_size<R: Read + Seek>(
 ) -> Result<u64> {
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     if !is_ncz {
+        if let Some(record) = expected {
+            crate::integrity::require_match(
+                record.size == encoded_size && record.hash != [0; 32],
+                "Raw content size or digest differs from CNMT",
+            )?;
+        }
         return Ok(encoded_size);
     }
     Ok(prepare_verified_ncz_region(reader, offset, encoded_size, expected, cancel)?.size())
@@ -716,6 +722,33 @@ mod tests {
         expected.extend_from_slice(&body);
         expected.extend_from_slice(b"unrelated member suffix");
         assert_eq!(actual, expected);
+        record.hash = digest(&retail);
+        let mut copied = tempfile::tempfile()?;
+        copied.write_all(&prefix)?;
+        {
+            let mut direct = BufWriter::with_capacity(0, &mut copied);
+            assert_eq!(direct.capacity(), 0);
+            assert_eq!(
+                copy_raw_member_verified(
+                    &mut Cursor::new(&expected),
+                    prefix.len() as u64,
+                    size,
+                    &mut direct,
+                    Some(&record),
+                    Some(&keys),
+                    &mut [0u8; 64 * 1024],
+                    &AtomicBool::new(false),
+                )?,
+                Some(NczVerification::HistoricalHeader)
+            );
+            assert_eq!(direct.stream_position()?, prefix.len() as u64 + size);
+            direct.write_all(b"unrelated member suffix")?;
+            direct.flush()?;
+        }
+        copied.seek(SeekFrom::Start(0))?;
+        let mut copied_bytes = Vec::new();
+        copied.read_to_end(&mut copied_bytes)?;
+        assert_eq!(copied_bytes, expected);
         Ok(())
     }
 
