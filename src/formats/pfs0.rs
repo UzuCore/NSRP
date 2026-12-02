@@ -132,13 +132,18 @@ impl Pfs0Index {
             bail!("PFS0 index exceeds its bounded region");
         }
 
-        let mut raw = vec![0u8; count as usize * 24];
+        let mut raw = crate::memory_budget::try_zeroed::<u8>(count as usize * 24)?;
         reader.read_exact(&mut raw)?;
-        let mut strings = vec![0u8; string_size as usize];
+        let mut strings = crate::memory_budget::try_zeroed::<u8>(string_size as usize)?;
         reader.read_exact(&mut strings)?;
         let data_start = reader.stream_position()?;
-        let mut entries = Vec::with_capacity(count as usize);
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(count as usize)
+            .context("PFS0 entry allocation failed")?;
         let mut seen = HashSet::new();
+        seen.try_reserve(count as usize)
+            .context("PFS0 name index allocation failed")?;
         for i in 0..count as usize {
             let p = &raw[i * 24..(i + 1) * 24];
             let mut c = io::Cursor::new(p);
@@ -188,14 +193,27 @@ impl Pfs0Index {
     }
 
     pub fn read_entry(&self, container: &Path, entry: &Pfs0Entry) -> Result<Vec<u8>> {
-        let size: usize = entry
-            .size
-            .try_into()
-            .context("엔트리가 메모리 한도를 넘습니다")?;
-        let mut file = BufReader::new(File::open(container)?);
-        file.seek(SeekFrom::Start(self.data_start + entry.offset))?;
-        let mut data = vec![0u8; size];
-        file.read_exact(&mut data)?;
+        // Also support inspecting a flushed staging file whose writer
+        // remains open. Transactional callers hold open_stable_input
+        // themselves; this convenience reader checks its source stamp.
+        let file = File::open(container)?;
+        let stamp = SourceStamp::capture(&file)?;
+        let mut reader = BufReader::new(file);
+        let offset = self
+            .data_start
+            .checked_add(entry.offset)
+            .context("PFS0 read offset overflow")?;
+        ensure!(
+            offset
+                .checked_add(entry.size)
+                .is_some_and(|end| end <= stamp.length),
+            "PFS0 read extent exceeds source"
+        );
+        let size = usize::try_from(entry.size).context("PFS0 entry exceeds addressable memory")?;
+        let mut data = crate::memory_budget::try_zeroed::<u8>(size)?;
+        reader.seek(SeekFrom::Start(offset))?;
+        reader.read_exact(&mut data)?;
+        check_stable_input(container, reader.get_ref(), &stamp)?;
         Ok(data)
     }
 
@@ -768,6 +786,36 @@ mod tests {
         );
         assert_eq!(fs::read(&output)?, previous);
         assert_eq!(fs::read(&path)?, data);
+        Ok(())
+    }
+
+    #[test]
+    fn stage10502_entry_read_rejects_invalid_extent_before_allocation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("source.bin");
+        fs::write(&file, b"0123456789")?;
+        let writer = fs::OpenOptions::new().write(true).open(&file)?;
+        let index = Pfs0Index {
+            data_start: 4,
+            entries: Vec::new(),
+        };
+        let entry = |offset, size| Pfs0Entry {
+            name: "data".into(),
+            offset,
+            size,
+        };
+        assert_eq!(index.read_entry(&file, &entry(2, 4))?, b"6789");
+        assert_eq!(index.read_entry(&file, &entry(6, 0))?, b"");
+        for invalid in [
+            entry(u64::MAX, 1),
+            entry(0, u64::MAX),
+            entry(7, 0),
+            entry(5, 2),
+        ] {
+            assert!(index.read_entry(&file, &invalid).is_err());
+        }
+        drop(writer);
+        assert_eq!(fs::read(file)?, b"0123456789");
         Ok(())
     }
 

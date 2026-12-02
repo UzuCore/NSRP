@@ -1,4 +1,7 @@
-use crate::{atomic_file::write_atomic, formats::pfs0::Pfs0Index};
+use crate::{
+    atomic_file::{self, SourceStamp, write_atomic},
+    formats::pfs0::Pfs0Index,
+};
 use anyhow::{Context, Result};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -221,8 +224,14 @@ pub fn sanitize_title_keys_file(path: &Path) -> Result<usize> {
 /// Python판 압축 경로처럼 full rights-id, 16자리 title-id alias,
 /// title-id + 16 zero alias를 함께 기록한다.
 pub fn merge_ticket_keys_from_nsp_file(nsp: &Path, title_keys_path: &Path) -> Result<usize> {
+    // Parse and read every ticket from the same stable source. The title
+    // database must never alias the source archive, even via a hard link.
+    atomic_file::ensure_distinct_output([nsp], title_keys_path)?;
+    let file = atomic_file::open_stable_input(nsp)?;
+    let stamp = SourceStamp::capture(&file)?;
+    let mut reader = BufReader::new(file);
+    let index = Pfs0Index::parse_reader(&mut reader, 0, stamp.length)?;
     let _ = sanitize_title_keys_file(title_keys_path)?;
-    let index = Pfs0Index::parse(nsp)?;
     let mut existing = if title_keys_path.is_file() {
         parse_key_file(title_keys_path, true).with_context(|| {
             format!(
@@ -246,11 +255,18 @@ pub fn merge_ticket_keys_from_nsp_file(nsp: &Path, title_keys_path: &Path) -> Re
         if stem.len() != 32 || !stem.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             continue;
         }
-        let data = index.read_entry(nsp, entry)?;
-        if data.len() < 0x190 {
+        if entry.size < 0x190 {
             continue;
         }
-        let title_key = data[0x180..0x190].to_vec();
+        let offset = index
+            .data_start
+            .checked_add(entry.offset)
+            .and_then(|start| start.checked_add(0x180))
+            .context("Ticket key offset overflow")?;
+        reader.seek(SeekFrom::Start(offset))?;
+        let mut key = [0u8; 16];
+        reader.read_exact(&mut key)?;
+        let title_key = key.to_vec();
         if title_key.iter().all(|&byte| byte == 0) {
             continue;
         }
@@ -267,6 +283,7 @@ pub fn merge_ticket_keys_from_nsp_file(nsp: &Path, title_keys_path: &Path) -> Re
             .entry(format!("{tid}0000000000000000"))
             .or_insert(title_key);
     }
+    atomic_file::check_stable_input(nsp, reader.get_ref(), &stamp)?;
     if new_ticket_count == 0 {
         return Ok(0);
     }
@@ -280,8 +297,11 @@ pub fn merge_ticket_keys_from_nsp_file(nsp: &Path, title_keys_path: &Path) -> Re
             text.push_str(&format!("{key_id} = {}\n", hex::encode_upper(key)));
         }
     }
-    write_atomic(title_keys_path, text.as_bytes())
-        .with_context(|| format!("title.keys 저장 실패: {}", title_keys_path.display()))?;
+    atomic_file::write_atomic_checked(title_keys_path, text.as_bytes(), || {
+        atomic_file::check_stable_input(nsp, reader.get_ref(), &stamp)?;
+        atomic_file::ensure_distinct_output([nsp], title_keys_path)
+    })
+    .with_context(|| format!("title.keys 저장 실패: {}", title_keys_path.display()))?;
     Ok(new_ticket_count)
 }
 
@@ -312,6 +332,40 @@ mod tests {
             Some(&[0xA5; 16][..])
         );
         assert_eq!(merge_ticket_keys_from_nsp_file(&nsp, &database)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn stage10503_persistent_ticket_import_rejects_alias_and_preserves_database() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ticket = dir.path().join("ticket.bin");
+        let mut bytes = vec![0u8; 1024 * 1024];
+        bytes[0x180..0x190].fill(0x6a);
+        fs::write(&ticket, &bytes)?;
+        let source = dir.path().join("source.nsp");
+        let rights = "01001234567890000000000000000001";
+        build_from_paths(&[(format!("{rights}.tik"), ticket)], &source)?;
+        let previous = fs::read(&source)?;
+        assert!(merge_ticket_keys_from_nsp_file(&source, &source).is_err());
+        let alias = dir.path().join("alias.keys");
+        fs::hard_link(&source, &alias)?;
+        assert!(merge_ticket_keys_from_nsp_file(&source, &alias).is_err());
+        assert_eq!(fs::read(&alias)?, previous);
+        let database = dir.path().join("title.keys");
+        let invalid = dir.path().join("bad.nsp");
+        fs::write(&invalid, b"not a package")?;
+        fs::write(&database, b"invalid legacy text\n")?;
+        assert!(merge_ticket_keys_from_nsp_file(&invalid, &database).is_err());
+        assert_eq!(fs::read(&database)?, b"invalid legacy text\n");
+        assert_eq!(merge_ticket_keys_from_nsp_file(&source, &database)?, 1);
+        assert_eq!(
+            parse_key_file(&database, true)?
+                .get(rights)
+                .map(Vec::as_slice),
+            Some(&[0x6a; 16][..])
+        );
+        assert_eq!(merge_ticket_keys_from_nsp_file(&source, &database)?, 0);
+        assert_eq!(fs::read(&source)?, previous);
         Ok(())
     }
 

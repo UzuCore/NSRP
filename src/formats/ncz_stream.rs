@@ -1422,6 +1422,17 @@ impl<R: Read> Read for CancelRead<'_, R> {
     }
 }
 
+/// A short-read source may perform many reads to fill a codec chunk.
+/// Do not let read_exact silently continue after a cancellation, or retry
+/// Interrupted indefinitely. Preserve the codec chunk and frame geometry.
+fn read_encode_chunk<R: Read>(reader: &mut R, bytes: &mut [u8], cancel: &AtomicBool) -> Result<()> {
+    CancelRead { reader, cancel }
+        .read_exact(bytes)
+        .context("NCZ compression input read failed")?;
+    ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
+    Ok(())
+}
+
 /// Also check cancellation during encoder output and finish. Use a
 /// non-Interrupted error to prevent write_all retry loops.
 struct CancelWrite<'a, W> {
@@ -1506,8 +1517,7 @@ where
             bail!("작업이 중단되었습니다");
         }
         let take = (body_total - processed).min(buffer.len() as u64) as usize;
-        reader.read_exact(&mut buffer[..take])?;
-        ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
+        read_encode_chunk(reader, &mut buffer[..take], cancel)?;
         let absolute = NCZ_HEADER_SIZE as u64 + processed;
         crypto.apply(&mut buffer[..take], absolute)?;
         if let Some(hasher) = &mut hasher {
@@ -1575,8 +1585,7 @@ where
     ensure!((1..=MIB).contains(&size), "Invalid single-block NCZ body");
     let mut plain = try_zeroed::<u8>(size)?;
     reader.seek(SeekFrom::Start(nca_base + NCZ_HEADER_SIZE as u64))?;
-    reader.read_exact(&mut plain)?;
-    ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
+    read_encode_chunk(reader, &mut plain, cancel)?;
     crypto.apply(&mut plain, NCZ_HEADER_SIZE as u64)?;
     let digest = calculate_plaintext_digest.then(|| Sha256::digest(&plain).into());
     let mut compressor = zstd::bulk::Compressor::new(level)?;
@@ -1760,8 +1769,7 @@ where
             let absolute = NCZ_HEADER_SIZE as u64 + index as u64 * BLOCK as u64;
             let remaining = body_total.saturating_sub(index as u64 * BLOCK as u64);
             let take = remaining.min(BLOCK as u64) as usize;
-            reader.read_exact(&mut slot.plain[..take])?;
-            ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
+            read_encode_chunk(reader, &mut slot.plain[..take], cancel)?;
             if !parallel_decrypt {
                 crypto.apply(&mut slot.plain[..take], absolute)?;
             }
@@ -2789,6 +2797,84 @@ mod stage14_tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stage10501_short_read_cancel_stops_all_encoder_paths() -> Result<()> {
+        struct ShortRead<'a> {
+            pos: u64,
+            calls: usize,
+            cancel: &'a AtomicBool,
+            full: bool,
+        }
+        impl Read for ShortRead<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                let n = if self.full {
+                    out.len()
+                } else {
+                    out.len().min(17)
+                };
+                out[..n].fill(0x51);
+                self.pos += n as u64;
+                self.cancel.store(true, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        impl Seek for ShortRead<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                match pos {
+                    SeekFrom::Start(n) => {
+                        self.pos = n;
+                        Ok(n)
+                    }
+                    SeekFrom::Current(0) => Ok(self.pos),
+                    _ => Err(std::io::Error::other("unexpected seek")),
+                }
+            }
+        }
+        for (block, body) in [(false, 2 * MIB + 1), (true, 4096), (true, 2 * MIB + 1)] {
+            for full in [false, true] {
+                let cancel = AtomicBool::new(false);
+                let plan = NczPlan {
+                    original_bytes: vec![0; NCZ_HEADER_SIZE],
+                    decrypted_recrypted_header: Vec::new(),
+                    section_key: [0; 16],
+                    sections: vec![NczSection {
+                        offset: NCZ_HEADER_SIZE as u64,
+                        size: body as u64,
+                        crypto_type: ENC_NONE,
+                        crypto_key: [0; 16],
+                        crypto_counter: [0; 16],
+                    }],
+                    crypto_spans: Vec::new(),
+                    content_type: 0,
+                };
+                let mut reader = ShortRead {
+                    pos: 0,
+                    calls: 0,
+                    cancel: &cancel,
+                    full,
+                };
+                let mut output = Cursor::new(Vec::new());
+                let result = write_nca_region_to_ncz_unhashed(
+                    &mut reader,
+                    0,
+                    NCZ_HEADER_SIZE as u64 + body as u64,
+                    &plan,
+                    &mut output,
+                    1,
+                    4,
+                    block,
+                    false,
+                    &cancel,
+                    |_, _| panic!("cancelled read reached encode progress"),
+                );
+                assert!(result.is_err());
+                assert_eq!(reader.calls, 1, "block={block}, body={body}, full={full}");
+            }
+        }
         Ok(())
     }
 
