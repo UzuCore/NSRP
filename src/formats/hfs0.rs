@@ -188,9 +188,19 @@ pub fn find_xci_root(path: &Path) -> Result<Hfs0Index> {
 pub fn find_xci_root_with_header_base(path: &Path) -> Result<(Hfs0Index, Option<u64>)> {
     let mut file = BufReader::new(File::open(path)?);
     let size = file.get_ref().metadata()?.len();
+    find_xci_root_from(&mut file, size, &AtomicBool::new(false))
+}
+
+/// Discover the root through the same handle used for payload validation.
+pub(crate) fn find_xci_root_from<R: Read + Seek>(
+    file: &mut R,
+    size: u64,
+    cancel: &AtomicBool,
+) -> Result<(Hfs0Index, Option<u64>)> {
     let mut candidates: Vec<(u64, Option<u64>)> = Vec::new();
     for base in [0u64, 0x1000, 0x200] {
-        if base + 0x140 > size {
+        ensure!(!cancel.load(Ordering::Relaxed), "HFS0 discovery cancelled");
+        if base + 0x160 > size {
             continue;
         }
         file.seek(SeekFrom::Start(base + 0x100))?;
@@ -218,16 +228,22 @@ pub fn find_xci_root_with_header_base(path: &Path) -> Result<(Hfs0Index, Option<
         .map(|off| (off, None)),
     );
     for (off, header_base) in candidates {
-        if off + 16 > size {
+        ensure!(!cancel.load(Ordering::Relaxed), "HFS0 discovery cancelled");
+        if off.checked_add(16).is_none_or(|end| end > size) {
             continue;
         }
-        if let Ok(index) = Hfs0Index::parse_at(&mut file, off, size) {
+        if let Ok(index) = Hfs0Index::parse_at(file, off, size) {
+            ensure!(
+                header_base.is_none_or(|base| base + 0x160 <= index.base),
+                "XCI root overlaps its mutable header fields"
+            );
             return Ok((index, header_base));
         }
     }
     // Last-resort 0x200-aligned scan through the conventional header area.
     for off in (0x200u64..size.min(0x20000)).step_by(0x200) {
-        if let Ok(index) = Hfs0Index::parse_at(&mut file, off, size) {
+        ensure!(!cancel.load(Ordering::Relaxed), "HFS0 discovery cancelled");
+        if let Ok(index) = Hfs0Index::parse_at(file, off, size) {
             return Ok((index, None));
         }
     }
@@ -240,7 +256,7 @@ pub fn collect_leaf_entries(
 ) -> Result<Vec<(String, u64, u64)>> {
     let mut file = BufReader::new(File::open(path)?);
     let size = file.get_ref().metadata()?.len();
-    let root = find_xci_root(path)?;
+    let (root, _) = find_xci_root_from(&mut file, size, &AtomicBool::new(false))?;
     collect_leaf_entries_from(
         &mut file,
         size,
@@ -250,8 +266,65 @@ pub fn collect_leaf_entries(
     )
 }
 
+/// Content names always denote leaves, even if their bytes start with HFS0.
+pub(crate) fn is_content_leaf(name: &str) -> bool {
+    [".nca", ".ncz", ".tik", ".cert"]
+        .iter()
+        .any(|suffix| crate::formats::name::ends_with_ascii_case(name, suffix))
+}
+
+/// Shared traversal budget: count all visited entries, not only returned
+/// leaves. Otherwise a wide tree of opaque members could exhaust memory
+/// before the recursive writer's later preflight gets a chance to reject it.
+#[derive(Default)]
+pub(crate) struct TraversalBudget {
+    visited: HashSet<u64>,
+    entries: usize,
+    name_bytes: usize,
+}
+impl TraversalBudget {
+    pub(crate) fn enter(&mut self, index: &Hfs0Index, depth: usize) -> Result<()> {
+        ensure!(
+            depth <= 8 && self.visited.len() < 16_384 && self.visited.insert(index.base),
+            "HFS0 nested partition traversal limit or duplicate extent"
+        );
+        self.entries = self
+            .entries
+            .checked_add(index.entries.len())
+            .context("HFS0 member count overflow")?;
+        ensure!(self.entries <= 200_000, "HFS0 member count limit exceeded");
+        for entry in &index.entries {
+            self.name_bytes = self
+                .name_bytes
+                .checked_add(entry.name.len())
+                .context("HFS0 name budget overflow")?;
+        }
+        ensure!(
+            self.name_bytes <= 64 * 1024 * 1024,
+            "HFS0 traversal name budget exceeded"
+        );
+        Ok(())
+    }
+}
+
+/// Read a partition only if the declared member name is not a content leaf.
+pub(crate) fn read_child_partition<R: Read + Seek>(
+    reader: &mut R,
+    index: &Hfs0Index,
+    entry: &Hfs0Entry,
+    file_size: u64,
+) -> Result<Option<Hfs0Index>> {
+    if is_content_leaf(&entry.name) {
+        return Ok(None);
+    }
+    let abs = index
+        .data_start
+        .checked_add(entry.offset)
+        .context("HFS0 child offset overflow")?;
+    Hfs0Index::read_partition_index(reader, abs, entry.size, file_size)
+}
+
 /// Walk the same already-validated root and source handle used by a restore.
-/// This avoids a second root search and permits cancellation during traversal.
 pub(crate) fn collect_leaf_entries_from<R: Read + Seek>(
     reader: &mut R,
     size: u64,
@@ -260,7 +333,7 @@ pub(crate) fn collect_leaf_entries_from<R: Read + Seek>(
     cancel: &AtomicBool,
 ) -> Result<Vec<(String, u64, u64)>> {
     let mut out = Vec::new();
-    let mut visited = HashSet::new();
+    let mut budget = TraversalBudget::default();
     #[allow(clippy::too_many_arguments)]
     fn walk<R: Read + Seek>(
         reader: &mut R,
@@ -268,40 +341,36 @@ pub(crate) fn collect_leaf_entries_from<R: Read + Seek>(
         index: &Hfs0Index,
         depth: usize,
         skip_system: bool,
-        visited: &mut HashSet<u64>,
+        budget: &mut TraversalBudget,
         out: &mut Vec<(String, u64, u64)>,
         cancel: &AtomicBool,
     ) -> Result<()> {
         ensure!(!cancel.load(Ordering::Relaxed), "HFS0 traversal cancelled");
-        ensure!(
-            depth <= 8 && visited.len() < 16_384 && visited.insert(index.base),
-            "HFS0 nested partition traversal limit or duplicate extent"
-        );
+        budget.enter(index, depth)?;
         for entry in &index.entries {
             ensure!(!cancel.load(Ordering::Relaxed), "HFS0 traversal cancelled");
-            let abs = index.data_start + entry.offset;
-            let lower = entry.name.to_ascii_lowercase();
-            if skip_system && matches!(lower.as_str(), "update" | "logo" | "normal") {
+            let abs = index
+                .data_start
+                .checked_add(entry.offset)
+                .context("HFS0 leaf offset overflow")?;
+            if skip_system
+                && ["update", "logo", "normal"]
+                    .iter()
+                    .any(|name| entry.name.eq_ignore_ascii_case(name))
+            {
                 continue;
             }
-            if lower.ends_with(".nca")
-                || lower.ends_with(".ncz")
-                || lower.ends_with(".tik")
-                || lower.ends_with(".cert")
-            {
-                ensure!(out.len() < 200_000, "HFS0 leaf count limit exceeded");
+            if is_content_leaf(&entry.name) {
+                out.try_reserve(1).context("HFS0 leaf allocation failed")?;
                 out.push((entry.name.clone(), abs, entry.size));
-                continue;
-            }
-            if let Some(sub) = Hfs0Index::read_partition_index(reader, abs, entry.size, file_size)?
-            {
+            } else if let Some(sub) = read_child_partition(reader, index, entry, file_size)? {
                 walk(
                     reader,
                     file_size,
                     &sub,
                     depth + 1,
                     skip_system,
-                    visited,
+                    budget,
                     out,
                     cancel,
                 )?;
@@ -315,7 +384,7 @@ pub(crate) fn collect_leaf_entries_from<R: Read + Seek>(
         root,
         0,
         skip_system_partitions,
-        &mut visited,
+        &mut budget,
         &mut out,
         cancel,
     )?;
@@ -658,6 +727,56 @@ fn validate_name(name: &str) -> Result<()> {
 mod streaming_tests {
     use super::*;
     use std::fs::OpenOptions;
+
+    #[test]
+    fn stage10003_root_discovery_rejects_header_overlap_and_cancel() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let raw = dir.path().join("raw");
+        fs::write(&raw, b"content")?;
+        let root = dir.path().join("root.hfs0");
+        build_from_paths_layout(&[("raw.nca".into(), raw)], &root, 0x200, 1)?;
+        let mut bytes = vec![0; 0x150];
+        bytes[0x100..0x104].copy_from_slice(b"HEAD");
+        bytes[0x130..0x138].copy_from_slice(&0x150u64.to_le_bytes());
+        bytes.extend_from_slice(&fs::read(root)?);
+        let length = bytes.len() as u64;
+        let cancel = AtomicBool::new(false);
+        assert!(find_xci_root_from(&mut io::Cursor::new(&bytes), length, &cancel).is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(find_xci_root_from(&mut io::Cursor::new(&bytes), length, &cancel).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stage10004_traversal_budget_counts_opaque_entries_and_names() -> Result<()> {
+        let entry = Hfs0Entry {
+            name: "opaque".into(),
+            offset: 0,
+            size: 0,
+            hash_target_size: 0,
+            hash: [0; 32],
+        };
+        let root = Hfs0Index {
+            base: 0,
+            data_start: 16,
+            entries: vec![entry],
+        };
+        let mut budget = TraversalBudget {
+            entries: 200_000,
+            ..Default::default()
+        };
+        assert!(budget.enter(&root, 0).is_err());
+        let mut budget = TraversalBudget {
+            name_bytes: 64 * 1024 * 1024 - 5,
+            ..Default::default()
+        };
+        assert!(budget.enter(&root, 0).is_err());
+        let mut budget = TraversalBudget::default();
+        budget.enter(&root, 0)?;
+        assert!(budget.enter(&root, 1).is_err());
+        assert!(TraversalBudget::default().enter(&root, 9).is_err());
+        Ok(())
+    }
 
     #[test]
     fn stage124_nested_partition_cannot_read_sibling_payload() -> Result<()> {

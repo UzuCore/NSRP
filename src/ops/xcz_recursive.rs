@@ -19,7 +19,6 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use byteorder::{LittleEndian, WriteBytesExt};
 use std::{
-    collections::HashSet,
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
@@ -47,19 +46,6 @@ struct Partition {
     decoded: usize,
 }
 
-#[derive(Default)]
-struct PlanBudget {
-    seen: HashSet<u64>,
-    entries: usize,
-    name_bytes: usize,
-}
-
-fn is_leaf(name: &str) -> bool {
-    [".nca", ".ncz", ".tik", ".cert"]
-        .iter()
-        .any(|suffix| crate::formats::name::ends_with_ascii_case(name, suffix))
-}
-
 fn plan_partition<R: Read + Seek>(
     source: &mut R,
     root: &Hfs0Index,
@@ -67,18 +53,10 @@ fn plan_partition<R: Read + Seek>(
     depth: usize,
     expected: Option<&ExpectedNcas>,
     cancel: &AtomicBool,
-    budget: &mut PlanBudget,
+    budget: &mut hfs0::TraversalBudget,
 ) -> Result<Partition> {
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    ensure!(
-        depth <= 8 && budget.seen.len() < 16_384 && budget.seen.insert(root.base),
-        "Recursive HFS0 depth or partition limit"
-    );
-    budget.entries = budget
-        .entries
-        .checked_add(root.entries.len())
-        .context("HFS0 entry count overflow")?;
-    ensure!(budget.entries <= 200_000, "Recursive HFS0 member limit");
+    budget.enter(root, depth)?;
     let mut members = Vec::new();
     members
         .try_reserve_exact(root.entries.len())
@@ -87,14 +65,6 @@ fn plan_partition<R: Read + Seek>(
     let mut decoded = 0usize;
     for entry in &root.entries {
         ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-        budget.name_bytes = budget
-            .name_bytes
-            .checked_add(entry.name.len())
-            .context("HFS0 name budget overflow")?;
-        ensure!(
-            budget.name_bytes <= 64 * 1024 * 1024,
-            "Recursive HFS0 name budget exceeded"
-        );
         let offset = root
             .data_start
             .checked_add(entry.offset)
@@ -115,10 +85,7 @@ fn plan_partition<R: Read + Seek>(
                 let size = planned_decoded_size(source, offset, entry.size, true, record, cancel)?;
                 decoded += 1;
                 (name, size, Action::Decode)
-            } else if !is_leaf(&entry.name)
-                && let Some(sub) =
-                    Hfs0Index::read_partition_index(source, offset, entry.size, file_size)?
-            {
+            } else if let Some(sub) = hfs0::read_child_partition(source, root, entry, file_size)? {
                 let plan =
                     plan_partition(source, &sub, file_size, depth + 1, expected, cancel, budget)?;
                 if plan.decoded == 0 {
@@ -446,7 +413,7 @@ pub(in crate::ops::xcz) fn restore_recursive(
         0,
         expected,
         cancel,
-        &mut PlanBudget::default(),
+        &mut hfs0::TraversalBudget::default(),
     )?;
     let count = inventory
         .leaves

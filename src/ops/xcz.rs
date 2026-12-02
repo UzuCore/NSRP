@@ -134,7 +134,7 @@ pub fn decompress_xcz_repaired(
         &mut |p| progress(p * 0.92),
         log,
     )?;
-    let repaired = crate::ops::compress::repair_legacy_container_headers_count(
+    let repaired = crate::ops::compress::repair_legacy_container_headers_regions(
         &staged,
         true,
         hactool,
@@ -143,12 +143,10 @@ pub fn decompress_xcz_repaired(
         &mut |p| progress(0.92 + p * 0.075),
         log,
     )?;
-    // The historical XCI conversion header covers the entire root.
-    // Recompute it after any verified header repair, before publication.
-    if repaired > 0
-        && let Some(base) = hfs0::find_xci_root_with_header_base(&staged)?.1
-    {
-        refresh_repaired_root_hash(&staged, base, cancel)?;
+    // Header repairs happen only inside the private transaction. Refresh
+    // affected HFS0 digest fields bottom-up before the enclosing root hash.
+    if !repaired.is_empty() {
+        refresh_repaired_hashes(&staged, &repaired, cancel)?;
     }
     fs::OpenOptions::new()
         .write(true)
@@ -161,35 +159,182 @@ pub fn decompress_xcz_repaired(
     Ok(stats)
 }
 
-/// Recompute the existing converter's root digest after a staged header
-/// repair. The header's declared hash extent, not physical file length,
-/// determines the exact bytes to hash.
-fn refresh_repaired_root_hash(path: &Path, header: u64, cancel: &AtomicBool) -> Result<()> {
+/// Refresh only repaired member paths, from leaves to the root. HFS0
+/// entries may hash more than the first sector; changing a legacy NCA
+/// header can otherwise leave valid CNMT bytes behind a stale HFS0 digest.
+/// Keep every untouched hash/reserved field and the declared hash geometry.
+fn refresh_repaired_hashes(
+    path: &Path,
+    repaired: &[(u64, u64)],
+    cancel: &AtomicBool,
+) -> Result<()> {
+    use anyhow::ensure;
     use byteorder::ReadBytesExt;
-    let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
-    file.seek(SeekFrom::Start(header + 0x130))?;
-    let _declared_root = file.read_u64::<LittleEndian>()?;
-    let root_at = hfs0::find_xci_root(path)?.base;
-    let mut left = file.read_u64::<LittleEndian>()?;
-    anyhow::ensure!(
-        root_at
-            .checked_add(left)
-            .is_some_and(|end| end <= file.metadata().map(|m| m.len()).unwrap_or(0)),
-        "XCI root hash range invalid"
-    );
-    file.seek(SeekFrom::Start(root_at))?;
-    let mut hash = Sha256::new();
-    let mut buf = vec![0; 2 * 1024 * 1024];
-    while left > 0 {
-        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-        let n = left.min(buf.len() as u64) as usize;
-        file.read_exact(&mut buf[..n])?;
-        hash.update(&buf[..n]);
-        left -= n as u64;
+    if repaired.is_empty() {
+        return Ok(());
     }
-    file.seek(SeekFrom::Start(header + 0x140))?;
-    file.write_all(&hash.finalize())?;
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let size = file.metadata()?.len();
+    let (root, header) = hfs0::find_xci_root_from(&mut file, size, cancel)?;
+    let mut regions = repaired.to_vec();
+    regions.sort_unstable();
+    regions.dedup();
+    let mut previous_end = 0;
+    for &(offset, len) in &regions {
+        let end = offset
+            .checked_add(len)
+            .context("Repaired NCA extent overflow")?;
+        ensure!(
+            len >= crate::formats::nca::NCA_XTS_HEADER_SIZE as u64
+                && offset >= previous_end
+                && end <= size,
+            "Invalid repaired NCA extents"
+        );
+        previous_end = end;
+    }
+    let declared = if let Some(base) = header {
+        ensure!(base + 0x160 <= root.base, "XCI header overlaps root");
+        file.seek(SeekFrom::Start(base + 0x138))?;
+        let length = file.read_u64::<LittleEndian>()?;
+        ensure!(
+            root.base.checked_add(length).is_some_and(|end| end <= size),
+            "XCI root hash range invalid"
+        );
+        Some((base, length))
+    } else {
+        None
+    };
+    let mut scratch = crate::memory_budget::try_zeroed::<u8>(2 * 1024 * 1024)?;
+    fn hash_region(
+        file: &mut File,
+        offset: u64,
+        length: u64,
+        scratch: &mut [u8],
+        cancel: &AtomicBool,
+    ) -> Result<[u8; 32]> {
+        use anyhow::ensure;
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        file.seek(SeekFrom::Start(offset))?;
+        let mut digest = Sha256::new();
+        let mut left = length;
+        while left > 0 {
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            let n = left.min(scratch.len() as u64) as usize;
+            file.read_exact(&mut scratch[..n])?;
+            digest.update(&scratch[..n]);
+            left -= n as u64;
+        }
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        Ok(digest.finalize().into())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        file: &mut File,
+        index: &Hfs0Index,
+        size: u64,
+        depth: usize,
+        regions: &[(u64, u64)],
+        budget: &mut hfs0::TraversalBudget,
+        scratch: &mut [u8],
+        cancel: &AtomicBool,
+    ) -> Result<usize> {
+        use anyhow::ensure;
+        budget.enter(index, depth)?;
+        let mut matched = 0;
+        for (i, entry) in index.entries.iter().enumerate() {
+            ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+            let at = index
+                .data_start
+                .checked_add(entry.offset)
+                .context("HFS0 repair offset overflow")?;
+            let end = at
+                .checked_add(entry.size)
+                .context("HFS0 repair extent overflow")?;
+            let first = regions.partition_point(|&(offset, _)| offset < at);
+            let last = regions.partition_point(|&(offset, _)| offset < end);
+            let affected = &regions[first..last];
+            if affected.is_empty() {
+                continue;
+            }
+            ensure!(
+                affected
+                    .iter()
+                    .all(|&(offset, len)| offset.checked_add(len).is_some_and(|n| n <= end)),
+                "Repair extent crosses HFS0 member"
+            );
+            if hfs0::is_content_leaf(&entry.name) {
+                ensure!(
+                    crate::formats::name::ends_with_ascii_case(&entry.name, ".nca")
+                        && affected == [(at, entry.size)],
+                    "Repair extent is not an exact NCA member"
+                );
+                matched += 1;
+            } else {
+                let child = hfs0::read_child_partition(file, index, entry, size)?
+                    .context("Repair extent lies inside an opaque partition")?;
+                let child_matched = walk(
+                    file,
+                    &child,
+                    size,
+                    depth + 1,
+                    affected,
+                    budget,
+                    scratch,
+                    cancel,
+                )?;
+                ensure!(
+                    child_matched == affected.len(),
+                    "Repaired nested NCA was omitted"
+                );
+                matched += child_matched;
+            }
+            let length = u64::from(entry.hash_target_size);
+            if length == 0 {
+                continue;
+            }
+            ensure!(
+                length <= entry.size,
+                "Repaired HFS0 hash extent exceeds member"
+            );
+            let digest = hash_region(file, at, length, scratch, cancel)?;
+            if digest != entry.hash {
+                let field = index
+                    .base
+                    .checked_add(16 + i as u64 * 64 + 32)
+                    .context("HFS0 digest field overflow")?;
+                ensure!(
+                    field
+                        .checked_add(32)
+                        .is_some_and(|end| end <= index.data_start),
+                    "HFS0 digest field crosses index"
+                );
+                file.seek(SeekFrom::Start(field))?;
+                file.write_all(&digest)?;
+            }
+        }
+        Ok(matched)
+    }
+    let count = walk(
+        &mut file,
+        &root,
+        size,
+        0,
+        &regions,
+        &mut hfs0::TraversalBudget::default(),
+        &mut scratch,
+        cancel,
+    )?;
+    ensure!(
+        count == regions.len(),
+        "Repaired NCA missing from HFS0 tree"
+    );
+    if let Some((base, length)) = declared {
+        let digest = hash_region(&mut file, root.base, length, &mut scratch, cancel)?;
+        file.seek(SeekFrom::Start(base + 0x140))?;
+        file.write_all(&digest)?;
+    }
     file.sync_all()?;
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     Ok(())
 }
 
@@ -240,13 +385,7 @@ fn validated_restore_entries<R: Read + Seek>(
     let mut direct = std::collections::HashSet::new();
     for partition in &root.entries {
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-        let absolute = root
-            .data_start
-            .checked_add(partition.offset)
-            .context("XCI partition offset overflow")?;
-        if let Some(sub) =
-            Hfs0Index::read_partition_index(source, absolute, partition.size, input_size)?
-        {
+        if let Some(sub) = hfs0::read_child_partition(source, root, partition, input_size)? {
             for entry in &sub.entries {
                 anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
                 if crate::formats::name::ends_with_ascii_case(&entry.name, ".ncz")
@@ -329,8 +468,8 @@ fn transform_xci_staged(
     let file = crate::atomic_file::open_stable_input(input)?;
     let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
     let input_size = stamp.length;
-    let (root, header_base) = hfs0::find_xci_root_with_header_base(input)?;
     let mut source = BufReader::with_capacity(8 * 1024 * 1024, file);
+    let (root, header_base) = hfs0::find_xci_root_from(&mut source, input_size, cancel)?;
     if compress.is_none() {
         let inventory = validated_restore_entries(&mut source, input_size, &root, cancel)?;
         if inventory.requires_recursive {
@@ -354,7 +493,10 @@ fn transform_xci_staged(
         }
         verify_opaque_restore_members(&mut source, &inventory, verification, cancel, log)?;
     }
-    let out_parent = output.parent().unwrap_or_else(|| Path::new("."));
+    let out_parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(out_parent)?;
     let temp = tempfile::Builder::new()
         .prefix("nsrp_xcz_")
@@ -380,7 +522,7 @@ fn transform_xci_staged(
         let partition_path = temp
             .path()
             .join(format!("partition_{partition_index}.hfs0"));
-        match Hfs0Index::read_partition_index(&mut source, abs, entry.size, input_size)? {
+        match hfs0::read_child_partition(&mut source, &root, entry, input_size)? {
             Some(sub) if !sub.entries.is_empty() => {
                 let subdir = temp.path().join(format!("partition_{partition_index}"));
                 fs::create_dir_all(&subdir)?;
@@ -566,7 +708,7 @@ fn transform_xci_staged(
     let new_root = temp.path().join("root.hfs0");
     hfs0::build_from_paths_layout(&root_paths, &new_root, 0x200, 1)?;
     let new_root_size = fs::metadata(&new_root)?.len();
-    let root_hash = sha256_file(&new_root)?;
+    let root_hash = sha256_file(&new_root, cancel)?;
     // The opt-in compatibility writer must observe the same atomic-output
     // guarantees as the default streaming writer. A fixed .partial name
     // collides with concurrent jobs and deleting an existing result before
@@ -579,7 +721,7 @@ fn transform_xci_staged(
         source.seek(SeekFrom::Start(0))?;
         copy_exact(&mut source, &mut out, root.base, cancel)?;
         let mut root_file = BufReader::with_capacity(8 * 1024 * 1024, File::open(&new_root)?);
-        std::io::copy(&mut root_file, &mut out)?;
+        copy_exact(&mut root_file, &mut out, new_root_size, cancel)?;
         out.flush()?;
     }
     if let Some(base) = header_base {
@@ -598,6 +740,7 @@ fn transform_xci_staged(
     }
     staged.as_file_mut().sync_all()?;
     crate::atomic_file::check_stable_input(input, source.get_ref(), &stamp)?;
+    crate::atomic_file::ensure_distinct_output([input], output)?;
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     staged
         .persist(output)
@@ -615,9 +758,7 @@ fn collect_xci_ticket_keys<R: Read + Seek>(
     keys: &mut KeySet,
 ) -> Result<()> {
     for partition in &root.entries {
-        let abs = root.data_start + partition.offset;
-        let Some(sub) = Hfs0Index::read_partition_index(source, abs, partition.size, file_size)?
-        else {
+        let Some(sub) = hfs0::read_child_partition(source, root, partition, file_size)? else {
             continue;
         };
         for entry in sub
@@ -668,11 +809,12 @@ fn copy_exact<R: Read, W: Write>(
     Ok(())
 }
 
-fn sha256_file(path: &Path) -> Result<[u8; 32]> {
+fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<[u8; 32]> {
     let mut file = BufReader::new(File::open(path)?);
     let mut hash = Sha256::new();
     let mut buffer = vec![0u8; 4 * 1024 * 1024];
     loop {
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         let n = file.read(&mut buffer)?;
         if n == 0 {
             break;
@@ -746,6 +888,189 @@ mod raw_integrity_tests {
         let mut bytes = vec![0; entry.size as usize];
         file.read_exact(&mut bytes)?;
         Ok(bytes)
+    }
+
+    #[test]
+    fn stage10001_legacy_repair_refreshes_only_affected_ancestor_digests() -> Result<()> {
+        // Make a private HFS0 tree whose leaf uses a larger header digest
+        // than the default 0x200 bytes. Simulate the already-verified
+        // legacy NCA header repair by changing bytes in its second sector.
+        for header in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let raw = vec![0x41; NCZ_HEADER_SIZE + 4096];
+            let leaf = dir.path().join("legacy.nca");
+            let other = dir.path().join("sibling.nca");
+            fs::write(&leaf, &raw)?;
+            fs::write(&other, &raw)?;
+            let sub = dir.path().join("inner.hfs0");
+            hfs0::build_from_paths_layout(
+                &[("legacy.nca".into(), leaf), ("sibling.nca".into(), other)],
+                &sub,
+                0x200,
+                1,
+            )?;
+            // The independent fixture declares a full NCA header hash.
+            let mut bytes = fs::read(&sub)?;
+            let hash_size = crate::formats::nca::NCA_XTS_HEADER_SIZE;
+            bytes[16 + 20..16 + 24].copy_from_slice(&(hash_size as u32).to_le_bytes());
+            bytes[16 + 32..16 + 64].copy_from_slice(&Sha256::digest(&raw[..hash_size]));
+            fs::write(&sub, &bytes)?;
+            let secure = dir.path().join("secure.hfs0");
+            hfs0::build_from_paths_layout(&[("inner".into(), sub)], &secure, 0x200, 1)?;
+            let root_path = dir.path().join("root.hfs0");
+            hfs0::build_from_paths_layout(&[("secure".into(), secure)], &root_path, 0x200, 1)?;
+            let mut root_bytes = fs::read(&root_path)?;
+            let mut prefix = vec![0; 0x200];
+            if header {
+                prefix[0x100..0x104].copy_from_slice(b"HEAD");
+                prefix[0x130..0x138].copy_from_slice(&0x200u64.to_le_bytes());
+                prefix[0x138..0x140].copy_from_slice(&(root_bytes.len() as u64).to_le_bytes());
+                prefix[0x140..0x160].copy_from_slice(&Sha256::digest(&root_bytes));
+            }
+            prefix.append(&mut root_bytes);
+            let staged = dir.path().join("staged.xci");
+            fs::write(&staged, &prefix)?;
+            let root = hfs0::find_xci_root(&staged)?;
+            let mut reader = std::io::Cursor::new(&prefix);
+            let secure = hfs0::read_child_partition(
+                &mut reader,
+                &root,
+                &root.entries[0],
+                prefix.len() as u64,
+            )?
+            .unwrap();
+            let inner = hfs0::read_child_partition(
+                &mut reader,
+                &secure,
+                &secure.entries[0],
+                prefix.len() as u64,
+            )?
+            .unwrap();
+            let entry = inner.entry("legacy.nca").unwrap();
+            let offset = inner.data_start + entry.offset;
+            let sibling = inner.entry("sibling.nca").unwrap();
+            let sibling_at = (inner.data_start + sibling.offset) as usize;
+            let mut modified = prefix.clone();
+            modified[offset as usize + 0x200..offset as usize + 0x220].fill(0x71);
+            fs::write(&staged, &modified)?;
+            let cancel = AtomicBool::new(false);
+            refresh_repaired_hashes(&staged, &[(offset, entry.size)], &cancel)?;
+            let actual = fs::read(&staged)?;
+            // Construct the expected bytes independently, including the
+            // propagated child-index hashes and optional root-header hash.
+            let leaf_hash = Sha256::digest(&modified[offset as usize..offset as usize + hash_size]);
+            modified[inner.base as usize + 48..inner.base as usize + 80]
+                .copy_from_slice(&leaf_hash);
+            let inner_hash =
+                Sha256::digest(&modified[inner.base as usize..inner.base as usize + 512]);
+            modified[secure.base as usize + 48..secure.base as usize + 80]
+                .copy_from_slice(&inner_hash);
+            let secure_hash =
+                Sha256::digest(&modified[secure.base as usize..secure.base as usize + 512]);
+            modified[root.base as usize + 48..root.base as usize + 80]
+                .copy_from_slice(&secure_hash);
+            if header {
+                let root_hash = Sha256::digest(&modified[root.base as usize..]);
+                modified[0x140..0x160].copy_from_slice(&root_hash);
+            }
+            assert_eq!(actual, modified);
+            assert_eq!(
+                &actual[sibling_at..sibling_at + sibling.size as usize],
+                &raw
+            );
+            assert_ne!(
+                &actual[inner.base as usize + 48..inner.base as usize + 80],
+                &prefix[inner.base as usize + 48..inner.base as usize + 80]
+            );
+            // A false repair extent must fail; caller discards its stage.
+            assert!(
+                refresh_repaired_hashes(&staged, &[(offset + 1, entry.size - 1)], &cancel).is_err()
+            );
+            assert_eq!(fs::read(&staged)?, actual);
+            cancel.store(true, Ordering::Relaxed);
+            assert!(refresh_repaired_hashes(&staged, &[(offset, entry.size)], &cancel).is_err());
+            assert_eq!(fs::read(&staged)?, actual);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage10002_root_content_named_leaf_is_never_probed_as_partition() -> Result<()> {
+        // Root NCA payload begins with HFS0 magic but is a declared leaf.
+        // Mixed recursive and ordinary writers must preserve it exactly.
+        let dir = tempfile::tempdir()?;
+        let mut raw = vec![0x42; NCZ_HEADER_SIZE + 4096];
+        raw[..4].copy_from_slice(b"HFS0");
+        let leaf = dir.path().join("raw.nca");
+        fs::write(&leaf, &raw)?;
+        let packed = dir.path().join("packed.ncz");
+        fs::write(
+            &packed,
+            build_streaming(
+                &raw[..NCZ_HEADER_SIZE],
+                &raw[NCZ_HEADER_SIZE..],
+                &[NczSection {
+                    offset: NCZ_HEADER_SIZE as u64,
+                    size: 4096,
+                    crypto_type: ENC_NONE,
+                    crypto_key: [0; 16],
+                    crypto_counter: [0; 16],
+                }],
+                3,
+            )?,
+        )?;
+        let secure = dir.path().join("secure.hfs0");
+        hfs0::build_from_paths_layout(&[("packed.ncz".into(), packed)], &secure, 0x200, 1)?;
+        let root = dir.path().join("root.hfs0");
+        hfs0::build_from_paths_layout(
+            &[("raw.nca".into(), leaf), ("secure".into(), secure)],
+            &root,
+            0x200,
+            1,
+        )?;
+        let input = dir.path().join("source.xcz");
+        let mut bytes = vec![0; 0x200];
+        bytes.extend_from_slice(&fs::read(root)?);
+        fs::write(&input, &bytes)?;
+        let record = ExpectedNca {
+            size: raw.len() as u64,
+            hash: Sha256::digest(&raw).into(),
+            title_id: None,
+        };
+        let expected = ExpectedNcas::from([
+            ("raw.nca".into(), record.clone()),
+            ("packed.nca".into(), record),
+        ]);
+        for staged in [false, true] {
+            let output = dir.path().join("out.xci");
+            let cancel = AtomicBool::new(false);
+            let stats = if staged {
+                transform_xci_staged(
+                    &input,
+                    &output,
+                    None,
+                    Some((&expected, None)),
+                    &cancel,
+                    &mut |_| {},
+                    &mut |_| {},
+                )?
+            } else {
+                streaming::transform_xci_streamed(
+                    &input,
+                    &output,
+                    None,
+                    Some((&expected, None)),
+                    &cancel,
+                    &mut |_| {},
+                    &mut |_| {},
+                )?
+            };
+            assert_eq!(stats.ncz_count, 1);
+            assert_eq!(read_member(&output, "raw.nca")?, raw);
+            assert_eq!(read_member(&output, "packed.nca")?, raw);
+            assert_eq!(fs::read(&input)?, bytes);
+        }
+        Ok(())
     }
 
     #[test]

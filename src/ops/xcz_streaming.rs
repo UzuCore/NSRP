@@ -5,7 +5,7 @@
 use super::{XczOptions, XczStats, collect_xci_ticket_keys, replace_extension};
 use crate::{
     formats::{
-        hfs0::{self, Hfs0Index},
+        hfs0,
         nca::{NCA_NCZ_HEADER_SIZE, NczPlan, make_ncz_plan_from_reader},
         ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz_unhashed},
     },
@@ -173,8 +173,8 @@ pub(super) fn transform_xci_streamed(
     let file = crate::atomic_file::open_stable_input(input)?;
     let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
     let input_size = stamp.length;
-    let (root, header_base) = hfs0::find_xci_root_with_header_base(input)?;
     let mut source = BufReader::with_capacity(COPY_BUFFER, file);
+    let (root, header_base) = hfs0::find_xci_root_from(&mut source, input_size, cancel)?;
     let restore_inventory = if compress.is_none() {
         Some(super::validated_restore_entries(
             &mut source,
@@ -230,16 +230,7 @@ pub(super) fn transform_xci_streamed(
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
-        let partition_abs = root
-            .data_start
-            .checked_add(partition.offset)
-            .context("XCI partition offset overflow")?;
-        let Some(sub) = Hfs0Index::read_partition_index(
-            &mut source,
-            partition_abs,
-            partition.size,
-            input_size,
-        )?
+        let Some(sub) = hfs0::read_child_partition(&mut source, &root, partition, input_size)?
         else {
             continue;
         };
@@ -357,16 +348,8 @@ pub(super) fn transform_xci_streamed(
         let mut partition_sizes = Vec::with_capacity(root.entries.len());
         for partition in &root.entries {
             anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-            let absolute = root
-                .data_start
-                .checked_add(partition.offset)
-                .context("XCI partition offset overflow")?;
-            let size = match Hfs0Index::read_partition_index(
-                &mut source,
-                absolute,
-                partition.size,
-                input_size,
-            )? {
+            let size = match hfs0::read_child_partition(&mut source, &root, partition, input_size)?
+            {
                 Some(sub) if !sub.entries.is_empty() => {
                     let mut names = Vec::with_capacity(sub.entries.len());
                     let mut lengths = Vec::with_capacity(sub.entries.len());
@@ -424,12 +407,7 @@ pub(super) fn transform_xci_streamed(
                 .data_start
                 .checked_add(partition.offset)
                 .context("XCI 파티션 오프셋 오버플로")?;
-            match Hfs0Index::read_partition_index(
-                &mut source,
-                partition_abs,
-                partition.size,
-                input_size,
-            )? {
+            match hfs0::read_child_partition(&mut source, &root, partition, input_size)? {
                 Some(sub) if !sub.entries.is_empty() => {
                     let mut plans = Vec::<Option<NczPlan>>::with_capacity(sub.entries.len());
                     let mut names = Vec::with_capacity(sub.entries.len());

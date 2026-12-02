@@ -681,7 +681,7 @@ pub fn repair_legacy_container_headers(
     .map(|_| ())
 }
 
-pub(crate) fn repair_legacy_container_headers_count(
+pub(crate) fn repair_legacy_container_headers_regions(
     output: &Path,
     skip_system_partitions: bool,
     hactool: &Path,
@@ -689,7 +689,7 @@ pub(crate) fn repair_legacy_container_headers_count(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
-) -> Result<usize> {
+) -> Result<Vec<(u64, u64)>> {
     repair_legacy_container_headers_policy(
         output,
         skip_system_partitions,
@@ -712,7 +712,7 @@ fn repair_legacy_container_headers_policy(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
-) -> Result<usize> {
+) -> Result<Vec<(u64, u64)>> {
     let temp = crate::workspace::temp_workspace("nsrp_nsz_repair_")?;
     let discovered = if skip_system_partitions {
         discover_game_metadata(
@@ -743,7 +743,7 @@ fn repair_legacy_container_headers_policy(
                 "레거시 NCZ 헤더 복원 건너뜀: CNMT를 확인할 수 없음 ({err})"
             ));
             progress(1.0);
-            return Ok(0);
+            return Ok(Vec::new());
         }
     };
     let _ = crate::ops::ncz_integrity::expected_ncas(&cnmts)?;
@@ -774,7 +774,7 @@ fn repair_legacy_container_headers_policy(
     if package_keys.title.is_empty() {
         log("포함된 유효 티켓 없음: 무티켓 NCA 헤더 보존 (외부 title.keys 비의존)".to_owned());
         progress(1.0);
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let total = cnmts
         .iter()
@@ -782,7 +782,7 @@ fn repair_legacy_container_headers_policy(
         .sum::<usize>()
         .max(1);
     let mut checked = 0usize;
-    let mut repaired = 0usize;
+    let mut repaired = Vec::new();
 
     for cnmt in &cnmts {
         for content in &cnmt.contents {
@@ -807,7 +807,7 @@ fn repair_legacy_container_headers_policy(
                     cancel,
                 )?;
                 if restored {
-                    repaired += 1;
+                    repaired.push((entry.offset, entry.size));
                     log(format!("레거시 NCZ rights 헤더 복원: {name}"));
                 }
             }
@@ -815,8 +815,8 @@ fn repair_legacy_container_headers_policy(
             progress(checked as f32 / total as f32);
         }
     }
-    if repaired > 0 {
-        log(format!("레거시 NCZ 헤더 복원 완료: {repaired}개"));
+    if !repaired.is_empty() {
+        log(format!("Legacy NCZ headers repaired: {}", repaired.len()));
     }
     progress(1.0);
     Ok(repaired)
