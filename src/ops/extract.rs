@@ -6,7 +6,10 @@ use crate::{
         cnmt::{
             CnmtContent, CnmtInfo, ContentMetaType, discover_game_metadata, extract_and_parse_cnmts,
         },
-        container::{ContainerEntry, copy_region_atomic, list_entries, validate_extraction_plan},
+        container::{
+            ContainerEntry, check_extraction_destination, copy_region_atomic,
+            copy_region_atomic_checked, list_entries, validate_extraction_plan,
+        },
         native_fs,
         ncz_integrity::{
             ExpectedNca, ExpectedNcas, NczVerification, expected_ncas, materialize_entry_verified,
@@ -587,6 +590,9 @@ pub fn extract(
     if cancel.load(Ordering::Relaxed) {
         bail!("Extraction cancelled");
     }
+    // Hold a stable source across metadata discovery and all native extraction.
+    let source_guard = crate::atomic_file::open_stable_input(input)?;
+    let source_stamp = crate::atomic_file::SourceStamp::capture(&source_guard)?;
     fs::create_dir_all(workspace)?;
     let ext = input
         .extension()
@@ -649,6 +655,7 @@ pub fn extract(
         })
         .collect::<Vec<_>>();
     let total = validate_extraction_plan(input, &output_plan, output_dir, cancel)?.max(1);
+    crate::atomic_file::check_stable_input(input, &source_guard, &source_stamp)?;
     if options.unpack_nca {
         let title_keys = prod_keys
             .parent()
@@ -714,7 +721,7 @@ pub fn extract(
     };
     let mut done = 0u64;
     let mut outputs = Vec::new();
-    let mut input_file = BufReader::with_capacity(2 * 1024 * 1024, File::open(input)?);
+    let mut input_file = BufReader::with_capacity(2 * 1024 * 1024, source_guard);
     let mut scratch = vec![0u8; 2 * 1024 * 1024];
 
     for (index, entry) in selected.iter().enumerate() {
@@ -797,16 +804,22 @@ pub fn extract(
                 }
             }
             staged.as_file().sync_all()?;
+            crate::atomic_file::check_stable_input(input, input_file.get_ref(), &source_stamp)?;
+            check_extraction_destination(input, &output_path)?;
             ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
             staged.persist(&output_path)?;
         } else {
-            copy_region_atomic(
+            copy_region_atomic_checked(
                 &mut input_file,
                 entry.offset,
                 entry.size,
                 &output_path,
                 &mut scratch,
                 cancel,
+                |reader| {
+                    crate::atomic_file::check_stable_input(input, reader.get_ref(), &source_stamp)?;
+                    check_extraction_destination(input, &output_path)
+                },
             )?;
         }
         log(format!("추출: {output_name}"));
@@ -896,6 +909,8 @@ pub fn extract(
                 && stats.total() > 0
                 && unpack_has_output(&unpack_dir)
             {
+                crate::atomic_file::check_stable_input(input, input_file.get_ref(), &source_stamp)?;
+                check_extraction_destination(input, &output_path)?;
                 publish_unpacked_tree(&unpack_dir, &output_path, cancel)?;
                 outputs.pop();
                 outputs.push(output_path.clone());
@@ -959,7 +974,10 @@ pub fn extract(
         done += entry.size;
         progress(0.75 + 0.25 * ((index + 1) as f32 / selected.len() as f32));
     }
+    crate::atomic_file::check_stable_input(input, input_file.get_ref(), &source_stamp)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
     progress(1.0);
+    ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
     Ok(outputs)
 }
 

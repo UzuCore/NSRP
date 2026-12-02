@@ -29,6 +29,21 @@ pub(crate) fn ascii_lowercase_cow(name: &str) -> Cow<'_, str> {
     }
 }
 
+/// Conservative case-insensitive collision key for archive names and planned
+/// Windows output paths. Fold each scalar independently so final sigma and
+/// contextual lowercase rules cannot hide aliases. Uppercase expansions may
+/// reject a few otherwise distinct names; preventing output loss takes priority.
+pub fn filename_collision_key(name: &str) -> String {
+    if name.is_ascii() {
+        name.to_ascii_uppercase()
+    } else {
+        name.chars()
+            .flat_map(char::to_lowercase)
+            .flat_map(char::to_uppercase)
+            .collect()
+    }
+}
+
 pub(crate) fn parse_container_filename(strings: &[u8], offset: usize) -> Result<&str> {
     let remaining = strings
         .get(offset..)
@@ -81,6 +96,23 @@ pub(crate) fn validate_container_filename(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage8501_unicode_destination_keys_are_context_independent() {
+        for (left, right) in [
+            ("A.BIN", "a.bin"),
+            ("\u{391}\u{3a3}-.nca", "\u{391}\u{3c3}-.nca"),
+            ("\u{3c2}.nca", "\u{3c3}.nca"),
+            ("\u{212a}.bin", "k.bin"),
+            ("\u{131}.bin", "I.bin"),
+        ] {
+            assert_eq!(filename_collision_key(left), filename_collision_key(right));
+        }
+        assert_ne!(
+            filename_collision_key("file1.nca"),
+            filename_collision_key("file2.nca")
+        );
+    }
 
     #[test]
     fn stage4207_ascii_suffix_matches_previous_semantics_without_full_name_copy() {

@@ -2,6 +2,7 @@
 
 mod atomic_file;
 pub use atomic_file::ensure_distinct_output;
+pub use formats::name::filename_collision_key;
 pub mod config;
 pub mod crypto;
 mod disk_space;

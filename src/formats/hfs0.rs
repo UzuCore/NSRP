@@ -124,7 +124,7 @@ impl Hfs0Index {
             let name = crate::formats::name::parse_container_filename(&strings, string_offset)
                 .context("HFS0 파일명 오류")?
                 .to_owned();
-            if !seen.insert(name.to_lowercase()) {
+            if !seen.insert(crate::formats::name::filename_collision_key(name.as_ref())) {
                 bail!("중복 HFS0 파일명: {name}");
             }
             let abs_start = data_start
@@ -341,7 +341,10 @@ pub(crate) fn planned_stream_length(
     let mut data = 0u64;
     for (name, size) in names.iter().zip(sizes) {
         validate_name(name)?;
-        ensure!(seen.insert(name.to_lowercase()), "Duplicate HFS0 name");
+        ensure!(
+            seen.insert(crate::formats::name::filename_collision_key(name.as_ref())),
+            "Duplicate HFS0 name"
+        );
         strings = strings
             .checked_add(name.len() as u64 + 1)
             .context("HFS0 strings overflow")?;
@@ -397,7 +400,7 @@ where
     let mut seen = HashSet::new();
     for name in names {
         validate_name(name)?;
-        if !seen.insert(name.to_lowercase()) {
+        if !seen.insert(crate::formats::name::filename_collision_key(name.as_ref())) {
             bail!("중복 HFS0 파일명: {name}");
         }
         string_offsets.push(u32::try_from(strings.len()).context("HFS0 문자열 테이블 초과")?);
@@ -522,7 +525,7 @@ pub fn build_from_paths_layout(
     for (name, path) in entries {
         validate_name(name)?;
         ensure!(
-            seen.insert(name.to_lowercase()),
+            seen.insert(crate::formats::name::filename_collision_key(name.as_ref())),
             "Duplicate HFS0 name: {name}"
         );
         ensure!(

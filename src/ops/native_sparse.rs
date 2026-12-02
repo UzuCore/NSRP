@@ -370,7 +370,7 @@ impl SparseMap {
         let absolute = nca_base
             .checked_add(tree_at)
             .context("Sparse input position overflow")?;
-        let mut tree = vec![0; l.bytes];
+        let mut tree = crate::memory_budget::try_zeroed::<u8>(l.bytes)?;
         reader.seek(SeekFrom::Start(absolute))?;
         let mut counter = section.counter;
         counter[4..8].copy_from_slice(&(u32::from(l.generation) << 16).to_be_bytes());
@@ -412,7 +412,10 @@ impl SparseMap {
             u32_at(tree, 0) == 0 && u32_at(tree, 4) as usize == leaves && u64_at(tree, 8) == size,
             "Sparse mapping root extent mismatch",
         )?;
-        let mut spans: Vec<Span> = Vec::with_capacity(count);
+        let mut spans: Vec<Span> = Vec::new();
+        spans
+            .try_reserve_exact(count)
+            .context("Sparse mapping allocation failed")?;
         let mut leaf_start = 0;
         for index in 0..leaves {
             check_cancel(cancel)?;
@@ -486,6 +489,9 @@ impl SparseMap {
                 && spans.last().is_some_and(|s| s.end == size),
             "Sparse mapping coverage mismatch",
         )?;
+        if spans.len() <= spans.capacity() / 2 {
+            spans.shrink_to_fit();
+        }
         Ok(Self {
             spans,
             size,
@@ -499,6 +505,7 @@ impl SparseMap {
         &self,
         reader: &mut R,
         reader_at: &mut Option<u64>,
+        span_hint: &mut usize,
         nca_base: u64,
         position: u64,
         buf: &mut [u8],
@@ -506,14 +513,16 @@ impl SparseMap {
         if position >= self.size || buf.is_empty() {
             return Ok(0);
         }
-        let i = self.spans.partition_point(|s| s.start <= position);
-        let span = self
-            .spans
-            .get(
-                i.checked_sub(1)
-                    .ok_or_else(|| io::Error::other("Sparse map gap"))?,
-            )
-            .ok_or_else(|| io::Error::other("Sparse map gap"))?;
+        // Mapping tables are immutable and can be shared by workers. Each
+        // reader owns its own hint; arbitrary seeks fall back to binary search.
+        let i = crate::ops::native_bktr::span_index(
+            &self.spans,
+            position,
+            self.size,
+            span_hint,
+            |span| span.start,
+        )?;
+        let span = &self.spans[i];
         if position >= span.end {
             return Err(io::Error::other("Sparse map gap"));
         }
@@ -1357,13 +1366,40 @@ mod tests {
         let mut actual = Vec::new();
         let mut pos = 0;
         let mut reader_at = None;
+        let mut span_hint = 0;
         while pos < 12 {
             let mut buf = [0u8; 5];
-            let n = map.read_raw(&mut source, &mut reader_at, 0, pos, &mut buf)?;
+            let n = map.read_raw(
+                &mut source,
+                &mut reader_at,
+                &mut span_hint,
+                0,
+                pos,
+                &mut buf,
+            )?;
             actual.extend_from_slice(&buf[..n]);
             pos += n as u64;
         }
         assert_eq!(actual, b"abcdef\0\0\0ghi");
+        // Exercise reverse/random seeks and independent reader hints,
+        // including a hole between two contiguous physical source spans.
+        let mut other_hint = 0;
+        for pos in [11, 0, 8, 3, 10, 7, 1, 6, 5, 9, 2, 4] {
+            let mut byte = [0u8; 1];
+            assert_eq!(
+                map.read_raw(
+                    &mut source,
+                    &mut reader_at,
+                    &mut other_hint,
+                    0,
+                    pos,
+                    &mut byte
+                )?,
+                1
+            );
+            assert_eq!(byte[0], actual[pos as usize]);
+        }
+        assert_eq!(span_hint, 2);
         let mut bad = tree.clone();
         put(&mut bad, NODE + 16 + 8, 9);
         assert!(SparseMap::parse(&bad, 4, 12, 9, 0, None).is_err());

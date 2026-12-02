@@ -1683,15 +1683,7 @@ fn batch_output_key(path: &Path) -> Result<PathBuf> {
         resolved.push(part);
     }
     #[cfg(windows)]
-    let resolved = PathBuf::from(
-        // File names need context-independent casing: word-final capital
-        // sigma and ordinary small sigma must keep the same output key.
-        resolved
-            .to_string_lossy()
-            .chars()
-            .flat_map(char::to_lowercase)
-            .collect::<String>(),
-    );
+    let resolved = PathBuf::from(nsrp::filename_collision_key(&resolved.to_string_lossy()));
     Ok(resolved)
 }
 

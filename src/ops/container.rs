@@ -2,7 +2,7 @@ use crate::formats::{hfs0, pfs0::Pfs0Index};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::HashSet,
-    fs::{self, File},
+    fs,
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -86,17 +86,26 @@ pub(crate) fn validate_extraction_plan(
         ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
         crate::formats::name::validate_container_filename(&entry.name)?;
         ensure!(
-            names.insert(entry.name.to_lowercase()),
+            names.insert(crate::formats::name::filename_collision_key(&entry.name)),
             "Duplicate extraction destination: {}",
             entry.name
         );
         check_extent(entry, source_size)?;
-        let target = out_dir.join(&entry.name);
-        ensure!(
-            !crate::atomic_file::same_file(container, &target)?,
-            "Extraction output aliases input container"
-        );
-        if let Ok(meta) = fs::symlink_metadata(&target) {
+        check_extraction_destination(container, &out_dir.join(&entry.name))?;
+        total = total
+            .checked_add(entry.size)
+            .context("Extraction total size overflow")?;
+    }
+    Ok(total)
+}
+
+pub(crate) fn check_extraction_destination(container: &Path, target: &Path) -> Result<()> {
+    ensure!(
+        !crate::atomic_file::same_file(container, target)?,
+        "Extraction output aliases input container"
+    );
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
             ensure!(
                 meta.is_file() && !meta.file_type().is_symlink(),
                 "Extraction destination is not a regular file"
@@ -110,11 +119,10 @@ pub(crate) fn validate_extraction_plan(
                 );
             }
         }
-        total = total
-            .checked_add(entry.size)
-            .context("Extraction total size overflow")?;
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Cannot inspect extraction destination"),
     }
-    Ok(total)
+    Ok(())
 }
 
 fn check_extent(entry: &ContainerEntry, source_size: u64) -> Result<()> {
@@ -138,6 +146,22 @@ pub(crate) fn copy_region_atomic<R: Read + Seek>(
     destination: &Path,
     scratch: &mut [u8],
     cancel: &AtomicBool,
+) -> Result<()> {
+    copy_region_atomic_checked(source, offset, size, destination, scratch, cancel, |_| {
+        Ok(())
+    })
+}
+
+/// Check the actual source handle and destination immediately before
+/// publication, after the staged copy has been flushed and synced.
+pub(crate) fn copy_region_atomic_checked<R: Read + Seek>(
+    source: &mut R,
+    offset: u64,
+    size: u64,
+    destination: &Path,
+    scratch: &mut [u8],
+    cancel: &AtomicBool,
+    before_publish: impl FnOnce(&R) -> Result<()>,
 ) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
     ensure!(!scratch.is_empty(), "Extraction buffer is empty");
@@ -171,6 +195,7 @@ pub(crate) fn copy_region_atomic<R: Read + Seek>(
         "Extracted file length mismatch"
     );
     stage.as_file().sync_all()?;
+    before_publish(source)?;
     ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
     stage
         .persist(destination)
@@ -186,21 +211,24 @@ pub fn extract_entry(
     cancel: &AtomicBool,
 ) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
-    ensure!(
-        !crate::atomic_file::same_file(container, out_path)?,
-        "Extraction output aliases input container"
-    );
-    let file = File::open(container)?;
-    check_extent(entry, file.metadata()?.len())?;
+    use crate::atomic_file::{SourceStamp, check_stable_input, open_stable_input};
+    let file = open_stable_input(container)?;
+    let stamp = SourceStamp::capture(&file)?;
+    check_extraction_destination(container, out_path)?;
+    check_extent(entry, stamp.length)?;
     let mut source = BufReader::with_capacity(2 * 1024 * 1024, file);
     let mut scratch = vec![0u8; 2 * 1024 * 1024];
-    copy_region_atomic(
+    copy_region_atomic_checked(
         &mut source,
         entry.offset,
         entry.size,
         out_path,
         &mut scratch,
         cancel,
+        |reader| {
+            check_stable_input(container, reader.get_ref(), &stamp)?;
+            check_extraction_destination(container, out_path)
+        },
     )
 }
 
@@ -211,24 +239,35 @@ pub fn extract_entries(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32),
 ) -> Result<()> {
+    use crate::atomic_file::{SourceStamp, check_stable_input, open_stable_input};
+    let file = open_stable_input(container)?;
+    let stamp = SourceStamp::capture(&file)?;
     let total = validate_extraction_plan(container, entries, out_dir, cancel)?.max(1);
+    check_stable_input(container, &file, &stamp)?;
     fs::create_dir_all(out_dir)?;
     let mut done = 0u64;
-    // Reuse one package handle and bounded I/O buffers for all entries.
-    let mut source = BufReader::with_capacity(2 * 1024 * 1024, File::open(container)?);
+    // Keep a stable package handle across every staged extraction.
+    let mut source = BufReader::with_capacity(2 * 1024 * 1024, file);
     let mut scratch = vec![0u8; 2 * 1024 * 1024];
     for entry in entries {
-        copy_region_atomic(
+        let target = out_dir.join(&entry.name);
+        copy_region_atomic_checked(
             &mut source,
             entry.offset,
             entry.size,
-            &out_dir.join(&entry.name),
+            &target,
             &mut scratch,
             cancel,
+            |reader| {
+                check_stable_input(container, reader.get_ref(), &stamp)?;
+                check_extraction_destination(container, &target)
+            },
         )?;
         done += entry.size;
         progress(done as f32 / total as f32);
     }
+    check_stable_input(container, source.get_ref(), &stamp)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
     Ok(())
 }
 
@@ -289,6 +328,56 @@ mod tests {
         );
         assert_eq!(fs::read(src)?, b"0123456789");
         assert_eq!(fs::read(alias)?, b"0123456789");
+        Ok(())
+    }
+
+    #[test]
+    fn stage8551_publication_check_preserves_existing_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("out.bin");
+        fs::write(&target, b"previous")?;
+        let mut source = std::io::Cursor::new(b"replacement");
+        let cancel = AtomicBool::new(false);
+        let result =
+            copy_region_atomic_checked(&mut source, 0, 11, &target, &mut [0; 4], &cancel, |_| {
+                anyhow::bail!("injected source identity change")
+            });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target)?, b"previous");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn stage8552_unicode_collision_is_rejected_before_any_extraction() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source.nsp");
+        let output = dir.path().join("output");
+        fs::write(&source, b"abcdef")?;
+        let entries = [
+            ContainerEntry {
+                name: "\u{391}\u{3a3}-.bin".into(),
+                offset: 0,
+                size: 3,
+            },
+            ContainerEntry {
+                name: "\u{391}\u{3c2}-.bin".into(),
+                offset: 3,
+                size: 3,
+            },
+        ];
+        assert!(
+            extract_entries(
+                &source,
+                &entries,
+                &output,
+                &AtomicBool::new(false),
+                &mut |_| {}
+            )
+            .is_err()
+        );
+        assert!(!output.exists());
+        assert_eq!(fs::read(&source)?, b"abcdef");
         Ok(())
     }
 

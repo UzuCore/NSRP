@@ -982,7 +982,10 @@ pub fn decrypt_chunk_in_place(
         .checked_add(chunk.len() as u64)
         .context("chunk range overflow")?;
     for span in spans {
-        let span_end = span.offset + span.size;
+        let span_end = span
+            .offset
+            .checked_add(span.size)
+            .context("NCA crypto span overflow")?;
         let start = absolute_offset.max(span.offset);
         let end = chunk_end.min(span_end);
         if start >= end {
@@ -1029,6 +1032,19 @@ mod tests {
             prod,
             title: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn stage8502_overflowing_crypto_span_is_rejected() {
+        let span = CryptoSpan {
+            offset: u64::MAX - 3,
+            size: 8,
+            key: [0; 16],
+            counter: [0; 16],
+        };
+        let mut bytes = [0x81; 16];
+        assert!(decrypt_chunk_in_place(&mut bytes, 0, &[span]).is_err());
+        assert_eq!(bytes, [0x81; 16]);
     }
 
     #[test]

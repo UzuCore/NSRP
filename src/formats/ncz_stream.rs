@@ -283,19 +283,23 @@ fn grow_decode_buffer(buffer: &mut Vec<u8>, need: usize) -> Result<()> {
 }
 
 // All encoded blocks in a bank occupy one contiguous allocation.
-// Compressed slots alone need a second, decoded buffer/context.
+// Compressed slots alone need a second, decoded buffer. Decoder contexts
+// belong to lanes shared by both banks, never to the payload storage.
 #[derive(Default)]
 struct DecodeSlot {
     encoded_at: usize,
     encoded_len: usize,
     plain: Vec<u8>,
-    decoder: Option<zstd::bulk::Decompressor<'static>>,
     expected: usize,
     absolute: u64,
     raw: bool,
 }
 impl DecodeSlot {
-    fn decode<'a>(&'a mut self, encoded: &'a mut [u8]) -> Result<&'a mut [u8]> {
+    fn decode<'a>(
+        &'a mut self,
+        encoded: &'a mut [u8],
+        decoder: &mut Option<zstd::bulk::Decompressor<'static>>,
+    ) -> Result<&'a mut [u8]> {
         ensure!(
             encoded.len() == self.encoded_len,
             "NCZ encoded extent mismatch"
@@ -310,11 +314,10 @@ impl DecodeSlot {
         if self.plain.len() < self.expected {
             grow_decode_buffer(&mut self.plain, self.expected)?;
         }
-        if self.decoder.is_none() {
-            self.decoder = Some(zstd::bulk::Decompressor::new()?);
+        if decoder.is_none() {
+            *decoder = Some(zstd::bulk::Decompressor::new()?);
         }
-        let written = self
-            .decoder
+        let written = decoder
             .as_mut()
             .context("NCZ decoder unavailable")?
             .decompress_to_buffer(encoded, &mut self.plain[..self.expected])
@@ -362,7 +365,7 @@ fn automatic_decode_policy(block: &NczBlockHeader, cpus: usize) -> (usize, bool)
 
 /// Retain only the common two- and four-worker pools across members, not
 /// codec contexts or payload banks. Other counts remain operation-local.
-fn shared_decode_pool(workers: usize) -> Option<&'static rayon::ThreadPool> {
+fn shared_block_pool(workers: usize) -> Option<&'static rayon::ThreadPool> {
     static TWO: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     static FOUR: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     let pool = match workers {
@@ -373,7 +376,7 @@ fn shared_decode_pool(workers: usize) -> Option<&'static rayon::ThreadPool> {
     pool.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
-            .thread_name(move |i| format!("nsrp-ncz-decode-{workers}-{i}"))
+            .thread_name(move |i| format!("nsrp-ncz-block-{workers}-{i}"))
             .build()
             .ok()
     })
@@ -487,7 +490,7 @@ where
         let workers = decode_worker_count(requested_workers, block_size, count, budget);
         let local_pool;
         let pool = if matches!(workers, 2 | 4) {
-            shared_decode_pool(workers)
+            shared_block_pool(workers)
         } else if workers > 1 {
             local_pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
@@ -518,7 +521,10 @@ where
         let (mut read_time, mut decode_time, mut write_time) =
             (Duration::ZERO, Duration::ZERO, Duration::ZERO);
         let mut plain_bytes = [0usize; 2];
-        let mut decoder_slots = [0usize; 2];
+        // Only one bank is decoded at a time. Keep lazy contexts in the
+        // worker, so alternating banks cannot retain twice the codec state.
+        let mut decoders: Vec<Option<zstd::bulk::Decompressor<'static>>> =
+            (0..workers).map(|_| None).collect();
         let pipelined = pool.is_some()
             && decode_pipeline_enabled(workers, block_size, count, budget)
             && enable_pipeline;
@@ -566,15 +572,25 @@ where
             }
             Ok(())
         };
-        let decode_batch = |batch: &mut DecodeBatch| -> Result<()> {
+        let decode_batch = |batch: &mut DecodeBatch,
+                            decoders: &mut [Option<zstd::bulk::Decompressor<'static>>]|
+         -> Result<()> {
             let started = trace.then(Instant::now);
-            let decode = |(slot, encoded): (&mut DecodeSlot, &mut [u8])| -> Result<()> {
+            let decode = |((slot, encoded), decoder): (
+                (&mut DecodeSlot, &mut [u8]),
+                &mut Option<zstd::bulk::Decompressor<'static>>,
+            )|
+             -> Result<()> {
                 ensure!(
                     !cancel.load(Ordering::Relaxed),
                     "NCZ reconstruction cancelled"
                 );
                 let absolute = slot.absolute;
-                crypt_sections_in_place(slot.decode(encoded)?, absolute, &header.sections)?;
+                crypt_sections_in_place(
+                    slot.decode(encoded, decoder)?,
+                    absolute,
+                    &header.sections,
+                )?;
                 Ok(())
             };
             // Split the bank into nonoverlapping encoded slices on the
@@ -593,12 +609,14 @@ where
                     batch.slots[..batch.count]
                         .par_iter_mut()
                         .zip(active.par_iter_mut().map(|bytes| &mut **bytes))
+                        .zip(decoders[..batch.count].par_iter_mut())
                         .try_for_each(decode)
                 })?;
             } else {
                 batch.slots[..batch.count]
                     .iter_mut()
                     .zip(active.iter_mut().map(|bytes| &mut **bytes))
+                    .zip(decoders[..batch.count].iter_mut())
                     .try_for_each(decode)?;
             }
             batch.decode_elapsed = started.map(|s| s.elapsed()).unwrap_or_default();
@@ -623,11 +641,6 @@ where
                 progress(processed, block.decompressed_size);
             }
             plain_bytes[batch.bank] = batch.slots.iter().map(|slot| slot.plain.capacity()).sum();
-            decoder_slots[batch.bank] = batch
-                .slots
-                .iter()
-                .filter(|slot| slot.decoder.is_some())
-                .count();
             if let Some(started) = started {
                 write_time += started.elapsed();
             }
@@ -641,11 +654,12 @@ where
             let (send_task, recv_task) = std::sync::mpsc::sync_channel::<DecodeBatch>(1);
             let (send_done, recv_done) = std::sync::mpsc::sync_channel::<Result<DecodeBatch>>(1);
             std::thread::scope(|scope| -> Result<()> {
+                let decoders = &mut decoders;
                 let worker = std::thread::Builder::new()
                     .name("nsrp-ncz-decode".into())
                     .spawn_scoped(scope, move || {
                         while let Ok(mut batch) = recv_task.recv() {
-                            let result = decode_batch(&mut batch).map(|()| batch);
+                            let result = decode_batch(&mut batch, decoders).map(|()| batch);
                             let failed = result.is_err();
                             if send_done.send(result).is_err() || failed {
                                 break;
@@ -696,7 +710,7 @@ where
             let mut index = 0usize;
             while index < count {
                 read_batch(reader, &mut batch, index, &mut read_time)?;
-                decode_batch(&mut batch)?;
+                decode_batch(&mut batch, &mut decoders)?;
                 flush_batch(&batch)?;
                 index += batch.count;
             }
@@ -709,7 +723,7 @@ where
                 decode_time.as_millis(),
                 write_time.as_millis(),
                 plain_bytes.iter().sum::<usize>(),
-                decoder_slots.iter().sum::<usize>(),
+                decoders.iter().filter(|decoder| decoder.is_some()).count(),
             );
         }
         if processed != block.decompressed_size {
@@ -725,8 +739,8 @@ where
             reader: limited,
             cancel,
         })?;
-        let mut buffer =
-            try_zeroed::<u8>(body_expected.saturating_add(1).clamp(1, (8 * MIB) as u64) as usize)?;
+        let scratch = stream_decode_chunk(body_expected, available_memory_bytes());
+        let mut buffer = try_zeroed::<u8>(scratch)?;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 bail!("작업이 중단되었습니다");
@@ -1386,6 +1400,12 @@ fn stream_input_chunk(level: i32, available: usize) -> usize {
     normal.min((available / 64).max(256 * 1024))
 }
 
+/// Limit only the output scratch, not Zstd history or frame validation.
+fn stream_decode_chunk(body_expected: u64, available: usize) -> usize {
+    let budget = (available / 64).clamp(256 * 1024, 8 * MIB);
+    body_expected.saturating_add(1).clamp(1, budget as u64) as usize
+}
+
 /// Check cancellation even while a stream decoder is filling its input.
 /// Use a non-Interrupted error to prevent read_exact retry loops.
 struct CancelRead<'a, R> {
@@ -1648,14 +1668,19 @@ where
     // Each independent CTR range can therefore be decrypted in its worker.
     let parallel_decrypt =
         inline && worker_count > 1 && !calculate_plaintext_digest && !plan.crypto_spans.is_empty();
-    let pool = (worker_count > 1)
-        .then(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(worker_count)
-                .build()
-        })
-        .transpose()
-        .context("NCZBLOCK 작업자 생성 실패")?;
+    // Reuse only common thread pools, never per-operation codec state.
+    let local_pool;
+    let pool = if let Some(pool) = shared_block_pool(worker_count) {
+        Some(pool)
+    } else if worker_count > 1 {
+        local_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(worker_count)
+            .build()
+            .context("NCZBLOCK worker creation failed")?;
+        Some(&local_pool)
+    } else {
+        None
+    };
 
     // The compression thread processes one bank at a time. Keep one
     // context per worker independently of the payload banks so overlapping
@@ -1771,7 +1796,7 @@ where
             compressor.compress_to_buffer(&slot.plain[..slot.length], &mut slot.encoded)?;
             Ok(())
         };
-        if let Some(pool) = &pool {
+        if let Some(pool) = pool {
             pool.install(|| {
                 batch.slots[..batch.count]
                     .par_iter_mut()
@@ -3245,34 +3270,36 @@ mod stage14_tests {
             raw: true,
             ..Default::default()
         };
-        assert_eq!(slot.decode(&mut raw)?, &[17; 16384]);
+        let mut decoder = None;
+        assert_eq!(slot.decode(&mut raw, &mut decoder)?, &[17; 16384]);
         assert_eq!(slot.plain.capacity(), 0);
-        assert!(slot.decoder.is_none());
+        assert!(decoder.is_none());
         for size in [16384, 8192, 32768, 137] {
             let bytes = vec![9; size];
             let mut encoded = zstd::bulk::compress(&bytes, 3)?;
             slot.encoded_len = encoded.len();
             slot.raw = false;
             slot.expected = size;
-            assert_eq!(slot.decode(&mut encoded)?, bytes);
+            assert_eq!(slot.decode(&mut encoded, &mut decoder)?, bytes);
             assert!(slot.plain.capacity() >= size);
-            assert!(slot.decoder.is_some());
+            assert!(decoder.is_some());
         }
         let capacity = slot.plain.capacity();
         let mut raw = [31; 257];
         slot.encoded_len = raw.len();
         slot.expected = raw.len();
         slot.raw = true;
-        assert_eq!(slot.decode(&mut raw)?, &[31; 257]);
+        assert_eq!(slot.decode(&mut raw, &mut decoder)?, &[31; 257]);
         assert_eq!(slot.plain.capacity(), capacity);
         slot.expected = 258;
-        assert!(slot.decode(&mut raw).is_err());
+        assert!(slot.decode(&mut raw, &mut decoder).is_err());
         Ok(())
     }
 
     #[test]
     fn stage4291_decode_slot_high_water_mark_ignores_stale_tail() -> Result<()> {
         let mut slot = DecodeSlot::default();
+        let mut decoder = None;
         let full = vec![0x71; 32768];
         let mut bank = Vec::new();
         read_decode_payload(&mut &full[..], &mut bank, full.len())?;
@@ -3283,25 +3310,46 @@ mod stage14_tests {
             slot.raw = true;
             slot.encoded_len = len;
             slot.expected = len;
-            assert_eq!(slot.decode(&mut bank[..len])?, bytes);
+            assert_eq!(slot.decode(&mut bank[..len], &mut decoder)?, bytes);
             assert_eq!(bank.len(), full.len());
             assert_eq!(bank.as_ptr(), allocation);
         }
         assert!(read_decode_payload(&mut &[0x55; 3][..], &mut bank, 4).is_err());
-        assert!(slot.decode(&mut bank[..4]).is_err());
+        assert!(slot.decode(&mut bank[..4], &mut decoder).is_err());
+        assert!(decoder.is_none());
         Ok(())
     }
 
     #[test]
-    fn stage5260_shared_decode_pool_and_bounded_read_cancellation() -> Result<()> {
-        let a = shared_decode_pool(4).context("decode worker pool unavailable")?;
-        let b = shared_decode_pool(4).context("decode worker pool unavailable")?;
+    fn stage8251_decode_contexts_are_reused_across_banks() -> Result<()> {
+        let mut banks = [DecodeSlot::default(), DecodeSlot::default()];
+        let mut decoder = None;
+        for (index, len) in [32768, 16384, 32768, 97, 8192, 65536]
+            .into_iter()
+            .enumerate()
+        {
+            let expected = vec![index as u8; len];
+            let mut encoded = zstd::bulk::compress(&expected, 3)?;
+            let slot = &mut banks[index % 2];
+            slot.encoded_len = encoded.len();
+            slot.expected = len;
+            assert_eq!(slot.decode(&mut encoded, &mut decoder)?, expected);
+            assert!(decoder.is_some());
+        }
+        assert!(banks.iter().all(|slot| !slot.plain.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn stage5260_shared_block_pool_and_bounded_read_cancellation() -> Result<()> {
+        let a = shared_block_pool(4).context("decode worker pool unavailable")?;
+        let b = shared_block_pool(4).context("decode worker pool unavailable")?;
         assert!(std::ptr::eq(a, b));
         assert_eq!(a.current_num_threads(), 4);
-        let two = shared_decode_pool(2).context("two-worker pool unavailable")?;
-        assert!(std::ptr::eq(two, shared_decode_pool(2).unwrap()));
+        let two = shared_block_pool(2).context("two-worker pool unavailable")?;
+        assert!(std::ptr::eq(two, shared_block_pool(2).unwrap()));
         assert_eq!(two.current_num_threads(), 2);
-        assert!(shared_decode_pool(3).is_none());
+        assert!(shared_block_pool(3).is_none());
         struct CancelAfter<'a> {
             cancel: &'a AtomicBool,
             calls: usize,
@@ -3356,6 +3404,11 @@ mod stage14_tests {
         assert_eq!(stream_input_chunk(3, 64 * MIB), MIB);
         assert_eq!(stream_input_chunk(22, 32 * MIB), MIB / 2);
         assert_eq!(stream_input_chunk(22, 0), MIB / 4);
+        assert_eq!(stream_decode_chunk(u64::MAX, usize::MAX), 8 * MIB);
+        assert_eq!(stream_decode_chunk(u64::MAX, 64 * MIB), MIB);
+        assert_eq!(stream_decode_chunk(u64::MAX, 0), MIB / 4);
+        assert_eq!(stream_decode_chunk(0, 0), 1);
+        assert_eq!(stream_decode_chunk(123, 64 * MIB), 124);
     }
 
     #[test]

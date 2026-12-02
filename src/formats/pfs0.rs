@@ -149,7 +149,7 @@ impl Pfs0Index {
             let name = crate::formats::name::parse_container_filename(&strings, string_offset)
                 .context("PFS0 파일명 오류")?
                 .to_owned();
-            let folded = name.to_lowercase();
+            let folded = crate::formats::name::filename_collision_key(name.as_ref());
             if !seen.insert(folded) {
                 bail!("중복 PFS0 파일명: {name}");
             }
@@ -311,7 +311,7 @@ where
     for name in names {
         ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
         validate_name(name)?;
-        if !seen.insert(name.to_lowercase()) {
+        if !seen.insert(crate::formats::name::filename_collision_key(name.as_ref())) {
             bail!("중복 PFS0 파일명: {name}");
         }
         let next_size = strings
@@ -449,7 +449,7 @@ pub fn build_from_sources(
     for (name, source) in entries {
         ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
         validate_name(name)?;
-        if !seen.insert(name.to_lowercase()) {
+        if !seen.insert(crate::formats::name::filename_collision_key(name.as_ref())) {
             bail!("중복 PFS0 파일명: {name}");
         }
         let next_size = strings

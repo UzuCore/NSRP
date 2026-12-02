@@ -310,6 +310,7 @@ pub(crate) struct SectionReader<'a, R: Read + Seek> {
     file_at: Option<u64>,
     plain_prefix: u64,
     sparse: Option<Box<SparseMap>>,
+    sparse_hint: usize,
     xts: Option<Box<XtsSectionState>>,
     xts_body_origin: Option<u64>,
     position: u64,
@@ -493,6 +494,7 @@ impl<'a, R: Read + Seek> SectionReader<'a, R> {
             file_at: None,
             plain_prefix: 0,
             sparse: None,
+            sparse_hint: 0,
             xts: None,
             xts_body_origin: None,
             position: 0,
@@ -908,6 +910,7 @@ impl<R: Read + Seek> Read for SectionReader<'_, R> {
             map.read_raw(
                 self.file,
                 &mut self.file_at,
+                &mut self.sparse_hint,
                 self.nca_base,
                 self.position,
                 &mut buf[..count],
