@@ -450,6 +450,63 @@ pub(crate) enum NczVerification {
     CounterRecovered,
 }
 
+/// Verify a raw region which is contained in an opaque partition. It will
+/// be copied later, under the same stable source handle, without rewriting
+/// its bytes. No temporary payload is needed just to check its digest.
+pub(crate) fn verify_raw_member_region<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    size: u64,
+    expected: &ExpectedNca,
+    keys: Option<&KeySet>,
+    scratch: &mut [u8],
+    cancel: &AtomicBool,
+) -> Result<NczVerification> {
+    ensure!(!scratch.is_empty(), "Empty raw verification buffer");
+    crate::integrity::require_match(
+        size == expected.size && expected.hash != [0; 32],
+        "Raw content size or digest is invalid",
+    )?;
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    offset
+        .checked_add(size)
+        .context("Raw verification extent overflow")?;
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut digest = Sha256::new();
+    let mut left = size;
+    while left != 0 {
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        let n = left.min(scratch.len() as u64) as usize;
+        reader.read_exact(&mut scratch[..n])?;
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        digest.update(&scratch[..n]);
+        left -= n as u64;
+    }
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    if digest.finalize().as_slice() == expected.hash {
+        return Ok(NczVerification::Exact);
+    }
+    if let (Some(keys), Some(title)) = (keys, expected.title_id.as_deref())
+        && keys.prod_key("header_key").is_some()
+        && validate_legacy_ticketless_nca_reader_for_hash(
+            reader,
+            offset,
+            size,
+            title,
+            &expected.hash,
+            keys,
+            cancel,
+        )
+        .unwrap_or(false)
+    {
+        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        return Ok(NczVerification::HistoricalHeader);
+    }
+    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    crate::integrity::require_match(false, "Raw NCA SHA256 does not match CNMT")?;
+    unreachable!("require_match(false) always returns an error")
+}
+
 // A larger immutable body batch amortizes scheduling of independent
 // historical header digests. Keep the established 1 MiB path on small
 // members, exact-only verification and limited available memory.

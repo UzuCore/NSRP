@@ -581,7 +581,10 @@ pub fn decompress_nsz_repaired(
         !crate::atomic_file::same_file(input, output)?,
         "NSZ output aliases source"
     );
+    let source_guard = crate::atomic_file::open_stable_input(input)?;
+    let source_stamp = crate::atomic_file::SourceStamp::capture(&source_guard)?;
     let expected = discover_expected_ncas(input, hactool, prod_keys, cancel, log)?;
+    crate::atomic_file::check_stable_input(input, &source_guard, &source_stamp)?;
     let keys = KeySet::load(prod_keys, None).ok();
     let parent = output
         .parent()
@@ -613,6 +616,8 @@ pub fn decompress_nsz_repaired(
         .write(true)
         .open(&staged)?
         .sync_all()?;
+    crate::atomic_file::check_stable_input(input, &source_guard, &source_stamp)?;
+    crate::atomic_file::ensure_distinct_output([input], output)?;
     crate::atomic_file::publish_generated_file(&staged, output, cancel)?;
     progress(1.0);
     Ok(())

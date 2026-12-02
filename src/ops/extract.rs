@@ -1,6 +1,6 @@
 use crate::{
     atomic_file::write_atomic,
-    formats::ncz_stream::decompress_ncz_region_to_nca,
+    formats::ncz_stream::restore_prepared_ncz_region,
     keys::{KeySet, parse_key_file, sanitize_title_keys_file},
     ops::{
         cnmt::{
@@ -8,12 +8,12 @@ use crate::{
         },
         container::{
             ContainerEntry, check_extraction_destination, copy_region_atomic,
-            copy_region_atomic_checked, list_entries, validate_extraction_plan,
+            copy_region_atomic_verified, list_entries, validate_extraction_plan,
         },
         native_fs,
         ncz_integrity::{
-            ExpectedNca, ExpectedNcas, NczVerification, expected_ncas, materialize_entry_verified,
-            verify_decoded_ncz,
+            ExpectedNca, NczVerification, expected_ncas, materialize_entry_verified,
+            prepare_verified_ncz_region, verify_decoded_ncz,
         },
     },
 };
@@ -672,23 +672,25 @@ pub fn extract(
     let has_selected_ncz = selected
         .iter()
         .any(|entry| entry.name.to_ascii_lowercase().ends_with(".ncz"));
-    let mut legacy_repair = ExpectedNcas::new();
+    let mut legacy_repair = discovered_cnmts
+        .as_deref()
+        .map(expected_ncas)
+        .transpose()?
+        .unwrap_or_default();
     let repair_keys = if has_selected_ncz {
         let cnmt_temp = tempfile::Builder::new()
             .prefix("nsrp_extract_cnmt_")
             .tempdir_in(workspace)?;
-        if let Some(cnmts) = discovered_cnmts.as_deref() {
-            // Reuse the discovered raw metadata rather than cloning every
-            // CNMT and content table when selected entries contain NCZs.
-            legacy_repair = expected_ncas(cnmts)?;
-        } else if let Ok(cnmts) = extract_and_parse_cnmts(
-            input,
-            &entries,
-            cnmt_temp.path(),
-            hactool,
-            prod_keys,
-            cancel,
-        ) {
+        if discovered_cnmts.is_none()
+            && let Ok(cnmts) = extract_and_parse_cnmts(
+                input,
+                &entries,
+                cnmt_temp.path(),
+                hactool,
+                prod_keys,
+                cancel,
+            )
+        {
             legacy_repair = expected_ncas(&cnmts)?;
         }
         // An extracted NCA must remain usable without relying on title keys
@@ -709,6 +711,10 @@ pub fn extract(
             package_keys.add_ticket_data(&entry.name, &ticket);
         }
         Some(package_keys)
+    } else if !legacy_repair.is_empty() {
+        // Raw selections also have known independent digests. Keys are
+        // optional for exact matching and historical header comparison.
+        KeySet::load(prod_keys, None).ok()
     } else {
         None
     };
@@ -724,7 +730,7 @@ pub fn extract(
     let mut input_file = BufReader::with_capacity(2 * 1024 * 1024, source_guard);
     let mut scratch = vec![0u8; 2 * 1024 * 1024];
 
-    for (index, entry) in selected.iter().enumerate() {
+    for entry in &selected {
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
@@ -735,39 +741,63 @@ pub fn extract(
             entry.name.clone()
         };
         let output_path = output_dir.join(&output_name);
+        let record = legacy_repair.get(&output_name.to_ascii_lowercase());
+        let weight = if options.unpack_nca && output_name.to_ascii_lowercase().ends_with(".nca") {
+            0.75
+        } else {
+            1.0
+        };
+        let base = done;
+        let mut member_progress = |cur: u64, inner_total: u64| {
+            let fraction = if inner_total == 0 {
+                1.0
+            } else {
+                (cur as f64 / inner_total as f64).clamp(0.0, 1.0)
+            };
+            progress(
+                (((base as f64 + entry.size as f64 * fraction * weight) / total as f64) * 0.99)
+                    as f32,
+            );
+        };
         if lower.ends_with(".ncz") {
             // A corrupted/truncated NCZ must never leave a partially
             // reconstructed NCA at the user-visible destination. Keep the
             // streamed output in the same-volume temporary file and publish
             // it only after the decoder and the buffered writer succeed.
+            let prepared = prepare_verified_ncz_region(
+                &mut input_file,
+                entry.offset,
+                entry.size,
+                record,
+                cancel,
+            )?;
+            let decoded_size = prepared.size();
+            crate::disk_space::ensure_disk_space(output_dir, decoded_size)?;
             let mut staged = tempfile::Builder::new()
                 .prefix("nsrp_ncz_extract_")
                 .tempfile_in(output_dir)?;
-            let base = done;
+            let capacity = if prepared.prefer_direct_materialization() {
+                0
+            } else {
+                decoded_size.clamp(1, 2 * 1024 * 1024) as usize
+            };
             let decoded = {
-                let mut out = BufWriter::with_capacity(8 * 1024 * 1024, staged.as_file_mut());
-                let decoded = decompress_ncz_region_to_nca(
+                let mut out = BufWriter::with_capacity(capacity, staged.as_file_mut());
+                let decoded = restore_prepared_ncz_region(
                     &mut input_file,
-                    entry.offset,
-                    entry.size,
+                    prepared,
                     &mut out,
                     cancel,
-                    |cur, inner_total| {
-                        let frac = if inner_total == 0 {
-                            1.0
-                        } else {
-                            cur as f32 / inner_total as f32
-                        };
-                        progress(
-                            ((base as f32 + entry.size as f32 * frac.min(1.0)) / total as f32)
-                                * 0.75,
-                        );
-                    },
+                    &mut member_progress,
                 )?;
                 out.flush()?;
                 decoded
             };
-            if let Some(record) = legacy_repair.get(&output_name.to_ascii_lowercase()) {
+            ensure!(
+                decoded == decoded_size && staged.as_file().metadata()?.len() == decoded_size,
+                "Extracted NCZ length differs from preflight"
+            );
+            if let Some(record) = record {
                 let result = verify_decoded_ncz(
                     &mut input_file,
                     entry.offset,
@@ -809,18 +839,28 @@ pub fn extract(
             ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
             staged.persist(&output_path)?;
         } else {
-            copy_region_atomic_checked(
+            let result = copy_region_atomic_verified(
                 &mut input_file,
                 entry.offset,
                 entry.size,
                 &output_path,
                 &mut scratch,
+                record,
+                repair_keys.as_ref(),
                 cancel,
+                &mut member_progress,
                 |reader| {
                     crate::atomic_file::check_stable_input(input, reader.get_ref(), &source_stamp)?;
                     check_extraction_destination(input, &output_path)
                 },
             )?;
+            if let Some(result) = result
+                && result != NczVerification::Exact
+            {
+                log(format!(
+                    "Verified historical raw NCA: {output_name} ({result:?})"
+                ));
+            }
         }
         log(format!("추출: {output_name}"));
         outputs.push(output_path.clone());
@@ -931,7 +971,7 @@ pub fn extract(
                     ));
                 }
                 done += entry.size;
-                progress(0.75 + 0.25 * ((index + 1) as f32 / selected.len() as f32));
+                progress((done as f64 / total as f64 * 0.99) as f32);
                 continue;
             }
             // Native-only: retain the verified raw NCA if its filesystem
@@ -972,7 +1012,7 @@ pub fn extract(
             ));
         }
         done += entry.size;
-        progress(0.75 + 0.25 * ((index + 1) as f32 / selected.len() as f32));
+        progress((done as f64 / total as f64 * 0.99) as f32);
     }
     crate::atomic_file::check_stable_input(input, input_file.get_ref(), &source_stamp)?;
     ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
@@ -1207,6 +1247,79 @@ fn replace_extension(name: &str, ext: &str) -> String {
 mod tests {
     use super::*;
     use crate::formats::pfs0::build_from_paths;
+
+    #[test]
+    fn stage8752_mixed_member_extraction_progress_never_regresses() -> Result<()> {
+        use crate::formats::ncz::{ENC_NONE, NCZ_HEADER_SIZE, NczSection, build_streaming};
+        let temp = tempfile::tempdir()?;
+        let raw = vec![0x42; NCZ_HEADER_SIZE + 64 * 1024];
+        let raw_path = temp.path().join("raw.bin");
+        fs::write(&raw_path, &raw)?;
+        let ncz = temp.path().join("data.ncz");
+        fs::write(
+            &ncz,
+            build_streaming(
+                &raw[..NCZ_HEADER_SIZE],
+                &raw[NCZ_HEADER_SIZE..],
+                &[NczSection {
+                    offset: NCZ_HEADER_SIZE as u64,
+                    size: (raw.len() - NCZ_HEADER_SIZE) as u64,
+                    crypto_type: ENC_NONE,
+                    crypto_key: [0; 16],
+                    crypto_counter: [0; 16],
+                }],
+                3,
+            )?,
+        )?;
+        let package = temp.path().join("source.nsz");
+        build_from_paths(
+            &[
+                ("first.bin".into(), raw_path),
+                ("second.ncz".into(), ncz.clone()),
+                ("third.ncz".into(), ncz),
+            ],
+            &package,
+        )?;
+        let prod = temp.path().join("prod.keys");
+        fs::write(
+            &prod,
+            b"# synthetic test; no production keys
+",
+        )?;
+        let output = temp.path().join("out");
+        let cancel = AtomicBool::new(false);
+        let mut reports = Vec::new();
+        let outputs = extract(
+            &package,
+            &output,
+            &temp.path().join("work"),
+            &temp.path().join("missing-helper"),
+            &prod,
+            &ExtractOptions {
+                selected_names: Vec::new(),
+                unpack_nca: false,
+            },
+            &cancel,
+            &mut |p| reports.push(p),
+            &mut |_| {},
+        )?;
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(fs::read(output.join("first.bin"))?, raw);
+        assert_eq!(fs::read(output.join("second.nca"))?, raw);
+        assert_eq!(fs::read(output.join("third.nca"))?, raw);
+        assert!(reports.len() >= 4);
+        assert!(
+            reports
+                .iter()
+                .all(|p| p.is_finite() && (0.0..=1.0).contains(p))
+        );
+        assert!(
+            reports.windows(2).all(|p| p[0] <= p[1]),
+            "Progress regressed: {reports:?}"
+        );
+        assert_eq!(reports.last(), Some(&1.0));
+        Ok(())
+    }
 
     #[test]
     fn stage4234_indexed_native_outputs_are_recognized() -> Result<()> {

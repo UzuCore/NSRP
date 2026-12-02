@@ -111,7 +111,10 @@ pub fn decompress_xcz_repaired(
         !crate::atomic_file::same_file(input, output)?,
         "XCZ output aliases source"
     );
+    let source_guard = crate::atomic_file::open_stable_input(input)?;
+    let source_stamp = crate::atomic_file::SourceStamp::capture(&source_guard)?;
     let expected = discover_expected_ncas(input, hactool, prod_keys, cancel, log)?;
+    crate::atomic_file::check_stable_input(input, &source_guard, &source_stamp)?;
     let keys = KeySet::load(prod_keys, None).ok();
     let parent = output
         .parent()
@@ -151,6 +154,8 @@ pub fn decompress_xcz_repaired(
         .write(true)
         .open(&staged)?
         .sync_all()?;
+    crate::atomic_file::check_stable_input(input, &source_guard, &source_stamp)?;
+    crate::atomic_file::ensure_distinct_output([input], output)?;
     crate::atomic_file::publish_generated_file(&staged, output, cancel)?;
     progress(1.0);
     Ok(stats)
@@ -213,30 +218,27 @@ fn transform_xci(
 #[path = "xcz_streaming.rs"]
 mod streaming;
 
-/// Both writers transform direct members of gamecard partitions. Refuse
-/// compressed leaves outside that supported depth before writing anything;
-/// otherwise an opaque nested HFS0 would be copied into a successful .xci
-/// while still containing NCZ data. Keep the bounded recursive leaf list
-/// for raw-member verification without traversing those headers again.
+/// Both writers transform direct members of gamecard partitions. Record
+/// exactly which leaf extents they visit and refuse compressed leaves
+/// outside that depth. Opaque raw leaves still need their known digest.
+struct RestoreInventory {
+    leaves: Vec<crate::ops::container::ContainerEntry>,
+    direct: std::collections::HashSet<(u64, u64)>,
+}
+
 fn validated_restore_entries<R: Read + Seek>(
-    input: &Path,
     source: &mut R,
     input_size: u64,
     root: &Hfs0Index,
     cancel: &AtomicBool,
-) -> Result<Vec<crate::ops::container::ContainerEntry>> {
-    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    let entries = crate::ops::container::list_entries(input, false)?;
-    let mut unsupported = entries
-        .iter()
-        .filter(|entry| crate::formats::name::ends_with_ascii_case(&entry.name, ".ncz"))
-        .map(|entry| (entry.offset, entry.size))
-        .collect::<std::collections::HashSet<_>>();
+) -> Result<RestoreInventory> {
+    let leaves = hfs0::collect_leaf_entries_from(source, input_size, root, false, cancel)?
+        .into_iter()
+        .map(|(name, offset, size)| crate::ops::container::ContainerEntry { name, offset, size })
+        .collect::<Vec<_>>();
+    let mut direct = std::collections::HashSet::new();
     for partition in &root.entries {
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-        if unsupported.is_empty() {
-            break;
-        }
         let absolute = root
             .data_start
             .checked_add(partition.offset)
@@ -245,27 +247,73 @@ fn validated_restore_entries<R: Read + Seek>(
             Hfs0Index::read_partition_index(source, absolute, partition.size, input_size)?
         {
             for entry in &sub.entries {
-                if crate::formats::name::ends_with_ascii_case(&entry.name, ".ncz") {
+                anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+                if crate::formats::name::ends_with_ascii_case(&entry.name, ".ncz")
+                    || crate::formats::name::ends_with_ascii_case(&entry.name, ".nca")
+                {
                     let absolute = sub
                         .data_start
                         .checked_add(entry.offset)
-                        .context("XCI NCZ offset overflow")?;
-                    unsupported.remove(&(absolute, entry.size));
+                        .context("XCI member offset overflow")?;
+                    direct.insert((absolute, entry.size));
                 }
             }
         }
     }
-    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    if let Some(entry) = entries
-        .iter()
-        .find(|entry| unsupported.contains(&(entry.offset, entry.size)))
-    {
+    if let Some(entry) = leaves.iter().find(|entry| {
+        crate::formats::name::ends_with_ascii_case(&entry.name, ".ncz")
+            && !direct.contains(&(entry.offset, entry.size))
+    }) {
         bail!(
             "Unsupported nested NCZ member cannot be restored safely: {}",
             entry.name
         );
     }
-    Ok(entries)
+    Ok(RestoreInventory { leaves, direct })
+}
+
+/// In a mixed container the direct writer copies a nested raw partition
+/// opaquely. Verify any known leaf not visited by that writer before copying
+/// it. The caller holds a stable source through the final publication.
+fn verify_opaque_restore_members<R: Read + Seek>(
+    source: &mut R,
+    inventory: &RestoreInventory,
+    verification: Option<(&ExpectedNcas, Option<&KeySet>)>,
+    cancel: &AtomicBool,
+    log: &mut dyn FnMut(String),
+) -> Result<()> {
+    let Some((expected, keys)) = verification else {
+        return Ok(());
+    };
+    let mut scratch = Vec::new();
+    for entry in &inventory.leaves {
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+        if inventory.direct.contains(&(entry.offset, entry.size)) {
+            continue;
+        }
+        let Some(record) = expected.get(&entry.name.to_ascii_lowercase()) else {
+            continue;
+        };
+        if scratch.is_empty() {
+            scratch = crate::memory_budget::try_zeroed::<u8>(2 * 1024 * 1024)?;
+        }
+        let result = crate::ops::ncz_integrity::verify_raw_member_region(
+            source,
+            entry.offset,
+            entry.size,
+            record,
+            keys,
+            &mut scratch,
+            cancel,
+        )?;
+        if result != NczVerification::Exact {
+            log(format!(
+                "Verified historical opaque NCA: {} ({result:?})",
+                entry.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn transform_xci_staged(
@@ -284,7 +332,8 @@ fn transform_xci_staged(
     let (root, header_base) = hfs0::find_xci_root_with_header_base(input)?;
     let mut source = BufReader::with_capacity(8 * 1024 * 1024, file);
     if compress.is_none() {
-        validated_restore_entries(input, &mut source, input_size, &root, cancel)?;
+        let inventory = validated_restore_entries(&mut source, input_size, &root, cancel)?;
+        verify_opaque_restore_members(&mut source, &inventory, verification, cancel, log)?;
     }
     let out_parent = output.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(out_parent)?;
@@ -833,6 +882,120 @@ mod raw_integrity_tests {
                         .to_string_lossy()
                         .starts_with("nsrp_xcz_")
                 }));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage8701_opaque_raw_members_cannot_bypass_known_cnmt() -> Result<()> {
+        for root_leaf in [false, true] {
+            for mixed in [false, true] {
+                let temp = tempfile::tempdir()?;
+                let raw = vec![0x62; NCZ_HEADER_SIZE + 4096];
+                let raw_path = temp.path().join("opaque.nca");
+                fs::write(&raw_path, &raw)?;
+                let mut root_members = Vec::new();
+                let mut secure_members = Vec::new();
+                if root_leaf {
+                    root_members.push(("opaque.nca".into(), raw_path));
+                } else {
+                    let nested = temp.path().join("nested.hfs0");
+                    hfs0::build_from_paths_layout(
+                        &[("opaque.nca".into(), raw_path)],
+                        &nested,
+                        0x200,
+                        1,
+                    )?;
+                    secure_members.push(("nested".into(), nested));
+                }
+                if mixed {
+                    let ncz = temp.path().join("direct.ncz");
+                    fs::write(
+                        &ncz,
+                        build_streaming(
+                            &raw[..NCZ_HEADER_SIZE],
+                            &raw[NCZ_HEADER_SIZE..],
+                            &[NczSection {
+                                offset: NCZ_HEADER_SIZE as u64,
+                                size: 4096,
+                                crypto_type: ENC_NONE,
+                                crypto_key: [0; 16],
+                                crypto_counter: [0; 16],
+                            }],
+                            3,
+                        )?,
+                    )?;
+                    secure_members.push(("direct.ncz".into(), ncz));
+                }
+                if !secure_members.is_empty() {
+                    let secure = temp.path().join("secure.hfs0");
+                    hfs0::build_from_paths_layout(&secure_members, &secure, 0x200, 1)?;
+                    root_members.push(("secure".into(), secure));
+                }
+                let root = temp.path().join("root.hfs0");
+                hfs0::build_from_paths_layout(&root_members, &root, 0x200, 1)?;
+                let mut bytes = vec![0; 0x200];
+                bytes[0x100..0x104].copy_from_slice(b"HEAD");
+                bytes[0x130..0x138].copy_from_slice(&0x200u64.to_le_bytes());
+                bytes.extend_from_slice(&fs::read(root)?);
+                let input = temp.path().join("source.xcz");
+                fs::write(&input, &bytes)?;
+                let output = temp.path().join("output.xci");
+                let record = ExpectedNca {
+                    hash: Sha256::digest(&raw).into(),
+                    size: raw.len() as u64,
+                    title_id: None,
+                };
+                for staged in [false, true] {
+                    let cancel = AtomicBool::new(false);
+                    let run = |expected: &ExpectedNcas| {
+                        if staged {
+                            transform_xci_staged(
+                                &input,
+                                &output,
+                                None,
+                                Some((expected, None)),
+                                &cancel,
+                                &mut |_| {},
+                                &mut |_| {},
+                            )
+                        } else {
+                            streaming::transform_xci_streamed(
+                                &input,
+                                &output,
+                                None,
+                                Some((expected, None)),
+                                &cancel,
+                                &mut |_| {},
+                                &mut |_| {},
+                            )
+                        }
+                    };
+                    let expected = ExpectedNcas::from([("opaque.nca".into(), record.clone())]);
+                    run(&expected)?;
+                    assert_eq!(read_member(&output, "opaque.nca")?, raw);
+                    if mixed {
+                        assert_eq!(read_member(&output, "direct.nca")?, raw);
+                    }
+                    let previous = fs::read(&output)?;
+                    for wrong in [
+                        ExpectedNca {
+                            size: record.size + 1,
+                            ..record.clone()
+                        },
+                        ExpectedNca {
+                            hash: [0x71; 32],
+                            ..record.clone()
+                        },
+                    ] {
+                        let err = run(&ExpectedNcas::from([("opaque.nca".into(), wrong)]))
+                            .expect_err("Opaque raw CNMT mismatch must not publish");
+                        assert!(crate::integrity::is_mismatch(&err));
+                        assert_eq!(fs::read(&output)?, previous);
+                    }
+                    assert_eq!(fs::read(&input)?, bytes);
+                }
             }
         }
         Ok(())

@@ -175,10 +175,15 @@ pub(super) fn transform_xci_streamed(
     let input_size = stamp.length;
     let (root, header_base) = hfs0::find_xci_root_with_header_base(input)?;
     let mut source = BufReader::with_capacity(COPY_BUFFER, file);
-    let restore_entries = if compress.is_none() {
-        super::validated_restore_entries(input, &mut source, input_size, &root, cancel)?
+    let restore_inventory = if compress.is_none() {
+        Some(super::validated_restore_entries(
+            &mut source,
+            input_size,
+            &root,
+            cancel,
+        )?)
     } else {
-        Vec::new()
+        None
     };
     let output_parent = output.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(output_parent)?;
@@ -256,7 +261,11 @@ pub(super) fn transform_xci_streamed(
             // Use the same bounded leaf traversal as CNMT discovery. Raw
             // content inside a deeper HFS0 must not evade its known digest
             // merely because the direct transformer keeps that partition.
-            for entry in &restore_entries {
+            for entry in restore_inventory
+                .as_ref()
+                .into_iter()
+                .flat_map(|i| &i.leaves)
+            {
                 if let Some((name, record)) =
                     expected.get_key_value(&entry.name.to_ascii_lowercase())
                 {
@@ -309,7 +318,9 @@ pub(super) fn transform_xci_streamed(
         progress(1.0);
         return Ok(stats);
     }
-    drop(restore_entries);
+    if let Some(inventory) = restore_inventory {
+        super::verify_opaque_restore_members(&mut source, &inventory, verification, cancel, log)?;
+    }
     let payload = root.entries.iter().map(|e| e.size).sum::<u64>().max(1);
     let mut root_done = 0u64;
     let root_names = root

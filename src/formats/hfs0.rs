@@ -101,12 +101,15 @@ impl Hfs0Index {
                 .is_some_and(|end| end <= file_size),
             "HFS0 index outside its bounded region"
         );
-        let mut raw = vec![0u8; count as usize * 64];
+        let mut raw = crate::memory_budget::try_zeroed::<u8>(count as usize * 64)?;
         reader.read_exact(&mut raw)?;
-        let mut strings = vec![0u8; string_size as usize];
+        let mut strings = crate::memory_budget::try_zeroed::<u8>(string_size as usize)?;
         reader.read_exact(&mut strings)?;
         let data_start = reader.stream_position()?;
-        let mut entries = Vec::with_capacity(count as usize);
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(count as usize)
+            .context("HFS0 entry allocation failed")?;
         let mut seen = HashSet::new();
         for i in 0..count as usize {
             let p = &raw[i * 64..(i + 1) * 64];
@@ -238,22 +241,44 @@ pub fn collect_leaf_entries(
     let mut file = BufReader::new(File::open(path)?);
     let size = file.get_ref().metadata()?.len();
     let root = find_xci_root(path)?;
+    collect_leaf_entries_from(
+        &mut file,
+        size,
+        &root,
+        skip_system_partitions,
+        &AtomicBool::new(false),
+    )
+}
+
+/// Walk the same already-validated root and source handle used by a restore.
+/// This avoids a second root search and permits cancellation during traversal.
+pub(crate) fn collect_leaf_entries_from<R: Read + Seek>(
+    reader: &mut R,
+    size: u64,
+    root: &Hfs0Index,
+    skip_system_partitions: bool,
+    cancel: &AtomicBool,
+) -> Result<Vec<(String, u64, u64)>> {
     let mut out = Vec::new();
     let mut visited = HashSet::new();
+    #[allow(clippy::too_many_arguments)]
     fn walk<R: Read + Seek>(
         reader: &mut R,
         file_size: u64,
-        index: Hfs0Index,
+        index: &Hfs0Index,
         depth: usize,
         skip_system: bool,
         visited: &mut HashSet<u64>,
         out: &mut Vec<(String, u64, u64)>,
+        cancel: &AtomicBool,
     ) -> Result<()> {
+        ensure!(!cancel.load(Ordering::Relaxed), "HFS0 traversal cancelled");
         ensure!(
             depth <= 8 && visited.len() < 16_384 && visited.insert(index.base),
             "HFS0 nested partition traversal limit or duplicate extent"
         );
-        for entry in index.entries {
+        for entry in &index.entries {
+            ensure!(!cancel.load(Ordering::Relaxed), "HFS0 traversal cancelled");
             let abs = index.data_start + entry.offset;
             let lower = entry.name.to_ascii_lowercase();
             if skip_system && matches!(lower.as_str(), "update" | "logo" | "normal") {
@@ -265,25 +290,36 @@ pub fn collect_leaf_entries(
                 || lower.ends_with(".cert")
             {
                 ensure!(out.len() < 200_000, "HFS0 leaf count limit exceeded");
-                out.push((entry.name, abs, entry.size));
+                out.push((entry.name.clone(), abs, entry.size));
                 continue;
             }
             if let Some(sub) = Hfs0Index::read_partition_index(reader, abs, entry.size, file_size)?
             {
-                walk(reader, file_size, sub, depth + 1, skip_system, visited, out)?;
+                walk(
+                    reader,
+                    file_size,
+                    &sub,
+                    depth + 1,
+                    skip_system,
+                    visited,
+                    out,
+                    cancel,
+                )?;
             }
         }
         Ok(())
     }
     walk(
-        &mut file,
+        reader,
         size,
         root,
         0,
         skip_system_partitions,
         &mut visited,
         &mut out,
+        cancel,
     )?;
+    ensure!(!cancel.load(Ordering::Relaxed), "HFS0 traversal cancelled");
     Ok(out)
 }
 

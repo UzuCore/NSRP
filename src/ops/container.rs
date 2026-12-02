@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::HashSet,
     fs,
-    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{BufReader, BufWriter, Read, Seek, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -163,12 +163,42 @@ pub(crate) fn copy_region_atomic_checked<R: Read + Seek>(
     cancel: &AtomicBool,
     before_publish: impl FnOnce(&R) -> Result<()>,
 ) -> Result<()> {
+    copy_region_atomic_verified(
+        source,
+        offset,
+        size,
+        destination,
+        scratch,
+        None,
+        None,
+        cancel,
+        &mut |_, _| {},
+        before_publish,
+    )
+    .map(|_| ())
+}
+
+/// Fused raw copy and known CNMT verification. Raw and compressed extraction
+/// both use a private destination stage; unknown auxiliary entries use the
+/// same bounded copy without a digest. Avoid a second large writer buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_region_atomic_verified<R: Read + Seek>(
+    source: &mut R,
+    offset: u64,
+    size: u64,
+    destination: &Path,
+    scratch: &mut [u8],
+    expected: Option<&crate::ops::ncz_integrity::ExpectedNca>,
+    keys: Option<&crate::keys::KeySet>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
+    before_publish: impl FnOnce(&R) -> Result<()>,
+) -> Result<Option<crate::ops::ncz_integrity::NczVerification>> {
     ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
     ensure!(!scratch.is_empty(), "Extraction buffer is empty");
     offset
         .checked_add(size)
         .context("Extraction extent overflow")?;
-    source.seek(SeekFrom::Start(offset))?;
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -178,18 +208,14 @@ pub(crate) fn copy_region_atomic_checked<R: Read + Seek>(
     let mut stage = tempfile::Builder::new()
         .prefix("nsrp_extract_entry_")
         .tempfile_in(parent)?;
-    {
-        let mut out = BufWriter::with_capacity(scratch.len(), stage.as_file_mut());
-        let mut left = size;
-        while left > 0 {
-            ensure!(!cancel.load(Ordering::Relaxed), "Extraction cancelled");
-            let count = left.min(scratch.len() as u64) as usize;
-            source.read_exact(&mut scratch[..count])?;
-            out.write_all(&scratch[..count])?;
-            left -= count as u64;
-        }
+    let verified = {
+        let mut out = BufWriter::with_capacity(0, stage.as_file_mut());
+        let verified = crate::ops::ncz_integrity::copy_raw_member_verified_with_progress(
+            source, offset, size, &mut out, expected, keys, scratch, cancel, progress,
+        )?;
         out.flush()?;
-    }
+        verified
+    };
     ensure!(
         stage.as_file().metadata()?.len() == size,
         "Extracted file length mismatch"
@@ -201,7 +227,7 @@ pub(crate) fn copy_region_atomic_checked<R: Read + Seek>(
         .persist(destination)
         .map_err(|err| err.error)
         .context("Extraction atomic publication failed")?;
-    Ok(())
+    Ok(verified)
 }
 
 pub fn extract_entry(
@@ -328,6 +354,73 @@ mod tests {
         );
         assert_eq!(fs::read(src)?, b"0123456789");
         assert_eq!(fs::read(alias)?, b"0123456789");
+        Ok(())
+    }
+
+    #[test]
+    fn stage8751_verified_raw_extraction_rejects_corruption_and_cancel() -> Result<()> {
+        use crate::ops::ncz_integrity::{ExpectedNca, NczVerification};
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("raw.nca");
+        fs::write(&output, b"previous")?;
+        let bytes = [0x61; 8192];
+        let record = ExpectedNca {
+            hash: Sha256::digest(bytes).into(),
+            size: bytes.len() as u64,
+            title_id: None,
+        };
+        let mut wrong = record.clone();
+        wrong.hash[0] ^= 1;
+        let cancel = AtomicBool::new(false);
+        let mut source = std::io::Cursor::new(bytes);
+        let result = copy_region_atomic_verified(
+            &mut source,
+            0,
+            bytes.len() as u64,
+            &output,
+            &mut [0; 1024],
+            Some(&wrong),
+            None,
+            &cancel,
+            &mut |_, _| {},
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(crate::integrity::is_mismatch(&result));
+        assert_eq!(fs::read(&output)?, b"previous");
+        let result = copy_region_atomic_verified(
+            &mut source,
+            0,
+            bytes.len() as u64,
+            &output,
+            &mut [0; 1024],
+            Some(&record),
+            None,
+            &cancel,
+            &mut |_, _| cancel.store(true, Ordering::Relaxed),
+            |_| Ok(()),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&output)?, b"previous");
+        cancel.store(false, Ordering::Relaxed);
+        assert_eq!(
+            copy_region_atomic_verified(
+                &mut source,
+                0,
+                bytes.len() as u64,
+                &output,
+                &mut [0; 1024],
+                Some(&record),
+                None,
+                &cancel,
+                &mut |_, _| {},
+                |_| Ok(()),
+            )?,
+            Some(NczVerification::Exact)
+        );
+        assert_eq!(fs::read(&output)?, bytes);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
     }
 
