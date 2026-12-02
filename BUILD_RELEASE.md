@@ -52,6 +52,16 @@ Some hacbuild references cover only a prefix. The comparison validates both
 declared digests before excluding only the corresponding root hash metadata
 and unsigned signature filler; layout and payload bytes must match exactly.
 The generic HFS0/NCZ writer retains its own hash policy.
+Recursive XCZ restoration now handles root and deeply nested NCZ leaves
+within the bounded HFS0 traversal limits. The recursive plan preflights
+decoded sizes and names, rebuilds only affected ancestors, verifies known
+CNMT digests while restoring or copying, and preserves opaque unchanged
+subtrees including padding. The historical compatibility staging switch
+routes deeper compressed layouts to this same streaming implementation;
+it is not an independent nested-writer reference. This uses the existing
+generic conversion header/hash policy, not a claim of universal physical
+gamecard compatibility. Compression uses validated immutable CTR span
+indexes for fragmented BKTR without changing codec parameters.
 Standalone compressed RomFS uses the bounded mapping reader only with the
 supported geometry; multiple standard metadata sections are accepted only
 when exactly one contains CNMT. These are fixture-verified improvements,

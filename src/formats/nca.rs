@@ -973,6 +973,53 @@ pub fn make_ncz_plan_from_reader<R: Read + Seek>(
     })
 }
 
+/// Validated view of a compression plan's immutable CTR extents. Generated
+/// plans are sorted/nonoverlapping (including fragmented BKTR). Select only
+/// intersecting extents in O(log n + k) per chunk, instead of scanning the
+/// whole mapping table for every MiB of a large Program NCA.
+#[derive(Clone, Copy)]
+pub(crate) struct CryptoSpanIndex<'a> {
+    spans: &'a [CryptoSpan],
+    ordered: bool,
+}
+impl<'a> CryptoSpanIndex<'a> {
+    pub(crate) fn new(spans: &'a [CryptoSpan], extent: u64) -> Result<Self> {
+        let mut end = 0;
+        let mut ordered = true;
+        for span in spans {
+            let next = span
+                .offset
+                .checked_add(span.size)
+                .context("NCA crypto span overflow")?;
+            ensure!(next <= extent, "NCA crypto span exceeds source");
+            ordered &= span.offset >= end;
+            end = next;
+        }
+        // Preserve the public helper's semantics for hand-built plans that
+        // contain overlapping or unordered ranges. Real NCA plans use the
+        // logarithmic path and do not allocate another table.
+        Ok(Self { spans, ordered })
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+    pub(crate) fn apply(self, chunk: &mut [u8], absolute: u64) -> Result<()> {
+        let end = absolute
+            .checked_add(chunk.len() as u64)
+            .context("chunk range overflow")?;
+        let spans = if self.ordered {
+            let first = self
+                .spans
+                .partition_point(|span| span.offset + span.size <= absolute);
+            let count = self.spans[first..].partition_point(|span| span.offset < end);
+            &self.spans[first..first + count]
+        } else {
+            self.spans
+        };
+        decrypt_chunk_in_place(chunk, absolute, spans)
+    }
+}
+
 pub fn decrypt_chunk_in_place(
     chunk: &mut [u8],
     absolute_offset: u64,
@@ -1032,6 +1079,85 @@ mod tests {
             prod,
             title: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn stage9351_indexed_crypto_matches_linear_fragmented_and_unordered() -> Result<()> {
+        let spans = (0..8192u64)
+            .map(|i| CryptoSpan {
+                offset: 0x4000 + i * 97,
+                size: 73,
+                key: [i as u8; 16],
+                counter: [((i / 3) % 251) as u8; 16],
+            })
+            .collect::<Vec<_>>();
+        let extent = 0x4000 + 8192 * 97;
+        let indexed = CryptoSpanIndex::new(&spans, extent)?;
+        for (offset, len) in [
+            (0, 0),
+            (0x3ff1, 113),
+            (0x4000 + 7000 * 97 + 17, 1111),
+            (0x4000 + 4095 * 97 - 29, 5733),
+            (extent - 101, 101),
+            (extent, 17),
+        ] {
+            let mut actual = vec![0x5a; len];
+            let mut reference = actual.clone();
+            decrypt_chunk_in_place(&mut reference, offset, &spans)?;
+            indexed.apply(&mut actual, offset)?;
+            assert_eq!(actual, reference);
+        }
+        let unordered = vec![spans[10].clone(), spans[3].clone(), spans[10].clone()];
+        let mut actual = [0x93; 4096];
+        let mut reference = actual;
+        decrypt_chunk_in_place(&mut reference, 0x4000, &unordered)?;
+        CryptoSpanIndex::new(&unordered, extent)?.apply(&mut actual, 0x4000)?;
+        assert_eq!(actual, reference);
+        assert!(CryptoSpanIndex::new(&spans, 0x4000).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "synthetic fragmented CTR lookup benchmark; separate from regression suite"]
+    fn stage9352_indexed_crypto_lookup_benchmark() -> Result<()> {
+        let spans = (0..32768u64)
+            .map(|i| CryptoSpan {
+                offset: i * 8192,
+                size: 4096,
+                key: [0x31; 16],
+                counter: [i as u8; 16],
+            })
+            .collect::<Vec<_>>();
+        let index = CryptoSpanIndex::new(&spans, 32768 * 8192)?;
+        let mut expected = None;
+        for indexed in [false, true, true, false] {
+            let start = std::time::Instant::now();
+            let mut digest = Sha256::new();
+            for i in (0..32768u64).step_by(11) {
+                let offset = i * 8192 + 3977;
+                let mut data = [0x47; 256];
+                if indexed {
+                    index.apply(&mut data, offset)?;
+                } else {
+                    decrypt_chunk_in_place(&mut data, offset, &spans)?;
+                }
+                digest.update(data);
+            }
+            let hash: [u8; 32] = digest.finalize().into();
+            if let Some(expected) = expected {
+                assert_eq!(hash, expected);
+            } else {
+                expected = Some(hash);
+            }
+            println!(
+                "STAGE9352_CRYPTO indexed={indexed} spans={} queries={} elapsed_us={} digest={}",
+                spans.len(),
+                32768u64.div_ceil(11),
+                start.elapsed().as_micros(),
+                hex::encode(hash)
+            );
+        }
+        Ok(())
     }
 
     #[test]

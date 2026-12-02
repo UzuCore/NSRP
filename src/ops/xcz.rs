@@ -219,11 +219,12 @@ fn transform_xci(
 mod streaming;
 
 /// Both writers transform direct members of gamecard partitions. Record
-/// exactly which leaf extents they visit and refuse compressed leaves
-/// outside that depth. Opaque raw leaves still need their known digest.
+/// exactly which leaf extents they visit. Deeper compressed leaves require
+/// the bounded recursive streaming writer; raw opaque leaves still need verification.
 struct RestoreInventory {
     leaves: Vec<crate::ops::container::ContainerEntry>,
     direct: std::collections::HashSet<(u64, u64)>,
+    requires_recursive: bool,
 }
 
 fn validated_restore_entries<R: Read + Seek>(
@@ -260,16 +261,15 @@ fn validated_restore_entries<R: Read + Seek>(
             }
         }
     }
-    if let Some(entry) = leaves.iter().find(|entry| {
+    let requires_recursive = leaves.iter().any(|entry| {
         crate::formats::name::ends_with_ascii_case(&entry.name, ".ncz")
             && !direct.contains(&(entry.offset, entry.size))
-    }) {
-        bail!(
-            "Unsupported nested NCZ member cannot be restored safely: {}",
-            entry.name
-        );
-    }
-    Ok(RestoreInventory { leaves, direct })
+    });
+    Ok(RestoreInventory {
+        leaves,
+        direct,
+        requires_recursive,
+    })
 }
 
 /// In a mixed container the direct writer copies a nested raw partition
@@ -333,6 +333,25 @@ fn transform_xci_staged(
     let mut source = BufReader::with_capacity(8 * 1024 * 1024, file);
     if compress.is_none() {
         let inventory = validated_restore_entries(&mut source, input_size, &root, cancel)?;
+        if inventory.requires_recursive {
+            // The historical staged implementation only understands the
+            // usual gamecard partition depth. Use the same recursive writer
+            // with this stable source instead of silently skipping leaves.
+            log("Nested NCZ: using recursive native streaming restore".into());
+            return streaming::restore_recursive(
+                input,
+                output,
+                &mut source,
+                &stamp,
+                &root,
+                header_base,
+                &inventory,
+                verification,
+                cancel,
+                progress,
+                log,
+            );
+        }
         verify_opaque_restore_members(&mut source, &inventory, verification, cancel, log)?;
     }
     let out_parent = output.parent().unwrap_or_else(|| Path::new("."));
@@ -785,7 +804,7 @@ mod raw_integrity_tests {
     }
 
     #[test]
-    fn xcz_restore_rejects_unreachable_ncz_in_both_writers_before_copying() -> Result<()> {
+    fn stage9401_recursive_restore_verifies_root_and_nested_members() -> Result<()> {
         for placement in ["deep_only", "direct_and_deep", "root_leaf"] {
             let temp = tempfile::tempdir()?;
             let raw = vec![0x42; NCZ_HEADER_SIZE + 4096];
@@ -805,10 +824,22 @@ mod raw_integrity_tests {
                     3,
                 )?,
             )?;
+            // An unchanged sibling contains a known raw NCA and deliberate
+            // noncanonical trailing padding that must remain byte-identical.
+            let retained = temp.path().join("retained.nca");
+            fs::write(&retained, &raw)?;
+            let keep = temp.path().join("keep.hfs0");
+            hfs0::build_from_paths_layout(&[("retained.nca".into(), retained)], &keep, 0x200, 1)?;
+            let mut keep_bytes = fs::read(&keep)?;
+            keep_bytes.extend_from_slice(b"opaque padding 123");
+            fs::write(&keep, &keep_bytes)?;
             let root = temp.path().join("root.hfs0");
             if placement == "root_leaf" {
                 hfs0::build_from_paths_layout(
-                    &[("root.ncz".into(), packed.clone())],
+                    &[
+                        ("root.ncz".into(), packed.clone()),
+                        ("keep".into(), keep.clone()),
+                    ],
                     &root,
                     0x200,
                     1,
@@ -821,16 +852,23 @@ mod raw_integrity_tests {
                     0x200,
                     1,
                 )?;
+                let deep = temp.path().join("level2.hfs0");
+                hfs0::build_from_paths_layout(&[("second-level".into(), nested)], &deep, 0x200, 1)?;
                 let mut members = Vec::new();
                 if placement == "direct_and_deep" {
                     // A direct NCZ would take the transform path, so the
                     // guard must cover more than unchanged-container copies.
                     members.push(("direct.ncz".into(), packed.clone()));
                 }
-                members.push(("nested".into(), nested));
+                members.push(("nested".into(), deep));
                 let secure = temp.path().join("secure.hfs0");
                 hfs0::build_from_paths_layout(&members, &secure, 0x200, 1)?;
-                hfs0::build_from_paths_layout(&[("secure".into(), secure)], &root, 0x200, 1)?;
+                hfs0::build_from_paths_layout(
+                    &[("secure".into(), secure), ("keep".into(), keep.clone())],
+                    &root,
+                    0x200,
+                    1,
+                )?;
             }
             let mut original = vec![0u8; 0x200];
             original[0x100..0x104].copy_from_slice(b"HEAD");
@@ -845,10 +883,190 @@ mod raw_integrity_tests {
             );
             let output = temp.path().join("previous.xci");
             let previous = b"previous complete output";
+            let record = ExpectedNca {
+                size: raw.len() as u64,
+                hash: Sha256::digest(&raw).into(),
+                title_id: None,
+            };
+            let mut expected = ExpectedNcas::from([("retained.nca".into(), record.clone())]);
+            let decoded_name = if placement == "root_leaf" {
+                "root.nca"
+            } else {
+                "deep.nca"
+            };
+            expected.insert(decoded_name.into(), record.clone());
+            if placement == "direct_and_deep" {
+                expected.insert("direct.nca".into(), record.clone());
+            }
+            let count = if placement == "direct_and_deep" { 2 } else { 1 };
             for staged in [false, true] {
                 fs::write(&output, previous)?;
                 let cancel = AtomicBool::new(false);
-                let mut progressed = false;
+                let run = |expected: &ExpectedNcas, progress: &mut dyn FnMut(f32)| {
+                    if staged {
+                        transform_xci_staged(
+                            &input,
+                            &output,
+                            None,
+                            Some((expected, None)),
+                            &cancel,
+                            progress,
+                            &mut |_| {},
+                        )
+                    } else {
+                        streaming::transform_xci_streamed(
+                            &input,
+                            &output,
+                            None,
+                            Some((expected, None)),
+                            &cancel,
+                            progress,
+                            &mut |_| {},
+                        )
+                    }
+                };
+                let mut reports = Vec::new();
+                let stats = run(&expected, &mut |p| reports.push(p))?;
+                assert_eq!(stats.ncz_count, count);
+                assert!(reports.windows(2).all(|w| w[0] <= w[1]));
+                assert_eq!(reports.last(), Some(&1.0));
+                assert_eq!(read_member(&output, decoded_name)?, raw);
+                assert_eq!(read_member(&output, "retained.nca")?, raw);
+                if count == 2 {
+                    assert_eq!(read_member(&output, "direct.nca")?, raw);
+                }
+                assert!(
+                    list_entries(&output, false)?
+                        .iter()
+                        .all(|e| !e.name.ends_with(".ncz"))
+                );
+                let restored = fs::read(&output)?;
+                let idx = hfs0::find_xci_root(&output)?;
+                let keep_entry = idx.entry("keep").unwrap();
+                let pos = (idx.data_start + keep_entry.offset) as usize;
+                assert_eq!(&restored[pos..pos + keep_entry.size as usize], &keep_bytes);
+                assert_eq!(
+                    u64::from_le_bytes(restored[0x138..0x140].try_into()?),
+                    restored.len() as u64 - idx.base
+                );
+                assert_eq!(
+                    &restored[0x140..0x160],
+                    Sha256::digest(&restored[idx.base as usize..]).as_slice()
+                );
+                assert_eq!(stats.output_size, restored.len() as u64);
+                fn verify_tree<R: Read + Seek>(
+                    reader: &mut R,
+                    idx: &Hfs0Index,
+                    length: u64,
+                ) -> Result<()> {
+                    for entry in &idx.entries {
+                        let offset = idx.data_start + entry.offset;
+                        reader.seek(SeekFrom::Start(offset))?;
+                        let mut head = vec![0u8; entry.hash_target_size as usize];
+                        assert!(head.len() <= 0x200 && head.len() as u64 <= entry.size);
+                        reader.read_exact(&mut head)?;
+                        assert_eq!(
+                            Sha256::digest(&head).as_slice(),
+                            entry.hash,
+                            "{}",
+                            entry.name
+                        );
+                        if ![".nca", ".ncz", ".tik", ".cert"]
+                            .iter()
+                            .any(|suffix| entry.name.ends_with(suffix))
+                            && let Some(sub) =
+                                Hfs0Index::read_partition_index(reader, offset, entry.size, length)?
+                        {
+                            verify_tree(reader, &sub, length)?;
+                        }
+                    }
+                    Ok(())
+                }
+                verify_tree(
+                    &mut std::io::Cursor::new(&restored),
+                    &idx,
+                    restored.len() as u64,
+                )?;
+                for name in [decoded_name, "retained.nca"] {
+                    let mut invalid = expected.clone();
+                    invalid.get_mut(name).unwrap().hash = [0x91; 32];
+                    assert!(run(&invalid, &mut |_| {}).is_err());
+                    assert_eq!(fs::read(&output)?, restored);
+                }
+                let mut invalid = expected.clone();
+                invalid.get_mut(decoded_name).unwrap().size += 1;
+                assert!(
+                    run(&invalid, &mut |_| panic!(
+                        "Invalid size reached payload write"
+                    ))
+                    .is_err()
+                );
+                assert_eq!(fs::read(&output)?, restored);
+                assert!(run(&expected, &mut |_| cancel.store(true, Ordering::Relaxed)).is_err());
+                assert_eq!(fs::read(&output)?, restored);
+                assert_eq!(fs::read(&input)?, original);
+                assert!(fs::read_dir(temp.path())?.all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("nsrp_xcz_")
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage9402_recursive_restore_rejects_bad_depth_names_and_truncation() -> Result<()> {
+        for mode in ["depth", "collision", "truncated"] {
+            let temp = tempfile::tempdir()?;
+            let raw = vec![0x3b; NCZ_HEADER_SIZE + 65536];
+            let path = temp.path().join("source.ncz");
+            let mut encoded = build_streaming(
+                &raw[..NCZ_HEADER_SIZE],
+                &raw[NCZ_HEADER_SIZE..],
+                &[NczSection {
+                    offset: NCZ_HEADER_SIZE as u64,
+                    size: 65536,
+                    crypto_type: ENC_NONE,
+                    crypto_key: [0; 16],
+                    crypto_counter: [0; 16],
+                }],
+                3,
+            )?;
+            if mode == "truncated" {
+                encoded.truncate(encoded.len() - 1);
+            }
+            fs::write(&path, encoded)?;
+            let mut members = vec![("payload.ncz".into(), path)];
+            if mode == "collision" {
+                let raw_path = temp.path().join("same.nca");
+                fs::write(&raw_path, &raw)?;
+                members.push(("payload.nca".into(), raw_path));
+            }
+            for i in 0..if mode == "depth" { 10 } else { 3 } {
+                let nested = temp.path().join(format!("part{i}.hfs0"));
+                hfs0::build_from_paths_layout(&members, &nested, 0x200, 1)?;
+                members = vec![(format!("part{i}"), nested)];
+            }
+            let root = temp.path().join("root.hfs0");
+            hfs0::build_from_paths_layout(&members, &root, 0x200, 1)?;
+            let mut bytes = vec![0; 0x200];
+            bytes[0x100..0x104].copy_from_slice(b"HEAD");
+            bytes[0x130..0x138].copy_from_slice(&0x200u64.to_le_bytes());
+            bytes.extend_from_slice(&fs::read(root)?);
+            let input = temp.path().join("source.xcz");
+            fs::write(&input, &bytes)?;
+            let output = temp.path().join("output.xci");
+            fs::write(&output, b"previous")?;
+            for staged in [false, true] {
+                let cancel = AtomicBool::new(false);
+                let mut progress = |_| {
+                    if mode != "truncated" {
+                        panic!("Bad structure wrote payload");
+                    }
+                };
                 let result = if staged {
                     transform_xci_staged(
                         &input,
@@ -856,7 +1074,7 @@ mod raw_integrity_tests {
                         None,
                         None,
                         &cancel,
-                        &mut |_| progressed = true,
+                        &mut progress,
                         &mut |_| {},
                     )
                 } else {
@@ -866,18 +1084,15 @@ mod raw_integrity_tests {
                         None,
                         None,
                         &cancel,
-                        &mut |_| progressed = true,
+                        &mut progress,
                         &mut |_| {},
                     )
                 };
-                let error = result.expect_err("Unsupported NCZ was preserved in restored XCI");
-                assert!(error.to_string().contains("Unsupported nested NCZ"));
-                assert!(!progressed, "Unsupported layout started a payload copy");
-                assert_eq!(fs::read(&output)?, previous);
-                assert_eq!(fs::read(&input)?, original);
-                assert!(fs::read_dir(temp.path())?.all(|entry| {
-                    !entry
-                        .unwrap()
+                assert!(result.is_err(), "{mode} / staged={staged}");
+                assert_eq!(fs::read(&output)?, b"previous");
+                assert_eq!(fs::read(&input)?, bytes);
+                assert!(fs::read_dir(temp.path())?.all(|e| {
+                    !e.unwrap()
                         .file_name()
                         .to_string_lossy()
                         .starts_with("nsrp_xcz_")

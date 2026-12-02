@@ -1,5 +1,5 @@
 use crate::formats::{
-    nca::{NczPlan, decrypt_chunk_in_place},
+    nca::{CryptoSpanIndex, NczPlan},
     ncz::{
         BLOCK_MAGIC, ENC_AES_CTR, ENC_AES_CTR_SKIP_LAYER_HASH, ENC_NONE, ENC_XTS, NCZ_HEADER_SIZE,
         NczBlockHeader, NczHeader, NczSection, STREAM_MAGIC, validated_ncz_body_size,
@@ -104,6 +104,7 @@ where
         nca_base.checked_add(nca_size).is_some(),
         "NCZ source extent overflow"
     );
+    let crypto = CryptoSpanIndex::new(&plan.crypto_spans, nca_size)?;
     out.write_all(&plan.original_bytes)?;
     write_section_table(&mut *out, &plan.sections)?;
     if block_mode {
@@ -111,7 +112,7 @@ where
             reader,
             nca_base,
             body_total,
-            plan,
+            crypto,
             out,
             level,
             threads,
@@ -125,7 +126,7 @@ where
             reader,
             nca_base,
             body_total,
-            plan,
+            crypto,
             out,
             level,
             threads,
@@ -1446,7 +1447,7 @@ fn write_stream_body<R, W, F>(
     reader: &mut R,
     nca_base: u64,
     body_total: u64,
-    plan: &NczPlan,
+    crypto: CryptoSpanIndex<'_>,
     out: &mut W,
     level: i32,
     threads: usize,
@@ -1508,7 +1509,7 @@ where
         reader.read_exact(&mut buffer[..take])?;
         ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
         let absolute = NCZ_HEADER_SIZE as u64 + processed;
-        decrypt_chunk_in_place(&mut buffer[..take], absolute, &plan.crypto_spans)?;
+        crypto.apply(&mut buffer[..take], absolute)?;
         if let Some(hasher) = &mut hasher {
             hasher.update(&buffer[..take]);
         }
@@ -1556,7 +1557,7 @@ fn write_single_block_body<R, W, F>(
     reader: &mut R,
     nca_base: u64,
     body_total: u64,
-    plan: &NczPlan,
+    crypto: CryptoSpanIndex<'_>,
     out: &mut W,
     level: i32,
     long_mode: bool,
@@ -1576,7 +1577,7 @@ where
     reader.seek(SeekFrom::Start(nca_base + NCZ_HEADER_SIZE as u64))?;
     reader.read_exact(&mut plain)?;
     ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
-    decrypt_chunk_in_place(&mut plain, NCZ_HEADER_SIZE as u64, &plan.crypto_spans)?;
+    crypto.apply(&mut plain, NCZ_HEADER_SIZE as u64)?;
     let digest = calculate_plaintext_digest.then(|| Sha256::digest(&plain).into());
     let mut compressor = zstd::bulk::Compressor::new(level)?;
     if long_mode {
@@ -1609,7 +1610,7 @@ fn write_block_body<R, W, F>(
     reader: &mut R,
     nca_base: u64,
     body_total: u64,
-    plan: &NczPlan,
+    crypto: CryptoSpanIndex<'_>,
     out: &mut W,
     level: i32,
     threads: usize,
@@ -1636,7 +1637,7 @@ where
             reader,
             nca_base,
             body_total,
-            plan,
+            crypto,
             out,
             level,
             long_mode,
@@ -1667,7 +1668,7 @@ where
     // Unhashed package encoding does not need the ordered plaintext digest.
     // Each independent CTR range can therefore be decrypted in its worker.
     let parallel_decrypt =
-        inline && worker_count > 1 && !calculate_plaintext_digest && !plan.crypto_spans.is_empty();
+        inline && worker_count > 1 && !calculate_plaintext_digest && !crypto.is_empty();
     // Reuse only common thread pools, never per-operation codec state.
     let local_pool;
     let pool = if let Some(pool) = shared_block_pool(worker_count) {
@@ -1762,7 +1763,7 @@ where
             reader.read_exact(&mut slot.plain[..take])?;
             ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
             if !parallel_decrypt {
-                decrypt_chunk_in_place(&mut slot.plain[..take], absolute, &plan.crypto_spans)?;
+                crypto.apply(&mut slot.plain[..take], absolute)?;
             }
             if let Some(hasher) = &mut hasher {
                 hasher.update(&slot.plain[..take]);
@@ -1785,11 +1786,7 @@ where
          -> Result<()> {
             ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
             if parallel_decrypt {
-                decrypt_chunk_in_place(
-                    &mut slot.plain[..slot.length],
-                    slot.absolute,
-                    &plan.crypto_spans,
-                )?;
+                crypto.apply(&mut slot.plain[..slot.length], slot.absolute)?;
                 ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
             }
             slot.encoded.clear();
@@ -2295,7 +2292,7 @@ mod stage14_tests {
                 &mut Cursor::new(&raw),
                 0,
                 body.len() as u64,
-                &plan,
+                CryptoSpanIndex::new(&plan.crypto_spans, raw.len() as u64)?,
                 &mut encoded,
                 22,
                 16,
@@ -2864,7 +2861,7 @@ mod stage14_tests {
             };
         }
         let digest: [u8; 32] = Sha256::digest(&nca[NCZ_HEADER_SIZE..]).into();
-        decrypt_chunk_in_place(&mut nca[NCZ_HEADER_SIZE..], base, &spans)?;
+        crate::formats::nca::decrypt_chunk_in_place(&mut nca[NCZ_HEADER_SIZE..], base, &spans)?;
         let plan = NczPlan {
             original_bytes: nca[..NCZ_HEADER_SIZE].to_vec(),
             decrypted_recrypted_header: Vec::new(),

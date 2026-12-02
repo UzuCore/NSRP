@@ -185,7 +185,27 @@ pub(super) fn transform_xci_streamed(
     } else {
         None
     };
-    let output_parent = output.parent().unwrap_or_else(|| Path::new("."));
+    if let Some(inventory) = restore_inventory.as_ref()
+        && inventory.requires_recursive
+    {
+        return restore_recursive(
+            input,
+            output,
+            &mut source,
+            &stamp,
+            &root,
+            header_base,
+            inventory,
+            verification,
+            cancel,
+            progress,
+            log,
+        );
+    }
+    let output_parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(output_parent)?;
     let mut temporary = tempfile::Builder::new()
         .prefix("nsrp_xcz_stream_")
@@ -307,7 +327,9 @@ pub(super) fn transform_xci_streamed(
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
+        out.sync_all()?;
         crate::atomic_file::check_stable_input(input, source.get_ref(), &stamp)?;
+        crate::atomic_file::ensure_distinct_output([input], output)?;
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         temporary
             .persist(output)
@@ -636,7 +658,9 @@ pub(super) fn transform_xci_streamed(
     // Persist replaces an existing target atomically. Do not remove the old
     // output first: a failed rename (e.g. sharing violation) must leave it
     // intact. Temporary output is deleted automatically on earlier errors.
+    out.sync_all()?;
     crate::atomic_file::check_stable_input(input, source.get_ref(), &stamp)?;
+    crate::atomic_file::ensure_distinct_output([input], output)?;
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     temporary
         .persist(output)
@@ -645,6 +669,10 @@ pub(super) fn transform_xci_streamed(
     progress(1.0);
     Ok(stats)
 }
+
+#[path = "xcz_recursive.rs"]
+mod recursive;
+pub(super) use recursive::restore_recursive;
 
 #[cfg(test)]
 mod tests {

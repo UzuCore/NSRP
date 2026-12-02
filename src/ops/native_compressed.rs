@@ -659,7 +659,8 @@ fn expand_lz4_into(src: &[u8], expected: usize, out: &mut Vec<u8>) -> io::Result
     }
     out.clear();
     if out.capacity() < expected {
-        out.reserve(expected);
+        out.try_reserve_exact(expected)
+            .map_err(|_| io::Error::other("LZ4 output allocation failed"))?;
     }
     let mut at = 0usize;
     while at < src.len() {
@@ -826,6 +827,9 @@ impl<R: Read + Seek> Read for CompressedBktrReader<R> {
                     let scratch = &mut self.compressed_scratch;
                     let size = entry.physical_size as usize;
                     if scratch.len() < size {
+                        scratch
+                            .try_reserve_exact(size - scratch.len())
+                            .map_err(|_| io::Error::other("LZ4 input allocation failed"))?;
                         scratch.resize(size, 0);
                     }
                     let block = &mut scratch[..size];
