@@ -1573,6 +1573,7 @@ where
     ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
     let size = usize::try_from(body_total)?;
     ensure!((1..=MIB).contains(&size), "Invalid single-block NCZ body");
+    let mut out = CancelIo::new(out, cancel);
     let mut plain = try_zeroed::<u8>(size)?;
     reader.seek(SeekFrom::Start(nca_base + NCZ_HEADER_SIZE as u64))?;
     read_encode_chunk(reader, &mut plain, cancel)?;
@@ -1645,9 +1646,12 @@ where
             calculate_plaintext_digest,
         );
     }
+    // Cover header, payload and table backpatch I/O, including retry
+    // loops inside write_all and seek/stream_position after cancellation.
+    let mut out = CancelIo::new(out, cancel);
     out.write_all(BLOCK_MAGIC)?;
     let header_pos = out.stream_position()?;
-    write_zero_placeholder(out, 16 + block_count * 4, cancel)?;
+    write_zero_placeholder(&mut out, 16 + block_count * 4, cancel)?;
 
     reader.seek(SeekFrom::Start(nca_base + NCZ_HEADER_SIZE as u64))?;
     // Budget for both payload buffers and retained Zstd contexts even if
@@ -1929,7 +1933,7 @@ where
     out.write_all(&[2, 2, 0, EXP])?;
     out.write_i32::<LittleEndian>(block_count as i32)?;
     out.write_i64::<LittleEndian>(body_total as i64)?;
-    write_block_sizes(out, &compressed_sizes, cancel)?;
+    write_block_sizes(&mut out, &compressed_sizes, cancel)?;
     out.seek(SeekFrom::Start(eof))?;
     ensure!(!cancel.load(Ordering::Relaxed), "NCZ compression cancelled");
     Ok(hasher.map(|hash| hash.finalize().into()))
@@ -2860,6 +2864,91 @@ mod stage14_tests {
                 );
                 assert!(result.is_err());
                 assert_eq!(reader.calls, 1, "block={block}, body={body}, full={full}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stage11005_short_block_writes_never_retry_after_cancel() -> Result<()> {
+        struct StopWriter<'a> {
+            cursor: Cursor<Vec<u8>>,
+            cancel: &'a AtomicBool,
+            trigger: u64,
+            interrupted: bool,
+            stopped: bool,
+            calls_after_cancel: usize,
+        }
+        impl Write for StopWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.stopped {
+                    self.calls_after_cancel += 1;
+                } else if self.cursor.position() >= self.trigger && !bytes.is_empty() {
+                    self.stopped = true;
+                    self.cancel.store(true, Ordering::Relaxed);
+                    if self.interrupted {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                    return self.cursor.write(&bytes[..1]);
+                }
+                self.cursor.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for StopWriter<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.cursor.seek(pos)
+            }
+        }
+        for body in [4096usize, 2 * MIB + 1] {
+            let nca = vec![0x51; NCZ_HEADER_SIZE + body];
+            let plan = NczPlan {
+                original_bytes: nca[..NCZ_HEADER_SIZE].to_vec(),
+                decrypted_recrypted_header: Vec::new(),
+                section_key: [0; 16],
+                sections: vec![NczSection {
+                    offset: NCZ_HEADER_SIZE as u64,
+                    size: body as u64,
+                    crypto_type: ENC_NONE,
+                    crypto_key: [0; 16],
+                    crypto_counter: [0; 16],
+                }],
+                crypto_spans: Vec::new(),
+                content_type: 0,
+            };
+            let magic = (NCZ_HEADER_SIZE + 16 + 64) as u64;
+            for trigger in [magic, magic + 8] {
+                for interrupted in [false, true] {
+                    let cancel = AtomicBool::new(false);
+                    let mut out = StopWriter {
+                        cursor: Cursor::new(Vec::new()),
+                        cancel: &cancel,
+                        trigger,
+                        interrupted,
+                        stopped: false,
+                        calls_after_cancel: 0,
+                    };
+                    assert!(
+                        write_nca_region_to_ncz_unhashed(
+                            &mut Cursor::new(&nca),
+                            0,
+                            nca.len() as u64,
+                            &plan,
+                            &mut out,
+                            1,
+                            2,
+                            true,
+                            false,
+                            &cancel,
+                            |_, _| {},
+                        )
+                        .is_err()
+                    );
+                    assert!(out.stopped);
+                    assert_eq!(out.calls_after_cancel, 0);
+                }
             }
         }
         Ok(())
