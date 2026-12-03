@@ -370,26 +370,34 @@ impl SparseMap {
         let absolute = nca_base
             .checked_add(tree_at)
             .context("Sparse input position overflow")?;
-        let mut tree = crate::memory_budget::try_zeroed::<u8>(l.bytes)?;
+        absolute
+            .checked_add(l.bytes as u64)
+            .context("Sparse tree extent overflow")?;
         reader.seek(SeekFrom::Start(absolute))?;
         let mut counter = section.counter;
         counter[4..8].copy_from_slice(&(u32::from(l.generation) << 16).to_be_bytes());
-        // Bounded, cancel-aware metadata reads. Do not expose key bytes.
-        for (i, chunk) in tree.chunks_mut(1024 * 1024).enumerate() {
-            check_cancel(cancel)?;
-            reader.read_exact(chunk)?;
-            nca_ctr_xcrypt_range(chunk, key, &counter, tree_at + i as u64 * 1024 * 1024)?;
-        }
-        Self::parse(
-            &tree,
+        let mut position = tree_at;
+        // Read and decrypt each fixed-size tree node once. The root is
+        // retained for its leaf-start index, while one leaf buffer is
+        // reused for the complete table. No whole-tree allocation.
+        Self::parse_nodes(
             l.count,
             section.size,
             l.offset,
             l.physical_base,
             cancel,
+            |node| {
+                reader.read_exact(node)?;
+                nca_ctr_xcrypt_range(node, key, &counter, position)?;
+                position = position
+                    .checked_add(node.len() as u64)
+                    .context("Sparse node position overflow")?;
+                Ok(())
+            },
         )
     }
 
+    #[cfg(test)]
     fn parse(
         tree: &[u8],
         count: usize,
@@ -398,29 +406,51 @@ impl SparseMap {
         physical_base: u64,
         cancel: Option<&AtomicBool>,
     ) -> Result<Self> {
-        check_cancel(cancel)?;
-        ensure!(
-            (1..=MAX_ENTRIES).contains(&count) && size > 0,
-            "Invalid sparse mapping size"
-        );
         let leaves = count.div_ceil(PER_LEAF);
         ensure!(
             leaves <= (NODE - 16) / 8 && tree.len() == (1 + leaves) * NODE,
             "Unsupported sparse tree extent"
         );
+        let mut input = tree;
+        Self::parse_nodes(count, size, physical_limit, physical_base, cancel, |node| {
+            input.read_exact(node)?;
+            Ok(())
+        })
+    }
+
+    fn parse_nodes(
+        count: usize,
+        size: u64,
+        physical_limit: u64,
+        physical_base: u64,
+        cancel: Option<&AtomicBool>,
+        mut read_node: impl FnMut(&mut [u8]) -> Result<()>,
+    ) -> Result<Self> {
+        check_cancel(cancel)?;
+        ensure!(
+            (1..=MAX_ENTRIES).contains(&count) && size > 0 && size <= MAX_VIRTUAL_BYTES,
+            "Invalid sparse mapping size"
+        );
+        let leaves = count.div_ceil(PER_LEAF);
+        ensure!(
+            leaves <= (NODE - 16) / 8 && (1 + leaves) * NODE <= MAX_TREE_BYTES,
+            "Unsupported sparse tree extent"
+        );
+        let mut root = [0u8; NODE];
+        read_node(&mut root)?;
         require_match(
-            u32_at(tree, 0) == 0 && u32_at(tree, 4) as usize == leaves && u64_at(tree, 8) == size,
+            u32_at(&root, 0) == 0
+                && u32_at(&root, 4) as usize == leaves
+                && u64_at(&root, 8) == size,
             "Sparse mapping root extent mismatch",
         )?;
+        let mut leaf_buffer = [0u8; NODE];
         let mut spans: Vec<Span> = Vec::new();
-        spans
-            .try_reserve_exact(count)
-            .context("Sparse mapping allocation failed")?;
         let mut leaf_start = 0;
         for index in 0..leaves {
             check_cancel(cancel)?;
-            let at = (index + 1) * NODE;
-            let leaf = &tree[at..at + NODE];
+            read_node(&mut leaf_buffer)?;
+            let leaf = &leaf_buffer[..];
             let n = (count - index * PER_LEAF).min(PER_LEAF);
             let leaf_end = u64_at(leaf, 8);
             require_match(
@@ -428,7 +458,7 @@ impl SparseMap {
                     && u32_at(leaf, 4) as usize == n
                     && leaf_end > leaf_start
                     && leaf_end <= size
-                    && u64_at(tree, 16 + index * 8) == leaf_start,
+                    && u64_at(&root, 16 + index * 8) == leaf_start,
                 "Sparse mapping leaf extent mismatch",
             )?;
             for i in 0..n {
@@ -474,6 +504,11 @@ impl SparseMap {
                 {
                     last.end = end;
                 } else {
+                    // Allocate for the compacted spans actually needed,
+                    // not the potentially million-record source table.
+                    spans
+                        .try_reserve(1)
+                        .context("Sparse mapping allocation failed")?;
                     spans.push(Span {
                         start,
                         end,
@@ -1405,6 +1440,258 @@ mod tests {
         assert!(SparseMap::parse(&bad, 4, 12, 9, 0, None).is_err());
         put(&mut tree, 16, 1);
         assert!(SparseMap::parse(&tree, 4, 12, 9, 0, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stage11039_streamed_sparse_nodes_match_independent_encrypted_reference() -> Result<()> {
+        // Synthetic four-leaf map with holes and relocated physical spans.
+        // Independent Python struct + PyCryptodome AES-CTR reference hashes
+        // are fixed here; no user keys, ROMs or external runtime required.
+        let count = 2480usize;
+        let leaves = count.div_ceil(PER_LEAF);
+        let size = count as u64 * 32;
+        let physical_base = 0x2000u64;
+        let tree_offset = 0x40000u64;
+        let tree_at = physical_base + tree_offset;
+        let nca_base = 0x600u64;
+        let put32 =
+            |b: &mut [u8], at: usize, n: u32| b[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        let put64 =
+            |b: &mut [u8], at: usize, n: u64| b[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        let mut tree = vec![0; (1 + leaves) * NODE];
+        put32(&mut tree, 4, leaves as u32);
+        put64(&mut tree, 8, size);
+        let data = (0..tree_offset as usize)
+            .map(|j| ((j * 17 + j / 97) % 251) as u8)
+            .collect::<Vec<_>>();
+        let mut expected = Vec::new();
+        for index in 0..leaves {
+            let first = index * PER_LEAF;
+            let n = (count - first).min(PER_LEAF);
+            put64(&mut tree, 16 + index * 8, first as u64 * 32);
+            let leaf = &mut tree[(index + 1) * NODE..(index + 2) * NODE];
+            put32(leaf, 0, index as u32);
+            put32(leaf, 4, n as u32);
+            put64(leaf, 8, (first + n) as u64 * 32);
+            for i in 0..n {
+                let k = first + i;
+                let mode = (k / 137) % 4;
+                let hole = mode == 1;
+                let physical = if hole {
+                    0
+                } else {
+                    k * 32 + if mode == 2 { 0x20000 } else { 0 }
+                };
+                let at = 16 + i * 20;
+                put64(leaf, at, k as u64 * 32);
+                put64(leaf, at + 8, physical as u64);
+                put32(leaf, at + 16, u32::from(hole));
+                if hole {
+                    expected.extend_from_slice(&[0; 32]);
+                } else {
+                    expected.extend_from_slice(&data[physical..physical + 32]);
+                }
+            }
+        }
+        assert_eq!(
+            hex::encode(Sha256::digest(&expected)),
+            "cb0da82a0cdca39922e0e22e627129cce1c0a849b12d3e0bfd0646d1d867c779"
+        );
+        let key = std::array::from_fn(|i| i as u8);
+        let mut counter = [0; 16];
+        counter[..8].copy_from_slice(&[0x10, 0x20, 0x30, 0x40, 0xa1, 0xb2, 0xc3, 0xd4]);
+        let mut map_counter = counter;
+        map_counter[4..8].copy_from_slice(&0x12340000u32.to_be_bytes());
+        nca_ctr_xcrypt_range(&mut tree, &key, &map_counter, tree_at)?;
+        assert_eq!(
+            hex::encode(Sha256::digest(&tree)),
+            "bc534cddd5ca4b60f434ce14002bf72f82bd8dffe9911cedcd6e9dadbcc77810"
+        );
+        let nca_size = tree_at + tree.len() as u64;
+        let section = NcaSection {
+            index: 0,
+            offset: 0x4000,
+            size,
+            encryption_type: 1,
+            counter,
+        };
+        let mut header = vec![0; NCA_XTS_HEADER_SIZE];
+        header[0x200..0x204].copy_from_slice(b"NCA3");
+        put64(&mut header, 0x208, nca_size);
+        let h = &mut header[0x400..0x600];
+        h[2..5].copy_from_slice(&[1, 2, 1]);
+        h[8..40].fill(0x7b);
+        put32(h, 0x2c, 2);
+        put64(h, 0x148, tree_offset);
+        put64(h, 0x150, tree.len() as u64);
+        h[0x158..0x15c].copy_from_slice(b"BKTR");
+        put32(h, 0x15c, 1);
+        put32(h, 0x160, count as u32);
+        put64(h, 0x168, physical_base);
+        h[0x170..0x172].copy_from_slice(&0x1234u16.to_le_bytes());
+        let fs_hash = Sha256::digest(h);
+        header[0x280..0x2a0].copy_from_slice(&fs_hash);
+        let info = NcaInfo {
+            decrypted_header: header,
+            content_type: 1,
+            key_generation: 0,
+            key_area_index: 0,
+            rights_id: [0; 16],
+            sections: vec![section.clone()],
+        };
+        let mut blob = vec![0xa5; (nca_base + physical_base) as usize];
+        blob.extend_from_slice(&data);
+        blob.extend_from_slice(&tree);
+        blob.extend_from_slice(&[0x63; 128]);
+        let mut reader = Cursor::new(&blob);
+        let cancel = AtomicBool::new(false);
+        let map = SparseMap::open(
+            &mut reader,
+            nca_base,
+            nca_size,
+            &section,
+            &info,
+            &key,
+            Some(&cancel),
+        )?;
+        assert_eq!(reader.position(), nca_base + nca_size);
+        assert!(map.spans.len() < count / 16);
+        let mut reader_at = None;
+        let mut hint = 0;
+        let mut actual = Vec::new();
+        while actual.len() < expected.len() {
+            let mut chunk = [0; 4111];
+            let n = map.read_raw(
+                &mut reader,
+                &mut reader_at,
+                &mut hint,
+                nca_base,
+                actual.len() as u64,
+                &mut chunk,
+            )?;
+            assert_ne!(n, 0);
+            actual.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(actual, expected);
+        for i in 0..513usize {
+            let at = (i * 7927 + 171) % expected.len();
+            let mut b = [0u8; 197];
+            let n = map.read_raw(
+                &mut reader,
+                &mut reader_at,
+                &mut hint,
+                nca_base,
+                at as u64,
+                &mut b,
+            )?;
+            assert_eq!(&b[..n], &expected[at..at + n]);
+        }
+        assert!(
+            SparseMap::open(
+                &mut Cursor::new(&blob),
+                nca_base,
+                nca_size - 1,
+                &section,
+                &info,
+                &key,
+                Some(&cancel)
+            )
+            .is_err()
+        );
+        assert!(
+            SparseMap::open(
+                &mut Cursor::new(&blob[..(nca_base + nca_size - 1) as usize]),
+                nca_base,
+                nca_size,
+                &section,
+                &info,
+                &key,
+                Some(&cancel)
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage11040_million_sparse_records_use_two_nodes_and_actual_spans() -> Result<()> {
+        let count = MAX_ENTRIES;
+        let leaves = count.div_ceil(PER_LEAF);
+        let size = count as u64 * 16;
+        let cancel = AtomicBool::new(false);
+        let put32 =
+            |b: &mut [u8], at: usize, n: u32| b[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        let put64 =
+            |b: &mut [u8], at: usize, n: u64| b[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        let make_node = |index: usize, b: &mut [u8]| {
+            assert_eq!(b.len(), NODE);
+            b.fill(0);
+            if index == 0 {
+                put32(b, 4, leaves as u32);
+                put64(b, 8, size);
+                for leaf in 0..leaves {
+                    put64(b, 16 + leaf * 8, (leaf * PER_LEAF) as u64 * 16);
+                }
+            } else {
+                let leaf = index - 1;
+                let first = leaf * PER_LEAF;
+                let n = (count - first).min(PER_LEAF);
+                put32(b, 0, leaf as u32);
+                put32(b, 4, n as u32);
+                put64(b, 8, (first + n) as u64 * 16);
+                for i in 0..n {
+                    let at = 16 + i * 20;
+                    let offset = (first + i) as u64 * 16;
+                    put64(b, at, offset);
+                    put64(b, at + 8, offset);
+                }
+            }
+        };
+        let mut read_count = 0;
+        let map = SparseMap::parse_nodes(count, size, size, 0, Some(&cancel), |node| {
+            make_node(read_count, node);
+            read_count += 1;
+            Ok(())
+        })?;
+        assert_eq!(read_count, leaves + 1);
+        assert_eq!(map.spans.len(), 1);
+        assert!(map.spans.capacity() <= 8);
+        assert_eq!(map.spans[0].end, size);
+        let mut read_count = 0;
+        assert!(
+            SparseMap::parse_nodes(count, size, size, 0, Some(&cancel), |node| {
+                make_node(read_count, node);
+                read_count += 1;
+                if read_count == 3 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(read_count, 3);
+        cancel.store(false, Ordering::Relaxed);
+        let mut read_count = 0;
+        assert!(
+            SparseMap::parse_nodes(count, size, size, 0, Some(&cancel), |node| {
+                make_node(read_count, node);
+                if read_count == 2 {
+                    put64(node, 16, 1);
+                }
+                read_count += 1;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(read_count, 3);
+        println!(
+            "STAGE11040_SPARSE_NODES records={count} old_tree_bytes={} node_bytes={} compacted_spans={} span_capacity={}",
+            (leaves + 1) * NODE,
+            2 * NODE,
+            map.spans.len(),
+            map.spans.capacity()
+        );
         Ok(())
     }
 
