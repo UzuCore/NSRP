@@ -386,6 +386,95 @@ fn stage4550_real_high_level_package_roundtrip() -> Result<()> {
 }
 
 #[test]
+#[ignore = "authorized multi-GiB ticketless NSZ and dedicated empty QA workspace"]
+fn stage11036_real_ticketless_direct_xci_abba() -> Result<()> {
+    use crate::ops::{
+        compress::decompress_nsz_repaired, convert::build_xci_from_nsp,
+        nsz_xci_stream::try_streamed_nsz_to_xci,
+    };
+    let input = stage4500_read_env_path("NSRP_STAGE4280_INPUT")?;
+    let prod = stage4500_read_env_path("NSRP_STAGE4280_KEYS")?;
+    let root = stage4500_read_env_path("NSRP_STAGE4280_OUTPUT")?;
+    ensure!(!root.exists(), "Refusing previous QA workspace");
+    fs::create_dir(&root)?;
+    let resources = root.join("resources");
+    fs::create_dir(&resources)?;
+    let guard = crate::atomic_file::open_stable_input(&input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+    ensure!(
+        stamp.length > 4u64 << 30,
+        "Select authorized multi-GiB input"
+    );
+    let keys = KeySet::load_with_local_title_keys(&prod)?;
+    let cancel = AtomicBool::new(false);
+    let entries = crate::ops::container::list_entries(&input, false)?;
+    ensure!(
+        !entries
+            .iter()
+            .any(|entry| crate::formats::name::ends_with_ascii_case(&entry.name, ".tik")),
+        "Ticket-bearing fixture not qualified"
+    );
+    let mut reference = None;
+    for (index, direct) in [false, true, true, false].into_iter().enumerate() {
+        let dir = root.join(format!("run-{index}"));
+        fs::create_dir(&dir)?;
+        let xci = dir.join("output.xci");
+        let nsp = dir.join("intermediate.nsp");
+        let started = std::time::Instant::now();
+        let staged_bytes = if direct {
+            ensure!(
+                try_streamed_nsz_to_xci(
+                    &input,
+                    &xci,
+                    &resources,
+                    &keys,
+                    &cancel,
+                    &mut |_| {},
+                    &mut |line| println!("DIRECT_XCI {line}")
+                )?,
+                "Direct path declined fixture"
+            );
+            ensure!(
+                !nsp.exists() && fs::read_dir(&dir)?.count() == 1,
+                "Unexpected direct intermediate"
+            );
+            0
+        } else {
+            decompress_nsz_repaired(
+                &input,
+                &nsp,
+                &resources.join("missing-helper"),
+                &prod,
+                &cancel,
+                &mut |_| {},
+                &mut |_| {},
+            )?;
+            build_xci_from_nsp(&nsp, &xci, &resources, &prod, &cancel, &mut |_| {})?;
+            fs::metadata(&nsp)?.len()
+        };
+        let elapsed_ms = started.elapsed().as_millis();
+        let output_bytes = fs::metadata(&xci)?.len();
+        let members = large_nca_snapshot(std::slice::from_ref(&xci))?;
+        if !direct {
+            assert_eq!(members, large_nca_snapshot(std::slice::from_ref(&nsp))?);
+        }
+        if let Some(previous) = &reference {
+            assert_eq!(previous, &members);
+        } else {
+            reference = Some(members.clone());
+        }
+        println!(
+            "STAGE11036_DIRECT_XCI direct={direct} input_bytes={} staged_bytes={staged_bytes} output_bytes={output_bytes} members={} elapsed_ms={elapsed_ms} exact=true",
+            stamp.length,
+            members.len()
+        );
+        fs::remove_dir_all(dir)?;
+    }
+    crate::atomic_file::check_stable_input(&input, &guard, &stamp)?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "full maximum real NSP roundtrip with isolated output and user-owned fixtures"]
 fn stage5800_real_max_raw_package_roundtrip() -> Result<()> {
     use crate::ops::compress::{CompressOptions, compress_nsp, decompress_nsz_repaired};

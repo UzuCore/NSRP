@@ -5,7 +5,6 @@
 
 use crate::{
     formats::{
-        nca::validate_legacy_ticketless_nca_region_for_hash,
         ncz_stream::{decompress_ncz_region_to_nca, reconstructed_nca_size},
         pfs0::Pfs0Index,
     },
@@ -13,15 +12,17 @@ use crate::{
     ops::{
         cnmt::{self, CnmtInfo},
         native_meta::{read_cnmt_from_nca_bytes, read_cnmt_from_nca_region},
+        ncz_integrity::{
+            ExpectedNca, NczVerification, copy_raw_member_verified_with_progress,
+            prepare_verified_ncz_region, restore_verified_ncz_to_stage,
+        },
         xci_output::build_xci_virtual_verified,
     },
 };
 use anyhow::{Context, Result, ensure};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    fs::File,
-    io::{BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufReader, BufWriter, Seek, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -42,64 +43,63 @@ struct VirtualEntry {
     is_ncz: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ExpectedNca {
-    sha256: [u8; 32],
-    size: u64,
-    title_id: String,
-}
-
 fn is_cancelled(cancel: &AtomicBool) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
     Ok(())
 }
 
-/// Copy a noncompressed NCA directly from a range in the source NSZ and
-/// authenticate it against CNMT *while* copying, without rereading it.
-fn write_plain_nca(
-    input: &mut BufReader<File>,
-    source_path: &Path,
-    entry: &VirtualEntry,
-    output: &mut File,
-    expected: Option<&ExpectedNca>,
-    keys: &KeySet,
+/// Keep the eligibility policy independent from the output writer. Only a
+/// missing delta fragment in a ticketless package can be omitted. Present
+/// entries, contradictory CNMT references and absent digests fail closed.
+fn expected_streamed_members(
+    cnmts: &[CnmtInfo],
+    available: &HashMap<String, u64>,
+    ticketless: bool,
     cancel: &AtomicBool,
-) -> Result<()> {
-    input.seek(SeekFrom::Start(entry.offset))?;
-    let mut buffer = vec![0u8; 1024 * 1024];
-    let mut remaining = entry.decoded_len;
-    let mut hasher = expected.map(|_| Sha256::new());
-    while remaining > 0 {
+    log: &mut dyn FnMut(String),
+) -> Result<Option<HashMap<String, ExpectedNca>>> {
+    let mut expected = HashMap::<String, ExpectedNca>::new();
+    for cnmt in cnmts {
         is_cancelled(cancel)?;
-        let take = remaining.min(buffer.len() as u64) as usize;
-        input.read_exact(&mut buffer[..take])?;
-        output.write_all(&buffer[..take])?;
-        if let Some(digest) = &mut hasher {
-            digest.update(&buffer[..take]);
+        for content in &cnmt.contents {
+            is_cancelled(cancel)?;
+            let name = format!("{}.nca", content.nca_id).to_ascii_lowercase();
+            // A complete update may omit delta fragments while retaining
+            // their signed CNMT records. Match merge's omission policy only
+            // on ticketless inputs; present fragments remain authenticated.
+            if ticketless && content.content_type == 6 && !available.contains_key(&name) {
+                continue;
+            }
+            if available.get(&name) != Some(&content.size) {
+                log(format!(
+                    "NSZ→XCI: CNMT 필수 NCA 누락/크기 불일치({name}), 기존 경로 사용"
+                ));
+                return Ok(None);
+            }
+            if content.hash == [0; 32] || content.size == 0 {
+                return Ok(None);
+            }
+            let candidate = ExpectedNca {
+                hash: content.hash,
+                size: content.size,
+                title_id: Some(cnmt.title_id.clone()),
+            };
+            if let Some(previous) = expected.insert(name.clone(), candidate.clone())
+                && previous != candidate
+            {
+                log(format!(
+                    "NSZ→XCI: 중복 NCA CNMT 참조 불일치({name}), 기존 경로 사용"
+                ));
+                return Ok(None);
+            }
         }
-        remaining -= take as u64;
     }
-    if let (Some(digest), Some(expected)) = (hasher, expected) {
-        ensure!(
-            digest.finalize().as_slice() == expected.sha256
-                || validate_legacy_ticketless_nca_region_for_hash(
-                    source_path,
-                    entry.offset,
-                    entry.decoded_len,
-                    &expected.title_id,
-                    &expected.sha256,
-                    keys,
-                    cancel,
-                )?,
-            "NSZ→XCI: CNMT SHA mismatch for uncompressed NCA {}",
-            entry.name
-        );
-    }
-    Ok(())
+
+    Ok(Some(expected))
 }
 
 /// Conservative eligibility gate: preserve custom card layouts and metadata
-/// requiring third-party tools by returning false before the XCI publisher.
+/// requiring another native path by returning false before the XCI publisher.
 /// A corrupted NCZ or I/O failure is never treated as a format fallback.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_streamed_nsz_to_xci(
@@ -116,14 +116,22 @@ pub(crate) fn try_streamed_nsz_to_xci(
     if preset != DEFAULT_INFO {
         return Ok(false);
     }
-    let index = Pfs0Index::parse(input).context("NSZ streaming: invalid PFS0")?;
-    let mut input_reader = BufReader::with_capacity(1024 * 1024, File::open(input)?);
-    let file_size = input_reader.get_ref().metadata()?.len();
+    let file = crate::atomic_file::open_stable_input(input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+    let file_size = stamp.length;
+    let mut input_reader = BufReader::with_capacity(1024 * 1024, file);
+    let index = Pfs0Index::parse_reader(&mut input_reader, 0, file_size)
+        .context("NSZ streaming: invalid PFS0")?;
+    let ticketless = !index
+        .entries
+        .iter()
+        .any(|entry| crate::formats::name::ends_with_ascii_case(&entry.name, ".tik"));
     let mut entries = Vec::<VirtualEntry>::new();
     let mut seen_names = HashSet::new();
     let mut decoded_total = 0u64;
     let mut encoded_total = 0u64;
     for entry in &index.entries {
+        is_cancelled(cancel)?;
         let lower = entry.name.to_ascii_lowercase();
         let is_ncz = lower.ends_with(".ncz");
         if !is_ncz && !lower.ends_with(".nca") {
@@ -192,7 +200,7 @@ pub(crate) fn try_streamed_nsz_to_xci(
         }
         let raw = if entry.is_ncz {
             // An unbounded metadata NCZ must go through Stage34's proven
-            // disk-backed metadata and external-tool fallback.
+            // disk-backed native metadata fallback.
             if entry.decoded_len > MAX_IN_MEMORY_META_NCA {
                 return Ok(false);
             }
@@ -215,7 +223,7 @@ pub(crate) fn try_streamed_nsz_to_xci(
             read_cnmt_from_nca_region(input, entry.offset, entry.decoded_len, keys)
         };
         // If this encrypted metadata section is not supported natively,
-        // Stage34 will retain the established hactool/LibHac fallback.
+        // Stage34 retains the established disk-backed native fallback.
         match raw.and_then(|raw| cnmt::parse_cnmt(&raw, entry.name.clone())) {
             Ok(cnmt) => cnmts.push(cnmt),
             Err(err) => {
@@ -234,36 +242,25 @@ pub(crate) fn try_streamed_nsz_to_xci(
         .iter()
         .map(|entry| (entry.name.to_ascii_lowercase(), entry.decoded_len))
         .collect::<HashMap<_, _>>();
-    let mut expected = HashMap::<String, ExpectedNca>::new();
-    for cnmt in &cnmts {
-        for content in &cnmt.contents {
-            let name = format!("{}.nca", content.nca_id).to_ascii_lowercase();
-            if available.get(&name) != Some(&content.size) {
-                log(format!(
-                    "NSZ→XCI: CNMT 필수 NCA 누락/크기 불일치({name}), 기존 경로 사용"
-                ));
-                return Ok(false);
-            }
-            let candidate = ExpectedNca {
-                sha256: content.hash,
-                size: content.size,
-                title_id: cnmt.title_id.clone(),
-            };
-            if let Some(previous) = expected.insert(name.clone(), candidate.clone())
-                && previous != candidate
-            {
-                log(format!(
-                    "NSZ→XCI: 중복 NCA CNMT 참조 불일치({name}), 기존 경로 사용"
-                ));
-                return Ok(false);
-            }
-        }
-    }
+    let Some(expected) = expected_streamed_members(&cnmts, &available, ticketless, cancel, log)?
+    else {
+        return Ok(false);
+    };
 
     let mut verified = 0usize;
     let mut legacy_verified = 0usize;
     let mut decoded_nczs = 0usize;
     let mut encoded_done = 0u64;
+    let largest_raw = entries
+        .iter()
+        .filter(|entry| !entry.is_ncz)
+        .map(|entry| entry.decoded_len)
+        .max()
+        .unwrap_or(0);
+    let mut scratch =
+        crate::memory_budget::try_zeroed::<u8>(largest_raw.clamp(1, 2 * 1024 * 1024) as usize)?;
+    crate::atomic_file::ensure_distinct_output([input], output)?;
+    crate::atomic_file::check_stable_input(input, input_reader.get_ref(), &stamp)?;
     let expected_lengths = virtual_sources.clone();
     let built = build_xci_virtual_verified(
         output,
@@ -277,11 +274,20 @@ pub(crate) fn try_streamed_nsz_to_xci(
             let expected = expected.get(&entry.name.to_ascii_lowercase());
             let start = out.stream_position()?;
             if entry.is_ncz {
-                let written = decompress_ncz_region_to_nca(
+                let prepared = prepare_verified_ncz_region(
                     &mut input_reader,
                     entry.offset,
                     entry.encoded_len,
-                    out,
+                    expected,
+                    cancel,
+                )?;
+                let mut direct = BufWriter::with_capacity(0, &mut *out);
+                let (written, verification) = restore_verified_ncz_to_stage(
+                    &mut input_reader,
+                    prepared,
+                    &mut direct,
+                    expected,
+                    Some(keys),
                     cancel,
                     |current, total| {
                         let part = if total == 0 {
@@ -301,31 +307,37 @@ pub(crate) fn try_streamed_nsz_to_xci(
                     "Streamed NCZ->XCI NCA length mismatch: {}",
                     entry.name
                 );
+                direct.flush()?;
                 decoded_nczs += 1;
-                if let Some(expected) = expected {
-                    let result = crate::ops::ncz_integrity::verify_decoded_ncz(
-                        &mut input_reader,
-                        entry.offset,
-                        entry.encoded_len,
-                        out,
-                        start,
-                        written,
-                        &crate::ops::ncz_integrity::ExpectedNca {
-                            hash: expected.sha256,
-                            size: expected.size,
-                            title_id: Some(expected.title_id.clone()),
-                        },
-                        Some(keys),
-                        cancel,
-                    )?;
-                    if result != crate::ops::ncz_integrity::NczVerification::Exact {
+                if let Some(result) = verification {
+                    if result != NczVerification::Exact {
                         legacy_verified += 1;
                     }
                     verified += 1;
                 }
             } else {
-                write_plain_nca(&mut input_reader, input, entry, out, expected, keys, cancel)?;
-                if expected.is_some() {
+                let mut direct = BufWriter::with_capacity(0, &mut *out);
+                let verification = copy_raw_member_verified_with_progress(
+                    &mut input_reader,
+                    entry.offset,
+                    entry.decoded_len,
+                    &mut direct,
+                    expected,
+                    Some(keys),
+                    &mut scratch,
+                    cancel,
+                    &mut |current, _| {
+                        progress(
+                            0.05 + ((encoded_done + current) as f64 / encoded_total.max(1) as f64
+                                * 0.65) as f32,
+                        );
+                    },
+                )?;
+                direct.flush()?;
+                if let Some(result) = verification {
+                    if result != NczVerification::Exact {
+                        legacy_verified += 1;
+                    }
                     verified += 1;
                 }
             }
@@ -338,6 +350,8 @@ pub(crate) fn try_streamed_nsz_to_xci(
                 out.stream_position()? == expected_end,
                 "Native XCI entry cursor did not end after the decoded NCA"
             );
+            crate::atomic_file::check_stable_input(input, input_reader.get_ref(), &stamp)?;
+            crate::atomic_file::ensure_distinct_output([input], output)?;
             encoded_done += entry.encoded_len;
             progress(0.05 + (encoded_done as f32 / encoded_total.max(1) as f32) * 0.65);
             Ok(())
@@ -363,6 +377,56 @@ mod tests {
             prod: HashMap::new(),
             title: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn stage11035_ticketless_delta_omission_keeps_all_required_content_verified() -> Result<()> {
+        use crate::ops::cnmt::{CnmtContent, ContentMetaType};
+        let content = |id: &str, kind: u8| CnmtContent {
+            hash: [kind; 32],
+            nca_id: id.into(),
+            size: 4096,
+            content_type: kind,
+        };
+        let required = content("00112233445566778899aabbccddeeff", 1);
+        let delta = content("ffeeddccbbaa99887766554433221100", 6);
+        let required_name = format!("{}.nca", required.nca_id);
+        let delta_name = format!("{}.nca", delta.nca_id);
+        let cnmt = CnmtInfo {
+            cnmt_nca_name: "meta.cnmt.nca".into(),
+            title_id: "0100000000000800".into(),
+            version: 65536,
+            meta_type: ContentMetaType::Update,
+            required_system_version: 0,
+            contents: vec![required.clone(), delta.clone()],
+            raw: Vec::new(),
+        };
+        let mut available = HashMap::from([(required_name.clone(), required.size)]);
+        let cancel = AtomicBool::new(false);
+        let check = |cnmts: &[CnmtInfo], sizes: &HashMap<String, u64>, ticketless| {
+            expected_streamed_members(cnmts, sizes, ticketless, &cancel, &mut |_| {})
+        };
+        let map = check(std::slice::from_ref(&cnmt), &available, true)?
+            .expect("optional delta may be absent");
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[&required_name].hash, required.hash);
+        assert!(check(std::slice::from_ref(&cnmt), &available, false)?.is_none());
+        assert!(check(std::slice::from_ref(&cnmt), &HashMap::new(), true)?.is_none());
+        available.insert(delta_name.clone(), delta.size - 1);
+        assert!(check(std::slice::from_ref(&cnmt), &available, true)?.is_none());
+        available.insert(delta_name.clone(), delta.size);
+        let map = check(std::slice::from_ref(&cnmt), &available, true)?
+            .expect("present delta must be verified");
+        assert_eq!(map[&delta_name].hash, delta.hash);
+        let mut conflicting = cnmt.clone();
+        conflicting.contents[1].hash = [7; 32];
+        assert!(check(&[cnmt.clone(), conflicting], &available, true)?.is_none());
+        let mut invalid = cnmt.clone();
+        invalid.contents[0].hash = [0; 32];
+        assert!(check(&[invalid], &available, true)?.is_none());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(check(&[cnmt], &available, true).is_err());
+        Ok(())
     }
 
     #[test]

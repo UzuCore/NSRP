@@ -6,14 +6,11 @@ use super::super::RestoreInventory;
 use super::{COPY_BUFFER, RawMemberCheck, XczStats, copy_region, replace_extension, sha256_range};
 use crate::{
     atomic_file::SourceStamp,
-    formats::{
-        hfs0::{self, Hfs0Index},
-        ncz_stream::restore_prepared_ncz_region,
-    },
+    formats::hfs0::{self, Hfs0Index},
     keys::KeySet,
     ops::ncz_integrity::{
         ExpectedNcas, NczVerification, copy_raw_member_verified_with_progress,
-        planned_decoded_size, prepare_verified_ncz_region, verify_decoded_ncz,
+        planned_decoded_size, prepare_verified_ncz_region, restore_verified_ncz_to_stage,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -304,14 +301,16 @@ impl Writer<'_> {
                 } else {
                     member.output_size.clamp(1, COPY_BUFFER as u64) as usize
                 };
-                let written = {
+                let (written, verified) = {
                     let mut buffered = BufWriter::with_capacity(capacity, &mut *out);
                     let total = self.total;
                     let progress = &mut *self.progress;
-                    let written = restore_prepared_ncz_region(
+                    let written = restore_verified_ncz_to_stage(
                         self.source,
                         prepared,
                         &mut buffered,
+                        record,
+                        self.keys,
                         self.cancel,
                         |n, length| {
                             let fraction = if length == 0 {
@@ -333,24 +332,13 @@ impl Writer<'_> {
                     written == member.output_size,
                     "Nested NCZ decoded length mismatch"
                 );
-                if let Some(record) = record {
-                    let result = verify_decoded_ncz(
-                        self.source,
-                        member.offset,
-                        member.source_size,
-                        out,
-                        start,
-                        written,
-                        record,
-                        self.keys,
-                        self.cancel,
-                    )?;
-                    if result != NczVerification::Exact {
-                        (self.log)(format!(
-                            "Verified historical nested NCZ: {} ({result:?})",
-                            member.name
-                        ));
-                    }
+                if let Some(result) = verified
+                    && result != NczVerification::Exact
+                {
+                    (self.log)(format!(
+                        "Verified historical nested NCZ: {} ({result:?})",
+                        member.name
+                    ));
                 }
                 self.decoded += 1;
                 (self.log)(format!("NCZ restored: {}", member.name));

@@ -2,12 +2,12 @@ use crate::{
     formats::{
         hfs0::{self, Hfs0Index},
         nca::{NCA_NCZ_HEADER_SIZE, make_ncz_plan_from_reader},
-        ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz_unhashed},
+        ncz_stream::write_nca_region_to_ncz_unhashed,
     },
     keys::KeySet,
     ops::ncz_integrity::{
         ExpectedNcas, NczVerification, copy_raw_member_verified, discover_expected_ncas,
-        verify_decoded_ncz,
+        prepare_verified_ncz_region, restore_verified_ncz_to_stage,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -602,15 +602,35 @@ fn transform_xci_staged(
                     } else if lower.ends_with(".ncz") {
                         let name = replace_extension(&file_entry.name, "nca");
                         let path = subdir.join(format!("{file_index}.nca"));
-                        let mut out =
-                            BufWriter::with_capacity(8 * 1024 * 1024, File::create(&path)?);
-                        let base_root = root_done;
-                        let base_sub = sub_done;
-                        let decoded = decompress_ncz_region_to_nca(
+                        let record = verification
+                            .and_then(|(records, _)| records.get(&name.to_ascii_lowercase()));
+                        let keys = verification.and_then(|(_, keys)| keys);
+                        let prepared = prepare_verified_ncz_region(
                             &mut source,
                             file_abs,
                             file_entry.size,
+                            record,
+                            cancel,
+                        )?;
+                        let capacity = if prepared.prefer_direct_materialization() {
+                            0
+                        } else {
+                            prepared.size().clamp(1, 8 * 1024 * 1024) as usize
+                        };
+                        let file = fs::OpenOptions::new()
+                            .create_new(true)
+                            .read(true)
+                            .write(true)
+                            .open(&path)?;
+                        let mut out = BufWriter::with_capacity(capacity, file);
+                        let base_root = root_done;
+                        let base_sub = sub_done;
+                        let (decoded, verified) = restore_verified_ncz_to_stage(
+                            &mut source,
+                            prepared,
                             &mut out,
+                            record,
+                            keys,
                             cancel,
                             |cur, total| {
                                 let frac = if total == 0 {
@@ -627,26 +647,15 @@ fn transform_xci_staged(
                             },
                         )?;
                         out.flush()?;
+                        anyhow::ensure!(
+                            out.get_ref().metadata()?.len() == decoded,
+                            "Staged XCZ member length mismatch"
+                        );
                         drop(out);
-                        if let Some((expected, keys)) = verification
-                            && let Some(record) = expected.get(&name.to_ascii_lowercase())
+                        if let Some(result) = verified
+                            && result != NczVerification::Exact
                         {
-                            let mut stage =
-                                fs::OpenOptions::new().read(true).write(true).open(&path)?;
-                            let result = verify_decoded_ncz(
-                                &mut source,
-                                file_abs,
-                                file_entry.size,
-                                &mut stage,
-                                0,
-                                decoded,
-                                record,
-                                keys,
-                                cancel,
-                            )?;
-                            if result != NczVerification::Exact {
-                                log(format!("Verified historical NCZ: {name} ({result:?})"));
-                            }
+                            log(format!("Verified historical NCZ: {name} ({result:?})"));
                         }
                         stats.ncz_count += 1;
                         log(format!("NCZ 해제: {}", file_entry.name));

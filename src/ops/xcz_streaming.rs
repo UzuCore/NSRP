@@ -7,12 +7,13 @@ use crate::{
     formats::{
         hfs0,
         nca::{NCA_NCZ_HEADER_SIZE, NczPlan, make_ncz_plan_from_reader},
-        ncz_stream::{decompress_ncz_region_to_nca, write_nca_region_to_ncz_unhashed},
+        ncz_stream::write_nca_region_to_ncz_unhashed,
     },
     keys::KeySet,
     ops::ncz_integrity::{
         ExpectedNca, ExpectedNcas, NczVerification, copy_raw_member_verified,
-        copy_raw_member_verified_with_progress, verify_decoded_ncz,
+        copy_raw_member_verified_with_progress, prepare_verified_ncz_region,
+        restore_verified_ncz_to_stage,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -491,12 +492,24 @@ pub(super) fn transform_xci_streamed(
                         } else if compress.is_none()
                             && entry.name.to_ascii_lowercase().ends_with(".ncz")
                         {
-                            let start = out.stream_position()?;
-                            let decoded = decompress_ncz_region_to_nca(
+                            let record = verification.and_then(|(records, _)| {
+                                records.get(&names[entry_index].to_ascii_lowercase())
+                            });
+                            let keys = verification.and_then(|(_, keys)| keys);
+                            let prepared = prepare_verified_ncz_region(
                                 &mut source,
                                 file_abs,
                                 entry.size,
-                                out,
+                                record,
+                                cancel,
+                            )?;
+                            let mut direct = BufWriter::with_capacity(0, &mut *out);
+                            let (_, verified) = restore_verified_ncz_to_stage(
+                                &mut source,
+                                prepared,
+                                &mut direct,
+                                record,
+                                keys,
                                 cancel,
                                 |cur, total| {
                                     let frac = if total == 0 {
@@ -512,27 +525,14 @@ pub(super) fn transform_xci_streamed(
                                     progress((overall / payload as f32) * 0.95);
                                 },
                             )?;
-                            if let Some((expected, keys)) = verification
-                                && let Some(record) =
-                                    expected.get(&names[entry_index].to_ascii_lowercase())
+                            direct.flush()?;
+                            if let Some(result) = verified
+                                && result != NczVerification::Exact
                             {
-                                let result = verify_decoded_ncz(
-                                    &mut source,
-                                    file_abs,
-                                    entry.size,
-                                    out,
-                                    start,
-                                    decoded,
-                                    record,
-                                    keys,
-                                    cancel,
-                                )?;
-                                if result != NczVerification::Exact {
-                                    log(format!(
-                                        "Verified historical NCZ: {} ({result:?})",
-                                        entry.name
-                                    ));
-                                }
+                                log(format!(
+                                    "Verified historical NCZ: {} ({result:?})",
+                                    entry.name
+                                ));
                             }
                             stats.ncz_count += 1;
                             log(format!("NCZ 해제: {}", entry.name));
