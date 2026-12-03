@@ -833,20 +833,17 @@ fn repair_legacy_container_headers_policy(
         },
         None => KeySet::load(prod_keys, None)?,
     };
-    let mut ticket_reader = BufReader::new(File::open(output)?);
-    let mut ticket_prefix = [0u8; 0x190];
-    for entry in entries.iter().filter(|entry| {
-        entry.name.to_ascii_lowercase().ends_with(".tik") && entry.size <= 1024 * 1024
-    }) {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("작업이 중단되었습니다");
-        }
-        let mut reader = crate::cancel_io::CancelIo::new(&mut ticket_reader, cancel);
-        reader.seek(SeekFrom::Start(entry.offset))?;
-        let len = entry.size.min(ticket_prefix.len() as u64) as usize;
-        reader.read_exact(&mut ticket_prefix[..len])?;
-        package_keys.add_ticket_data(&entry.name, &ticket_prefix[..len]);
-    }
+    // Reuse the validated absolute entry regions and bounded ticket reader.
+    // File avoids unrelated read-ahead for these small nonsequential reads.
+    let mut ticket_reader = File::open(output)?;
+    package_keys.add_ticket_keys_from_regions(
+        &mut ticket_reader,
+        0,
+        entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.offset, entry.size)),
+        Some(cancel),
+    )?;
     if package_keys.title.is_empty() {
         log("포함된 유효 티켓 없음: 무티켓 NCA 헤더 보존 (외부 title.keys 비의존)".to_owned());
         progress(1.0);

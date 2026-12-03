@@ -72,32 +72,55 @@ impl KeySet {
         index: &Pfs0Index,
         cancel: Option<&AtomicBool>,
     ) -> Result<usize> {
+        self.add_ticket_keys_from_regions(
+            reader,
+            index.data_start,
+            index
+                .entries
+                .iter()
+                .map(|entry| (entry.name.as_str(), entry.offset, entry.size)),
+            cancel,
+        )
+    }
+
+    /// Shared bounded ticket inventory reader. The caller supplies regions
+    /// relative to a validated container base, or absolute regions at zero.
+    /// Count all inspected ticket candidates, including unusable tickets.
+    pub(crate) fn add_ticket_keys_from_regions<'a, R: Read + Seek>(
+        &mut self,
+        reader: &mut R,
+        base: u64,
+        entries: impl IntoIterator<Item = (&'a str, u64, u64)>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
         let mut count = 0usize;
         let mut prefix = [0u8; 0x190];
-        for entry in &index.entries {
+        for (name, relative, size) in entries {
             anyhow::ensure!(
                 !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)),
                 "operation cancelled"
             );
-            if !crate::formats::name::ends_with_ascii_case(&entry.name, ".tik")
-                || entry.size > 1024 * 1024
-            {
+            if !crate::formats::name::ends_with_ascii_case(name, ".tik") || size > 1024 * 1024 {
                 continue;
             }
-            count += 1;
-            let size = entry.size.min(prefix.len() as u64) as usize;
-            let offset = index
-                .data_start
-                .checked_add(entry.offset)
+            let offset = base
+                .checked_add(relative)
                 .context("Ticket offset overflow")?;
+            offset.checked_add(size).context("Ticket extent overflow")?;
+            count += 1;
+            let size = size.min(prefix.len() as u64) as usize;
             reader.seek(SeekFrom::Start(offset))?;
             reader.read_exact(&mut prefix[..size])?;
             anyhow::ensure!(
                 !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)),
                 "operation cancelled"
             );
-            self.add_ticket_data(&entry.name, &prefix[..size]);
+            self.add_ticket_data(name, &prefix[..size]);
         }
+        anyhow::ensure!(
+            !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)),
+            "operation cancelled"
+        );
         Ok(count)
     }
 
@@ -118,6 +141,60 @@ impl KeySet {
             .entry(format!("{tid}0000000000000000"))
             .or_insert(key);
         true
+    }
+}
+
+#[cfg(test)]
+mod ticket_region_tests {
+    use super::*;
+
+    #[test]
+    fn stage11029_bounded_ticket_regions_preserve_first_key_and_validate_offsets() -> Result<()> {
+        use std::io::Cursor;
+        const NAME: &str = "01000000000000000000000000000001.TIK";
+        let mut bytes = vec![0u8; 32 + 3 * 0x190];
+        bytes[32 + 0x180..32 + 0x190].fill(0x11);
+        bytes[32 + 0x190 + 0x180..32 + 2 * 0x190].fill(0x22);
+        let mut reader = Cursor::new(bytes);
+        let mut keys = KeySet::default();
+        let count = keys.add_ticket_keys_from_regions(
+            &mut reader,
+            32,
+            [
+                ("skip.bin", u64::MAX, 32),
+                (NAME, 0, 0x190),
+                (NAME, 0x190, 0x190),
+                ("01000000000000010000000000000001.tik", 2 * 0x190, 0x190),
+                (NAME, u64::MAX, 2 * 1024 * 1024),
+                ("short.tik", 0, 16),
+            ],
+            None,
+        )?;
+        assert_eq!(count, 4);
+        assert_eq!(keys.title.len(), 3);
+        assert_eq!(keys.title.get("0100000000000000").unwrap(), &[0x11; 16]);
+        assert!(
+            keys.add_ticket_keys_from_regions(&mut reader, u64::MAX, [(NAME, 1, 0x190)], None)
+                .is_err()
+        );
+        assert!(
+            keys.add_ticket_keys_from_regions(&mut reader, 0, [(NAME, u64::MAX - 1, 0x190)], None)
+                .is_err()
+        );
+        assert!(
+            keys.add_ticket_keys_from_regions(&mut reader, 32, [(NAME, 3 * 0x190, 0x190)], None)
+                .is_err()
+        );
+        let cancel = AtomicBool::new(true);
+        assert!(
+            keys.add_ticket_keys_from_regions(&mut reader, 0, [(NAME, 0, 0x190)], Some(&cancel))
+                .is_err()
+        );
+        assert!(
+            keys.add_ticket_keys_from_regions(&mut reader, 0, std::iter::empty(), Some(&cancel))
+                .is_err()
+        );
+        Ok(())
     }
 }
 

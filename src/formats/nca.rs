@@ -483,11 +483,12 @@ pub(crate) fn restore_legacy_rights_header_region_with_verified_digest(
     if size < NCA_XTS_HEADER_SIZE as u64 {
         return Ok(false);
     }
-    let mut reader = BufReader::with_capacity(1024 * 1024, File::open(path)?);
+    // Exact/rights-managed entries usually need only one fixed header.
+    // The full digest path already supplies its own bounded scratch buffer.
+    let mut reader = File::open(path)?;
+    let length = reader.metadata()?.len();
     ensure!(
-        offset
-            .checked_add(size)
-            .is_some_and(|end| end <= reader.get_ref().metadata().map(|m| m.len()).unwrap_or(0)),
+        offset.checked_add(size).is_some_and(|end| end <= length),
         "Historical NCA region outside input"
     );
     crate::cancel_io::CancelIo::new(&mut reader, cancel).seek(SeekFrom::Start(offset))?;

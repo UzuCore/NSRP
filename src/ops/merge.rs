@@ -120,6 +120,48 @@ fn include_merge_content(content: &CnmtContent, sources: &[SourceInfo]) -> bool 
         .any(|source| resolve_content_entry(&source.entries, &wanted).is_some())
 }
 
+/// Prepared files are immutable for this operation. Cache discovery only
+/// by literal path, preserve input order, and retain a source per original.
+fn collect_prepared_merge_sources(
+    prepared: &[(PathBuf, PathBuf)],
+    cancel: &AtomicBool,
+    mut discover: impl FnMut(usize, &Path) -> Result<(Vec<ContainerEntry>, Vec<CnmtInfo>, bool)>,
+    log: &mut dyn FnMut(String),
+    progress: &mut dyn FnMut(f32),
+) -> Result<Vec<SourceInfo>> {
+    let mut sources = Vec::<SourceInfo>::with_capacity(prepared.len());
+    let mut seen = BTreeMap::<&std::ffi::OsStr, usize>::new();
+    for (index, (original, path)) in prepared.iter().enumerate() {
+        crate::cancel_io::check(cancel)?;
+        if let Some(&prior) = seen.get(path.as_os_str()) {
+            let mut source = sources[prior].clone();
+            source.original = original.clone();
+            sources.push(source);
+        } else {
+            let (entries, cnmts, legacy_partition_fallback) = discover(index, path)?;
+            if legacy_partition_fallback {
+                log(format!(
+                    "구형 XCI 파티션 배치 감지: {} — Update/DLC 메타데이터를 추가 탐색했습니다",
+                    original
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("input")
+                ));
+            }
+            seen.insert(path.as_os_str(), index);
+            sources.push(SourceInfo {
+                original: original.clone(),
+                path: path.clone(),
+                entries,
+                cnmts,
+            });
+        }
+        progress(0.20 * (index + 1) as f32 / prepared.len() as f32);
+    }
+    crate::cancel_io::check(cancel)?;
+    Ok(sources)
+}
+
 pub fn merge_packages(
     inputs: &[PathBuf],
     output_dir: &Path,
@@ -158,36 +200,22 @@ pub fn merge_packages(
         cancel,
         log,
     )?;
-    let mut sources = Vec::new();
-    for (index, (original, path)) in prepared_inputs.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("작업이 중단되었습니다");
-        }
-        let (entries, cnmts, legacy_partition_fallback) = discover_game_metadata(
-            path,
-            &temp.path().join(format!("metadata_{index}")),
-            hactool,
-            prod_keys,
-            cancel,
-        )
-        .with_context(|| format!("컨테이너 분석 실패: {}", path.display()))?;
-        if legacy_partition_fallback {
-            log(format!(
-                "구형 XCI 파티션 배치 감지: {} — Update/DLC 메타데이터를 추가 탐색했습니다",
-                original
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("input")
-            ));
-        }
-        sources.push(SourceInfo {
-            original: original.clone(),
-            path: path.clone(),
-            entries,
-            cnmts,
-        });
-        progress(0.20 * (index + 1) as f32 / inputs.len() as f32);
-    }
+    let sources = collect_prepared_merge_sources(
+        &prepared_inputs,
+        cancel,
+        |index, path| {
+            discover_game_metadata(
+                path,
+                &temp.path().join(format!("metadata_{index}")),
+                hactool,
+                prod_keys,
+                cancel,
+            )
+            .with_context(|| format!("컨테이너 분석 실패: {}", path.display()))
+        },
+        log,
+        progress,
+    )?;
 
     let mut groups: BTreeMap<String, BTreeMap<String, Candidate>> = BTreeMap::new();
     for (source_index, source) in sources.iter().enumerate() {
@@ -582,6 +610,15 @@ fn direct_ncz_pressure_allowed(
             .is_some_and(|space| space < crate::disk_space::required_disk_space(total))
 }
 
+// Two real multi-GiB fixtures established the weak-compression tradeoff.
+// Restrict the normal-space fast path to substantially incompressible NCZ
+// payloads, rather than allowing double decode of every compressed input.
+fn direct_ncz_weak_compression_allowed(decoded: u64, encoded: u64, available: usize) -> bool {
+    (256 * 1024 * 1024..=DIRECT_NCZ_PRESSURE_MAX_BYTES).contains(&decoded)
+        && available >= DIRECT_NCZ_PRESSURE_MIN_MEMORY
+        && u128::from(encoded) * 10 >= u128::from(decoded) * 9
+}
+
 #[cfg(test)]
 fn verify_direct_ticketless_nsz(
     input: &Path,
@@ -589,7 +626,7 @@ fn verify_direct_ticketless_nsz(
     prod_keys: &Path,
     cancel: &AtomicBool,
 ) -> Result<bool> {
-    verify_direct_ticketless_nsz_with_space(input, hactool, prod_keys, cancel, None)
+    verify_direct_ticketless_nsz_with_space(input, hactool, prod_keys, cancel, None, false)
 }
 
 /// Verify all members of a ticketless NSZ before allowing direct merge.
@@ -602,6 +639,7 @@ fn verify_direct_ticketless_nsz_with_space(
     prod_keys: &Path,
     cancel: &AtomicBool,
     workspace_space: Option<u64>,
+    allow_weak_compression: bool,
 ) -> Result<bool> {
     use crate::formats::{
         name::{ends_with_ascii_case, filename_collision_key, validate_container_filename},
@@ -630,6 +668,7 @@ fn verify_direct_ticketless_nsz_with_space(
     let mut names = HashSet::new();
     let mut planned = Vec::with_capacity(entries.len());
     let mut decoded_ncz = 0u64;
+    let mut encoded_ncz = 0u64;
     let mut total = 0u64;
     let mut largest_raw = 0u64;
     for (i, entry) in entries.iter().enumerate() {
@@ -641,12 +680,15 @@ fn verify_direct_ticketless_nsz_with_space(
             decoded_ncz = decoded_ncz
                 .checked_add(size)
                 .context("NCZ merge preflight size overflow")?;
+            encoded_ncz = encoded_ncz
+                .checked_add(entry.size)
+                .context("Encoded NCZ size overflow")?;
             let exceeds_small =
                 decoded_ncz > DIRECT_NCZ_MAX_BYTES || decoded_ncz > (available / 32) as u64;
             // A workspace capacity query does not authorize allocation of
             // the whole payload; it only permits bounded streaming later.
             if exceeds_small
-                && (workspace_space.is_none()
+                && ((!allow_weak_compression && workspace_space.is_none())
                     || available < DIRECT_NCZ_PRESSURE_MIN_MEMORY
                     || decoded_ncz > DIRECT_NCZ_PRESSURE_MAX_BYTES)
             {
@@ -671,6 +713,8 @@ fn verify_direct_ticketless_nsz_with_space(
     }
     if !direct_ncz_preflight_allowed(decoded_ncz, total, available)
         && !direct_ncz_pressure_allowed(decoded_ncz, total, available, workspace_space)
+        && !(allow_weak_compression
+            && direct_ncz_weak_compression_allowed(decoded_ncz, encoded_ncz, available))
     {
         return Ok(false);
     }
@@ -772,6 +816,29 @@ fn prepare_merge_inputs(
     cancel: &AtomicBool,
     log: &mut dyn FnMut(String),
 ) -> Result<Vec<(PathBuf, PathBuf)>> {
+    prepare_merge_inputs_with_policy(
+        inputs,
+        temp_root,
+        threads,
+        direct_nsz_keys,
+        verification_tools,
+        cancel,
+        log,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_merge_inputs_with_policy(
+    inputs: &[PathBuf],
+    temp_root: &Path,
+    threads: usize,
+    direct_nsz_keys: Option<&KeySet>,
+    verification_tools: Option<(&Path, &Path)>,
+    cancel: &AtomicBool,
+    log: &mut dyn FnMut(String),
+    allow_weak_compression: bool,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
     // A repeated literal input path is one preparation job. Preserve the
     // original ordering and multiplicity for downstream metadata selection,
     // but do not decode or stage the same large package twice. No alias or
@@ -846,6 +913,7 @@ fn prepare_merge_inputs(
                                 crate::disk_space::available_disk_bytes(temp_root)
                                     .ok()
                                     .flatten(),
+                                allow_weak_compression,
                             )?
                         {
                             return Ok((input.clone(), input.clone()));
@@ -1041,6 +1109,34 @@ fn make_direct_merge_member(
     })
 }
 
+/// Lookup the first matching physical entry, exactly as the legacy
+/// linear resolver does. Never silently prefer .nca over an earlier .ncz.
+struct MergeEntryIndex<'a> {
+    entries: &'a [ContainerEntry],
+    names: std::collections::HashMap<String, usize>,
+}
+
+impl<'a> MergeEntryIndex<'a> {
+    fn new(entries: &'a [ContainerEntry], cancel: &AtomicBool) -> Result<Self> {
+        let mut names = std::collections::HashMap::with_capacity(entries.len());
+        for (i, entry) in entries.iter().enumerate() {
+            crate::cancel_io::check(cancel)?;
+            names.entry(entry.name.to_ascii_lowercase()).or_insert(i);
+        }
+        Ok(Self { entries, names })
+    }
+
+    fn resolve(&self, wanted: &str) -> Option<&'a ContainerEntry> {
+        let ncz = format!("{}.ncz", wanted.strip_suffix(".nca").unwrap_or(wanted));
+        let raw = self.names.get(&wanted.to_ascii_lowercase());
+        let compressed = self.names.get(&ncz.to_ascii_lowercase());
+        raw.into_iter()
+            .chain(compressed)
+            .min()
+            .map(|&i| &self.entries[i])
+    }
+}
+
 /// Collect precisely the members chosen by the existing CNMT precedence
 /// algorithm without materializing any of the NCA/NCZ content. Same-named
 /// NCAs referenced with contradictory CNMT sizes/hashes are rejected.
@@ -1049,6 +1145,10 @@ fn plan_direct_merge_members(
     sources: &[SourceInfo],
     cancel: &AtomicBool,
 ) -> Result<Vec<DirectMergeMember>> {
+    let indexes = sources
+        .iter()
+        .map(|source| MergeEntryIndex::new(&source.entries, cancel))
+        .collect::<Result<Vec<_>>>()?;
     let mut planned = BTreeMap::<String, DirectMergeMember>::new();
     for candidate in candidates {
         ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
@@ -1056,16 +1156,17 @@ fn plan_direct_merge_members(
         let name = &candidate.cnmt.cnmt_nca_name;
         let lower = name.to_ascii_lowercase();
         if let std::collections::btree_map::Entry::Vacant(slot) = planned.entry(lower) {
-            let entry = resolve_content_entry(&own.entries, name)
+            let entry = indexes[candidate.source]
+                .resolve(name)
                 .with_context(|| format!("병합 필수 CNMT NCA 누락: {name}"))?;
             slot.insert(make_direct_merge_member(name, own, entry, None)?);
         }
-        for content in candidate
-            .cnmt
-            .contents
-            .iter()
-            .filter(|content| include_merge_content(content, sources))
-        {
+        for content in candidate.cnmt.contents.iter().filter(|content| {
+            content.content_type != 6 || {
+                let wanted = format!("{}.nca", content.nca_id);
+                indexes.iter().any(|index| index.resolve(&wanted).is_some())
+            }
+        }) {
             let name = format!("{}.nca", content.nca_id);
             let lower = name.to_ascii_lowercase();
             if let Some(prior) = planned.get(&lower) {
@@ -1082,10 +1183,7 @@ fn plan_direct_merge_members(
             let preferred = std::iter::once(candidate.source)
                 .chain((0..sources.len()).filter(|&index| index != candidate.source));
             let (source, entry) = preferred
-                .filter_map(|i| {
-                    resolve_content_entry(&sources[i].entries, &name)
-                        .map(|entry| (&sources[i], entry))
-                })
+                .filter_map(|i| indexes[i].resolve(&name).map(|entry| (&sources[i], entry)))
                 .next()
                 .with_context(|| format!("병합 필수 콘텐츠 누락: {name}"))?;
             let member = make_direct_merge_member(
@@ -1508,12 +1606,11 @@ fn partition_for_meta(meta_type: ContentMetaType) -> &'static str {
 }
 
 fn has_multiple_sources(candidates: &[Candidate]) -> bool {
-    candidates
-        .iter()
-        .map(|candidate| candidate.source)
-        .collect::<HashSet<_>>()
-        .len()
-        >= 2
+    candidates.first().is_some_and(|first| {
+        candidates
+            .iter()
+            .any(|candidate| candidate.source != first.source)
+    })
 }
 
 fn add_named_entry(
@@ -2617,14 +2714,16 @@ mod tests {
             &helper,
             &prod,
             &cancel,
-            Some(0)
+            Some(0),
+            false
         )?);
         assert!(!verify_direct_ticketless_nsz_with_space(
             &heavy,
             &helper,
             &prod,
             &cancel,
-            Some(u64::MAX)
+            Some(u64::MAX),
+            false
         )?);
         files.push(("auxiliary.bin".into(), padding));
         let mixed = temp.path().join("mixed.nsz");
@@ -2705,7 +2804,8 @@ mod tests {
             &helper,
             &prod,
             &cancel,
-            Some(0)
+            Some(0),
+            false
         )?);
         let err = prepare_merge_inputs(
             &[bad],
@@ -2807,6 +2907,16 @@ mod tests {
     #[test]
     #[ignore = "requires a user-authorized multi-GiB ticketless NSZ and isolated keys"]
     fn stage11023_real_heavy_nsz_pressure_route() -> Result<()> {
+        run_real_heavy_nsz_comparison(false)
+    }
+
+    #[test]
+    #[ignore = "requires a user-authorized multi-GiB ticketless NSZ and isolated keys"]
+    fn stage11028_real_heavy_nsz_adaptive_abba() -> Result<()> {
+        run_real_heavy_nsz_comparison(true)
+    }
+
+    fn run_real_heavy_nsz_comparison(adaptive: bool) -> Result<()> {
         let env_path = |name: &str| -> Result<PathBuf> {
             Ok(PathBuf::from(
                 std::env::var_os(name).context("Missing isolated QA argument")?,
@@ -2825,21 +2935,49 @@ mod tests {
         let keys = KeySet::load_with_local_title_keys(&prod)?;
         let mut reference = None;
         let mut baseline_bytes = 0;
-        for (i, direct) in [false, true].into_iter().enumerate() {
+        let schedule: &[bool] = if adaptive {
+            &[false, true, true, false]
+        } else {
+            &[false, true]
+        };
+        for (i, &direct) in schedule.iter().enumerate() {
             let work = root.join(format!("run_{i}"));
             fs::create_dir(&work)?;
             let start = std::time::Instant::now();
             let path = if direct {
-                ensure!(
-                    verify_direct_ticketless_nsz_with_space(
-                        &input,
-                        &helper,
-                        &prod,
+                if adaptive {
+                    // Real normal-capacity path, never conflate the earlier
+                    // simulated pressure comparison with this policy test.
+                    let free = crate::disk_space::available_disk_bytes(&work)?
+                        .context("Capacity unavailable")?;
+                    assert!(free >= crate::disk_space::required_disk_space(baseline_bytes));
+                    let prepared = prepare_merge_inputs(
+                        std::slice::from_ref(&input),
+                        &work,
+                        1,
+                        None,
+                        Some((&helper, &prod)),
                         &cancel,
-                        Some(0)
-                    )?,
-                    "Real sample requires the staged recovery path"
-                );
+                        &mut |_| {},
+                    )?;
+                    assert_eq!(
+                        prepared,
+                        [(input.clone(), input.clone())],
+                        "Normal-capacity input did not qualify"
+                    );
+                } else {
+                    ensure!(
+                        verify_direct_ticketless_nsz_with_space(
+                            &input,
+                            &helper,
+                            &prod,
+                            &cancel,
+                            Some(0),
+                            false
+                        )?,
+                        "Pressure route requires staged recovery"
+                    );
+                }
                 assert_eq!(fs::read_dir(&work)?.count(), 0);
                 input.clone()
             } else {
@@ -2887,8 +3025,13 @@ mod tests {
             } else {
                 reference = Some(result);
             }
+            let stage = if adaptive {
+                "STAGE11028_ADAPTIVE"
+            } else {
+                "STAGE11023_HEAVY"
+            };
             println!(
-                "STAGE11023_HEAVY direct={direct} encoded_bytes={} prepared_bytes={} merged_bytes={size} members={} prepare_ms={prepare_ms} total_ms={total_ms} exact=true",
+                "{stage} direct={direct} encoded_bytes={} prepared_bytes={} merged_bytes={size} members={} prepare_ms={prepare_ms} total_ms={total_ms} exact=true",
                 stamp.length,
                 if direct { 0 } else { baseline_bytes },
                 members.len()
@@ -2936,7 +3079,7 @@ mod tests {
         )?;
         let baseline_ms = start.elapsed().as_millis();
         let start = std::time::Instant::now();
-        let prepared = prepare_merge_inputs(
+        let prepared = prepare_merge_inputs_with_policy(
             &[input.clone(), input.clone()],
             &work,
             2,
@@ -2944,6 +3087,7 @@ mod tests {
             Some((&helper, &prod)),
             &cancel,
             &mut |_| {},
+            false,
         )?;
         let shared_ms = start.elapsed().as_millis();
         let stage = work.join("prepared_0.nsp");
@@ -3002,6 +3146,138 @@ mod tests {
                 allowed
             );
         }
+    }
+
+    #[test]
+    fn stage11025_weak_compression_gate_rejects_expensive_or_unbounded_payloads() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let memory = GIB as usize;
+        assert!(!direct_ncz_weak_compression_allowed(
+            255 * MIB,
+            255 * MIB,
+            memory
+        ));
+        assert!(direct_ncz_weak_compression_allowed(
+            256 * MIB,
+            (256 * MIB * 9).div_ceil(10),
+            memory
+        ));
+        assert!(direct_ncz_weak_compression_allowed(
+            5 * GIB,
+            5 * GIB * 9 / 10,
+            memory
+        ));
+        assert!(!direct_ncz_weak_compression_allowed(
+            5 * GIB,
+            5 * GIB * 9 / 10 - 1,
+            memory
+        ));
+        assert!(!direct_ncz_weak_compression_allowed(5 * GIB, GIB, memory));
+        assert!(!direct_ncz_weak_compression_allowed(
+            8 * GIB + 1,
+            u64::MAX,
+            memory
+        ));
+        assert!(!direct_ncz_weak_compression_allowed(
+            5 * GIB,
+            5 * GIB,
+            memory - 1
+        ));
+    }
+
+    #[test]
+    fn stage11026_repeated_prepared_metadata_is_discovered_once() -> Result<()> {
+        let prepared = [
+            (PathBuf::from("a.nsz"), PathBuf::from("a.nsp")),
+            (PathBuf::from("b.nsp"), PathBuf::from("b.nsp")),
+            (PathBuf::from("a.nsz"), PathBuf::from("a.nsp")),
+        ];
+        let cancel = AtomicBool::new(false);
+        let mut calls = Vec::new();
+        let mut progress = Vec::new();
+        let sources = collect_prepared_merge_sources(
+            &prepared,
+            &cancel,
+            |i, path| {
+                calls.push((i, path.to_owned()));
+                Ok((
+                    vec![ContainerEntry {
+                        name: format!("{i}.nca"),
+                        offset: 16,
+                        size: 32,
+                    }],
+                    Vec::new(),
+                    false,
+                ))
+            },
+            &mut |_| {},
+            &mut |v| progress.push(v),
+        )?;
+        assert_eq!(
+            calls,
+            [(0, PathBuf::from("a.nsp")), (1, PathBuf::from("b.nsp"))]
+        );
+        assert_eq!(sources.len(), 3);
+        assert_eq!(sources[0].entries, sources[2].entries);
+        assert_eq!(sources[2].original, prepared[2].0);
+        assert_eq!(progress.len(), 3);
+        assert_eq!(progress[2], 0.20);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(
+            collect_prepared_merge_sources(
+                &prepared,
+                &cancel,
+                |_, _| panic!("Cancelled discovery"),
+                &mut |_| {},
+                &mut |_| {}
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage11027_index_matches_linear_entry_precedence_and_case() -> Result<()> {
+        let names = [
+            "AAA.NCZ",
+            "aaa.nca",
+            "BBB.NCA",
+            "bbb.ncz",
+            "bbb.nca",
+            "ccc.cnmt.ncz",
+            "DDD.NCA",
+            "ddd.NCA.ncz",
+            "opaque.bin",
+            "opaque.bin.ncz",
+        ];
+        let entries = names
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| ContainerEntry {
+                name: name.into(),
+                offset: i as u64 * 32,
+                size: 32,
+            })
+            .collect::<Vec<_>>();
+        let cancel = AtomicBool::new(false);
+        for items in [entries.clone(), entries.iter().rev().cloned().collect()] {
+            let index = MergeEntryIndex::new(&items, &cancel)?;
+            for wanted in [
+                "aaa.nca",
+                "AAA.NCA",
+                "bbb.nca",
+                "ccc.cnmt.nca",
+                "DDD.NCA",
+                "opaque.bin",
+                "absent.nca",
+            ] {
+                assert_eq!(index.resolve(wanted), resolve_content_entry(&items, wanted));
+            }
+        }
+        cancel.store(true, Ordering::Relaxed);
+        assert!(MergeEntryIndex::new(&entries, &cancel).is_err());
+        Ok(())
     }
 
     #[test]
