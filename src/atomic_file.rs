@@ -75,15 +75,18 @@ pub fn ensure_distinct_output<'a>(
     inputs: impl IntoIterator<Item = &'a Path>,
     destination: &Path,
 ) -> Result<()> {
-    let _destination = match File::open(destination) {
-        Ok(file) => Some(file),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error).context("Cannot inspect output identity"),
-    };
+    // Capture the destination identity once, not once per batch input.
+    let destination_file = open_optional_destination(destination)?;
+    let destination_identity = destination_file.as_ref().map(file_identity).transpose()?;
     for input in inputs {
-        let _source = File::open(input).context("Cannot inspect input identity")?;
+        let source = File::open(input).context("Cannot inspect input identity")?;
         ensure!(
-            !same_file(input, destination)?,
+            input != destination
+                && match destination_identity {
+                    Some(identity) =>
+                        !identities_match(input, destination, file_identity(&source)?, identity)?,
+                    None => true,
+                },
             "Output would overwrite an input file: {}",
             destination.display()
         );
@@ -91,43 +94,76 @@ pub fn ensure_distinct_output<'a>(
     Ok(())
 }
 
+fn open_optional_destination(path: &Path) -> Result<Option<File>> {
+    match File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("Cannot inspect output identity"),
+    }
+}
+
 pub(crate) fn same_file(source: &Path, destination: &Path) -> Result<bool> {
     if source == destination {
         return Ok(true);
     }
-    if let (Ok(left), Ok(right)) = (fs::canonicalize(source), fs::canonicalize(destination))
-        && left == right
+    let src = File::open(source).context("Cannot inspect input identity")?;
+    let Some(dst) = open_optional_destination(destination)? else {
+        return Ok(false);
+    };
+    identities_match(
+        source,
+        destination,
+        file_identity(&src)?,
+        file_identity(&dst)?,
+    )
+}
+
+fn identities_match(
+    source: &Path,
+    destination: &Path,
+    left: (u64, u64),
+    right: (u64, u64),
+) -> Result<bool> {
+    #[cfg(any(windows, unix))]
     {
-        return Ok(true);
+        let _ = (source, destination);
+        Ok(left == right)
     }
-    #[cfg(unix)]
-    if let (Ok(left), Ok(right)) = (fs::metadata(source), fs::metadata(destination)) {
-        use std::os::unix::fs::MetadataExt;
-        if left.dev() == right.dev() && left.ino() == right.ino() {
-            return Ok(true);
-        }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (left, right);
+        Ok(fs::canonicalize(source)? == fs::canonicalize(destination)?)
     }
+}
+
+fn file_identity(file: &File) -> Result<(u64, u64)> {
     #[cfg(windows)]
-    if let (Ok(src), Ok(dst)) = (File::open(source), File::open(destination)) {
+    {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::{
             Foundation::HANDLE,
             Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
         };
-        let mut a = BY_HANDLE_FILE_INFORMATION::default();
-        let mut b = BY_HANDLE_FILE_INFORMATION::default();
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
         unsafe {
-            GetFileInformationByHandle(HANDLE(src.as_raw_handle()), &mut a)?;
-            GetFileInformationByHandle(HANDLE(dst.as_raw_handle()), &mut b)?;
+            GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
         }
-        if a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
-            && a.nFileIndexHigh == b.nFileIndexHigh
-            && a.nFileIndexLow == b.nFileIndexLow
-        {
-            return Ok(true);
-        }
+        Ok((
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        ))
     }
-    Ok(false)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = file;
+        Ok((0, 0))
+    }
 }
 
 /// Bind a parsed mapping to the actual source handles, not just lengths.
@@ -143,33 +179,10 @@ pub(crate) struct SourceStamp {
 impl SourceStamp {
     pub(crate) fn capture(file: &File) -> Result<Self> {
         let meta = file.metadata()?;
-        #[cfg(windows)]
-        let identity = {
-            use std::os::windows::io::AsRawHandle;
-            use windows::Win32::{
-                Foundation::HANDLE,
-                Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
-            };
-            let mut info = BY_HANDLE_FILE_INFORMATION::default();
-            unsafe {
-                GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
-            }
-            (
-                u64::from(info.dwVolumeSerialNumber),
-                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-            )
-        };
-        #[cfg(unix)]
-        let identity = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        };
-        #[cfg(not(any(windows, unix)))]
-        let identity = (0, 0);
         Ok(Self {
             length: meta.len(),
             modified: meta.modified()?,
-            identity,
+            identity: file_identity(file)?,
         })
     }
 }
@@ -216,6 +229,8 @@ fn copy_exact_digest<R: Read, W: Write>(
     cancel: &AtomicBool,
 ) -> Result<[u8; 32]> {
     ensure!(!buf.is_empty(), "Empty publication buffer");
+    let mut input = crate::cancel_io::CancelIo::new(input, cancel);
+    let mut output = crate::cancel_io::CancelIo::new(output, cancel);
     let mut remaining = length;
     let mut digest = Sha256::new();
     while remaining != 0 {
@@ -347,6 +362,55 @@ pub(crate) fn publish_generated_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage11002_batch_identity_rejects_alias_and_missing_input() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = dir.path().join("first.nsp");
+        let second = dir.path().join("second.nsp");
+        let alias = dir.path().join("alias.nsp");
+        let missing = dir.path().join("missing.nsp");
+        fs::write(&first, b"first")?;
+        fs::write(&second, b"second")?;
+        fs::hard_link(&second, &alias)?;
+        assert!(same_file(&second, &alias)?);
+        assert!(!same_file(&first, &alias)?);
+        assert!(!same_file(&first, &missing)?);
+        assert!(same_file(&missing, &first).is_err());
+        assert!(ensure_distinct_output([first.as_path(), second.as_path()], &alias).is_err());
+        ensure_distinct_output([first.as_path(), second.as_path()], &missing)?;
+        assert!(ensure_distinct_output([missing.as_path()], &first).is_err());
+        assert_eq!(fs::read(&first)?, b"first");
+        assert_eq!(fs::read(&second)?, b"second");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stage11002_locked_identity_is_not_proof_of_distinct_files() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source.nsp");
+        let destination = dir.path().join("destination.nsp");
+        fs::write(&source, b"source")?;
+        fs::write(&destination, b"destination")?;
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&destination)?;
+        assert!(same_file(&source, &destination).is_err());
+        assert!(ensure_distinct_output([source.as_path()], &destination).is_err());
+        drop(locked);
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&source)?;
+        assert!(same_file(&source, &destination).is_err());
+        drop(locked);
+        assert_eq!(fs::read(&source)?, b"source");
+        assert_eq!(fs::read(&destination)?, b"destination");
+        Ok(())
+    }
 
     #[test]
     fn stage3520_bounded_digest_copy_handles_short_extra_and_cancelled_inputs() -> Result<()> {

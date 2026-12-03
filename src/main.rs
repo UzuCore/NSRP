@@ -64,6 +64,54 @@ static INPUT_SCAN_GENERATION: AtomicU64 = AtomicU64::new(0);
 static DROP_CONTEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 static LAST_PROGRESS_BUCKET: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// Keep the worker reservation until its queued UI completion has been
+/// consumed (or discarded when the window closes). A second job must not
+/// begin while the previous job can still clear its state or cancellation.
+struct UiCompletionLease {
+    running: Arc<AtomicBool>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for UiCompletionLease {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.store(false, Ordering::Relaxed);
+        }
+        self.running.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stage11003_completion_keeps_worker_reserved_until_ui_consumes_or_discards() {
+    let running = Arc::new(AtomicBool::new(true));
+    let cancel = Arc::new(AtomicBool::new(true));
+    let lease = UiCompletionLease {
+        running: running.clone(),
+        cancel: Some(cancel.clone()),
+    };
+    let queued = move || {
+        let _lease = lease;
+    };
+    assert!(running.load(Ordering::SeqCst));
+    assert!(cancel.load(Ordering::Relaxed));
+    queued();
+    assert!(!running.load(Ordering::SeqCst));
+    assert!(!cancel.load(Ordering::Relaxed));
+    running.store(true, Ordering::SeqCst);
+    cancel.store(true, Ordering::Relaxed);
+    let lease = UiCompletionLease {
+        running: running.clone(),
+        cancel: Some(cancel.clone()),
+    };
+    let queued = move || {
+        let _lease = lease;
+    };
+    drop(queued);
+    assert!(!running.load(Ordering::SeqCst));
+    assert!(!cancel.load(Ordering::Relaxed));
+}
+
 #[cfg(windows)]
 struct InstanceGuard(windows::Win32::Foundation::HANDLE);
 
@@ -408,10 +456,13 @@ fn wire_operation_actions(
                 let log_output_dir = request.output_dir.clone();
                 let result = run_operation(request, &paths_thread, &cancel_thread, &weak_thread);
                 let cancelled = cancel_thread.load(Ordering::Relaxed);
-                busy_thread.store(false, Ordering::SeqCst);
-                cancel_thread.store(false, Ordering::Relaxed);
+                let completion = UiCompletionLease {
+                    running: busy_thread,
+                    cancel: Some(cancel_thread),
+                };
                 let weak_finish = weak_thread.clone();
                 let _ = egui_runtime::invoke_from_event_loop(weak_finish.clone(), move || {
+                    let _completion = completion;
                     if let Some(ui) = weak_finish.upgrade() {
                         ui.set_busy(false);
                         ui.set_stop_requested(false);
@@ -1295,6 +1346,7 @@ fn wire_analyze_package(window: &AppWindow, paths: AppPaths) {
         ui.set_analyze_analyzing(true);
         ui.set_analyze_stop_requested(false);
         ui.set_status_text("파일 구조 읽는 중".into());
+        LAST_PROGRESS_BUCKET.store(u32::MAX, Ordering::Relaxed);
         ui.set_progress(0.05);
         let basename = input
             .file_name()
@@ -1321,19 +1373,23 @@ fn wire_analyze_package(window: &AppWindow, paths: AppPaths) {
                 )
             })();
             let cancelled = cancel_thread.load(Ordering::Relaxed);
-            analyzing_thread.store(false, Ordering::SeqCst);
+            let completion = UiCompletionLease {
+                running: analyzing_thread,
+                cancel: Some(cancel_thread),
+            };
             let _ = egui_runtime::invoke_from_event_loop(weak_thread.clone(), move || {
+                let _completion = completion;
                 let Some(ui) = weak_thread.upgrade() else {
                     return;
                 };
+                ui.set_analyze_analyzing(false);
+                ui.set_analyze_stop_requested(false);
                 let still_current = split_paths(&ui.get_input_paths())
                     .first()
                     .is_some_and(|current| current == &input);
-                if !still_current {
+                if !still_current || ui.get_selected_tab() != 3 {
                     return;
                 }
-                ui.set_analyze_analyzing(false);
-                ui.set_analyze_stop_requested(false);
                 if cancelled {
                     clear_analyze_ui(&ui);
                     ui.set_status_text("중지됨".into());
@@ -1505,11 +1561,22 @@ fn wire_title_analyzer(window: &AppWindow, paths: AppPaths) {
                     &local_cancel,
                 )
             })();
-            analyzing_thread.store(false, Ordering::SeqCst);
+            let completion = UiCompletionLease {
+                running: analyzing_thread,
+                cancel: None,
+            };
             let weak_done = weak_thread.clone();
             let _ = egui_runtime::invoke_from_event_loop(weak_done.clone(), move || {
+                let _completion = completion;
                 if let Some(ui) = weak_done.upgrade() {
                     ui.set_title_analyzing(false);
+                    if ui.get_selected_tab() != 1
+                        || !split_paths(&ui.get_input_paths())
+                            .first()
+                            .is_some_and(|current| current == &input)
+                    {
+                        return;
+                    }
                     match result {
                         Ok(info) => {
                             ui.set_title_english(info.english.into());

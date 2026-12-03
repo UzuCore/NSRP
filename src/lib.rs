@@ -1,6 +1,7 @@
 #![allow(clippy::too_many_arguments)]
 
 mod atomic_file;
+mod cancel_io;
 pub use atomic_file::ensure_distinct_output;
 pub use formats::name::filename_collision_key;
 pub mod config;

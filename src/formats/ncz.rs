@@ -5,7 +5,6 @@
 //! the NCZ section/block headers and the reversible zstd stream.
 
 use anyhow::{Context, Result, ensure};
-use byteorder::{LittleEndian, WriteBytesExt};
 use std::{
     io::{Cursor, Write},
     sync::atomic::AtomicBool,
@@ -80,15 +79,20 @@ pub fn validated_ncz_body_size(sections: &[NczSection]) -> Result<u64> {
 
 pub fn write_section_table<W: Write>(mut out: W, sections: &[NczSection]) -> Result<()> {
     validated_ncz_body_size(sections)?;
-    out.write_all(STREAM_MAGIC)?;
-    out.write_i64::<LittleEndian>(sections.len() as i64)?;
-    for s in sections {
-        out.write_i64::<LittleEndian>(s.offset as i64)?;
-        out.write_i64::<LittleEndian>(s.size as i64)?;
-        out.write_i64::<LittleEndian>(s.crypto_type)?;
-        out.write_all(&[0u8; 8])?;
-        out.write_all(&s.crypto_key)?;
-        out.write_all(&s.crypto_counter)?;
+    let mut header = [0u8; 16];
+    header[..8].copy_from_slice(STREAM_MAGIC);
+    header[8..].copy_from_slice(&(sections.len() as i64).to_le_bytes());
+    out.write_all(&header)?;
+    let mut rows = [0u8; 64 * 64];
+    for batch in sections.chunks(64) {
+        for (s, row) in batch.iter().zip(rows.as_chunks_mut::<64>().0) {
+            row[0..8].copy_from_slice(&s.offset.to_le_bytes());
+            row[8..16].copy_from_slice(&s.size.to_le_bytes());
+            row[16..24].copy_from_slice(&s.crypto_type.to_le_bytes());
+            row[32..48].copy_from_slice(&s.crypto_key);
+            row[48..64].copy_from_slice(&s.crypto_counter);
+        }
+        out.write_all(&rows[..batch.len() * 64])?;
     }
     Ok(())
 }

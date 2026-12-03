@@ -796,7 +796,11 @@ fn copy_exact<R: Read, W: Write>(
     mut remaining: u64,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let mut buffer = vec![0u8; 8 * 1024 * 1024];
+    crate::cancel_io::check(cancel)?;
+    let mut buffer =
+        crate::memory_budget::try_zeroed::<u8>(remaining.clamp(1, 8 * 1024 * 1024) as usize)?;
+    let mut source = crate::cancel_io::CancelIo::new(source, cancel);
+    let mut output = crate::cancel_io::CancelIo::new(output, cancel);
     while remaining > 0 {
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
@@ -806,6 +810,7 @@ fn copy_exact<R: Read, W: Write>(
         output.write_all(&buffer[..take])?;
         remaining -= take as u64;
     }
+    crate::cancel_io::check(cancel)?;
     Ok(())
 }
 

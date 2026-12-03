@@ -170,12 +170,12 @@ pub(crate) fn copy_raw_member_verified_with_progress<R: Read + Seek, W: Read + W
     while left != 0 {
         ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         let n = left.min(scratch.len() as u64) as usize;
-        reader.read_exact(&mut scratch[..n])?;
+        crate::cancel_io::CancelIo::new(&mut *reader, cancel).read_exact(&mut scratch[..n])?;
         ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         if let Some(hash) = &mut digest {
             hash.update(&scratch[..n]);
         }
-        out.write_all(&scratch[..n])?;
+        crate::cancel_io::CancelIo::new(&mut *out, cancel).write_all(&scratch[..n])?;
         left -= n as u64;
         progress(size - left, size);
     }
@@ -298,7 +298,12 @@ pub(crate) fn prepare_verified_ncz_region<R: Read + Seek>(
     cancel: &AtomicBool,
 ) -> Result<crate::formats::ncz_stream::PreparedNczRegion> {
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    let prepared = crate::formats::ncz_stream::prepare_ncz_region(reader, offset, encoded_size)?;
+    let prepared = crate::formats::ncz_stream::prepare_ncz_region_with_cancel(
+        reader,
+        offset,
+        encoded_size,
+        cancel,
+    )?;
     if let Some(record) = expected {
         crate::integrity::require_match(
             record.size == prepared.size() && record.hash != [0; 32],
@@ -345,7 +350,12 @@ pub(crate) fn materialize_entry_verified(
     );
     let prepared = is_ncz
         .then(|| {
-            crate::formats::ncz_stream::prepare_ncz_region(&mut reader, entry.offset, entry.size)
+            crate::formats::ncz_stream::prepare_ncz_region_with_cancel(
+                &mut reader,
+                entry.offset,
+                entry.size,
+                cancel,
+            )
         })
         .transpose()?;
     let size = prepared.as_ref().map_or(entry.size, |p| p.size());

@@ -2510,6 +2510,8 @@ fn copy_exact<R: Read, W: Write>(
     cancel: &AtomicBool,
 ) -> Result<()> {
     ensure_not_cancelled(cancel)?;
+    let mut reader = crate::cancel_io::CancelIo::new(reader, cancel);
+    let mut writer = crate::cancel_io::CancelIo::new(writer, cancel);
     if size == 0 {
         writer.flush()?;
         return ensure_not_cancelled(cancel);

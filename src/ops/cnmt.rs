@@ -1,5 +1,5 @@
 use crate::{
-    formats::ncz_stream::{prepare_ncz_region, restore_prepared_ncz_region},
+    formats::ncz_stream::{prepare_ncz_region_with_cancel, restore_prepared_ncz_region},
     keys::KeySet,
     ops::{
         container::{ContainerEntry, extract_entry, list_entries},
@@ -107,7 +107,7 @@ fn read_cnmt_from_stable_region(
     );
     let raw = if crate::formats::name::ends_with_ascii_case(entry.name.as_ref(), ".ncz") {
         let mut file = BufReader::with_capacity(metadata_copy_capacity(entry.size), &mut *source);
-        let prepared = prepare_ncz_region(&mut file, entry.offset, entry.size)?;
+        let prepared = prepare_ncz_region_with_cancel(&mut file, entry.offset, entry.size, cancel)?;
         let decoded_size = prepared.size();
         ensure!(
             decoded_size <= MAX_IN_MEMORY_CNMT_NCA,
@@ -686,7 +686,8 @@ fn extract_metadata_nca(
             "NCZ retry outside stable source"
         );
         let mut reader = BufReader::with_capacity(metadata_copy_capacity(entry.size), &mut source);
-        let prepared = prepare_ncz_region(&mut reader, entry.offset, entry.size)?;
+        let prepared =
+            prepare_ncz_region_with_cancel(&mut reader, entry.offset, entry.size, cancel)?;
         let expected = prepared.size();
         ensure!(
             expected <= MAX_DISK_CNMT_NCA,

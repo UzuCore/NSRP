@@ -10,6 +10,7 @@
 //! Entries of type 0 copy bytes directly; type 1 represents zeros; type 3
 //! holds a raw LZ4 block. No GPL-licensed implementation is copied here.
 
+use crate::cancel_io::{CancelIo, check as check_cancel};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::VecDeque,
@@ -91,46 +92,6 @@ fn encode_lz4_block(src: &[u8], table: &mut [u16], out: &mut Vec<u8>) {
     out.extend_from_slice(&src[anchor..]);
 }
 
-// Use a non-Interrupted error for cancellation: read_exact/write_all
-// automatically retry Interrupted. Check again after a successful final
-// short read/write, including paths that would otherwise return None.
-fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
-    if cancel.load(Ordering::Relaxed) {
-        Err(io::Error::other("operation cancelled"))
-    } else {
-        Ok(())
-    }
-}
-
-struct CancelIo<'a, T> {
-    inner: &'a mut T,
-    cancel: &'a AtomicBool,
-}
-
-impl<T: Read> Read for CancelIo<'_, T> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        check_cancel(self.cancel)?;
-        let n = self.inner.read(buf)?;
-        check_cancel(self.cancel)?;
-        Ok(n)
-    }
-}
-
-impl<T: Write> Write for CancelIo<'_, T> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        check_cancel(self.cancel)?;
-        let n = self.inner.write(buf)?;
-        check_cancel(self.cancel)?;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        check_cancel(self.cancel)?;
-        self.inner.flush()?;
-        check_cancel(self.cancel)
-    }
-}
-
 /// Description of a compressed physical data layer (data + BucketTree).
 /// Only use this after the caller has built a fully verified logical image.
 pub(crate) struct EncodedStorage {
@@ -184,14 +145,8 @@ pub(crate) fn encode_storage<R: Read, W: Write>(
     let mut dictionary = crate::memory_budget::try_zeroed::<u16>(65536)?;
     let mut encoded = Vec::new();
     encoded.try_reserve_exact(MAX_BLOCK + 512)?;
-    let mut source = CancelIo {
-        inner: source,
-        cancel,
-    };
-    let mut output = CancelIo {
-        inner: output,
-        cancel,
-    };
+    let mut source = CancelIo::new(source, cancel);
+    let mut output = CancelIo::new(output, cancel);
     let mut physical = 0u64;
     for i in 0..count {
         ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
