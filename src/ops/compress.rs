@@ -9,8 +9,9 @@ use crate::{
         cnmt::{discover_game_metadata, extract_and_parse_cnmts},
         container::list_entries,
         ncz_integrity::{
-            ExpectedNcas, NczPreflightCache, NczVerification, copy_raw_member_verified,
-            discover_expected_ncas, prepare_verified_ncz_region, verify_decoded_ncz,
+            ExpectedNcas, NczPreflightCache, NczVerification,
+            copy_raw_member_verified_with_progress, discover_expected_ncas,
+            prepare_verified_ncz_region, verify_decoded_ncz,
         },
     },
 };
@@ -105,12 +106,15 @@ pub fn compress_nsp(
             }
             let head_len = entry.size.min(NCA_NCZ_HEADER_SIZE as u64) as usize;
             let head = &mut head[..head_len];
-            source.seek(SeekFrom::Start(abs))?;
-            source.read_exact(head)?;
+            let mut reader = crate::cancel_io::CancelIo::new(&mut source, cancel);
+            reader.seek(SeekFrom::Start(abs))?;
+            reader.read_exact(head)?;
             anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
 
             if head.len() >= NCA_NCZ_HEADER_SIZE {
-                match make_ncz_plan_from_reader(&mut source, abs, entry.size, head, keys) {
+                let planned = make_ncz_plan_from_reader(&mut reader, abs, entry.size, head, keys);
+                crate::cancel_io::check(cancel)?;
+                match planned {
                     Ok(ncz_plan) => {
                         name = replace_last_extension(&entry.name, "ncz");
                         plan = Some(ncz_plan);
@@ -179,20 +183,30 @@ pub fn compress_nsp(
                     let ratio = if total == 0 {
                         1.0
                     } else {
-                        current as f32 / total as f32
+                        current as f64 / total as f64
                     };
-                    let weighted = base_done as f32 + entry.size as f32 * ratio;
-                    progress((weighted / total_payload as f32) * 0.94);
+                    let weighted = base_done as f64 + entry.size as f64 * ratio.clamp(0.0, 1.0);
+                    progress((weighted / total_payload as f64 * 0.94) as f32);
                 },
             )?;
             log(format!("NCZ 압축: {}", entry.name));
         } else {
             // The unchanged encrypted NCA, ticket or XML must remain byte
             // identical to its source: rewriting a header breaks CNMT hashes.
-            copy_plain_region(&mut source, abs, entry.size, out, &mut scratch, cancel)?;
+            copy_plain_region_with_progress(
+                &mut source,
+                abs,
+                entry.size,
+                out,
+                &mut scratch,
+                cancel,
+                |current, _| {
+                    progress(((done_bytes + current) as f64 / total_payload as f64 * 0.94) as f32);
+                },
+            )?;
         }
         done_bytes += entry.size;
-        progress((done_bytes as f32 / total_payload as f32) * 0.94);
+        progress((done_bytes as f64 / total_payload as f64 * 0.94) as f32);
         if i + 1 == names.len() {
             crate::atomic_file::check_stable_input(input, source.get_ref(), &stamp)?;
         }
@@ -478,10 +492,10 @@ pub(crate) fn decompress_nsz_verified(
                     let ratio = if total == 0 {
                         1.0
                     } else {
-                        current as f32 / total as f32
+                        current as f64 / total as f64
                     };
-                    let weighted = base_done as f32 + entry.size as f32 * ratio.min(1.0);
-                    progress((weighted / total_payload as f32) * 0.94);
+                    let weighted = base_done as f64 + entry.size as f64 * ratio.clamp(0.0, 1.0);
+                    progress((weighted / total_payload as f64 * 0.94) as f32);
                 },
             )?;
             if let Some(record) = expected.get(&names[i].to_ascii_lowercase()) {
@@ -508,7 +522,7 @@ pub(crate) fn decompress_nsz_verified(
         } else if let Some(record) = expected.get(&names[i].to_ascii_lowercase()) {
             // A package can mix compressed and unchanged NCAs. Known
             // CNMT digests must protect both before atomic publication.
-            let verification = copy_raw_member_verified(
+            let verification = copy_raw_member_verified_with_progress(
                 &mut source,
                 abs,
                 entry.size,
@@ -517,6 +531,9 @@ pub(crate) fn decompress_nsz_verified(
                 keys,
                 &mut scratch,
                 cancel,
+                &mut |current, _| {
+                    progress(((done_bytes + current) as f64 / total_payload as f64 * 0.94) as f32)
+                },
             )?;
             if let Some(result) = verification
                 && result != NczVerification::Exact
@@ -527,10 +544,20 @@ pub(crate) fn decompress_nsz_verified(
                 ));
             }
         } else {
-            copy_plain_region(&mut source, abs, entry.size, out, &mut scratch, cancel)?;
+            copy_plain_region_with_progress(
+                &mut source,
+                abs,
+                entry.size,
+                out,
+                &mut scratch,
+                cancel,
+                |current, _| {
+                    progress(((done_bytes + current) as f64 / total_payload as f64 * 0.94) as f32);
+                },
+            )?;
         }
         done_bytes += entry.size;
-        progress((done_bytes as f32 / total_payload as f32) * 0.94);
+        progress((done_bytes as f64 / total_payload as f64 * 0.94) as f32);
         if i + 1 == names.len() {
             crate::atomic_file::check_stable_input(input, source.get_ref(), &stamp)?;
         }
@@ -544,13 +571,30 @@ pub(crate) fn decompress_nsz_verified(
 pub(crate) fn copy_plain_region<R: Read + Seek, W: Write>(
     source: &mut R,
     offset: u64,
-    mut remaining: u64,
+    remaining: u64,
     out: &mut W,
     scratch: &mut [u8],
     cancel: &AtomicBool,
 ) -> Result<()> {
+    copy_plain_region_with_progress(source, offset, remaining, out, scratch, cancel, |_, _| {})
+}
+
+fn copy_plain_region_with_progress<R: Read + Seek, W: Write>(
+    source: &mut R,
+    offset: u64,
+    size: u64,
+    out: &mut W,
+    scratch: &mut [u8],
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<()> {
     anyhow::ensure!(!scratch.is_empty(), "Empty package copy buffer");
-    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    offset
+        .checked_add(size)
+        .context("Package copy extent overflow")?;
+    let mut source = crate::cancel_io::CancelIo::new(source, cancel);
+    let mut out = crate::cancel_io::CancelIo::new(out, cancel);
+    let mut remaining = size;
     source.seek(SeekFrom::Start(offset))?;
     while remaining > 0 {
         if cancel.load(Ordering::Relaxed) {
@@ -561,6 +605,7 @@ pub(crate) fn copy_plain_region<R: Read + Seek, W: Write>(
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
         out.write_all(&scratch[..count])?;
         remaining -= count as u64;
+        progress(size - remaining, size);
     }
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     Ok(())
@@ -1126,6 +1171,104 @@ mod tests {
         assert!(copy_plain_region(&mut source, 0, 64, &mut out, &mut [], &cancel).is_err());
         assert!(copy_plain_region(&mut source, 0, 64, &mut out, &mut [0; 64], &cancel).is_err());
         assert_eq!(out, b"previous");
+        Ok(())
+    }
+
+    #[test]
+    fn stage11007_plain_copy_reports_bytes_and_stops_short_io() -> Result<()> {
+        use std::io::{self, Cursor};
+        struct Stop<'a> {
+            inner: Cursor<Vec<u8>>,
+            cancel: &'a AtomicBool,
+            calls: usize,
+            interrupted: bool,
+        }
+        impl Stop<'_> {
+            fn call(&mut self) -> io::Result<usize> {
+                self.calls += 1;
+                self.cancel.store(true, Ordering::Relaxed);
+                if self.interrupted {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(1)
+                }
+            }
+        }
+        impl Read for Stop<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.call()
+            }
+        }
+        impl Write for Stop<'_> {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.call()
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for Stop<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        for interrupted in [false, true] {
+            let cancel = AtomicBool::new(false);
+            let mut stop = Stop {
+                inner: Cursor::new(vec![0; 32]),
+                cancel: &cancel,
+                calls: 0,
+                interrupted,
+            };
+            let mut out = Vec::new();
+            assert!(copy_plain_region(&mut stop, 0, 32, &mut out, &mut [0; 8], &cancel).is_err());
+            assert_eq!(stop.calls, 1);
+            assert!(out.is_empty());
+            cancel.store(false, Ordering::Relaxed);
+            stop.calls = 0;
+            assert!(
+                copy_plain_region(
+                    &mut Cursor::new([0; 32]),
+                    0,
+                    32,
+                    &mut stop,
+                    &mut [0; 8],
+                    &cancel
+                )
+                .is_err()
+            );
+            assert_eq!(stop.calls, 1);
+        }
+        let cancel = AtomicBool::new(false);
+        let mut progress = Vec::new();
+        let mut out = Vec::new();
+        copy_plain_region_with_progress(
+            &mut Cursor::new([7u8; 30]),
+            0,
+            30,
+            &mut out,
+            &mut [0; 8],
+            &cancel,
+            |done, total| {
+                assert_eq!(total, 30);
+                progress.push(done);
+            },
+        )?;
+        assert_eq!(progress, [8, 16, 24, 30]);
+        assert_eq!(out, [7; 30]);
+        assert!(
+            copy_plain_region_with_progress(
+                &mut Cursor::new([7; 30]),
+                0,
+                30,
+                &mut out,
+                &mut [0; 8],
+                &cancel,
+                |_, _| cancel.store(true, Ordering::Relaxed)
+            )
+            .is_err()
+        );
+        assert_eq!(out.len(), 38);
         Ok(())
     }
 

@@ -204,6 +204,101 @@ fn stage4540_real_high_level_nca_roundtrip() -> Result<()> {
     Ok(())
 }
 
+/// Compare the existing full-overlap MT policy with a smaller overlap on
+/// the same authorized real NCA prefix. The benchmark never changes the
+/// production policy or writes decrypted input to disk.
+#[test]
+#[ignore = "real Level 22 MT scheduling experiment; requires local authorized ROM and keys"]
+fn stage11009_real_level22_overlap_matrix() -> Result<()> {
+    use crate::formats::nca::CryptoSpanIndex;
+    use std::{io::Write, time::Instant};
+    use zstd::zstd_safe::CParameter;
+    const MIB: usize = 1024 * 1024;
+    const BODY: usize = 96 * MIB;
+    ensure!(
+        crate::memory_budget::available_memory_bytes() >= 3 * 1024 * MIB,
+        "Insufficient benchmark memory headroom"
+    );
+    let input = stage4500_read_env_path("NSRP_STAGE4280_INPUT")?;
+    let prod = stage4500_read_env_path("NSRP_STAGE4280_KEYS")?;
+    let mut keys = KeySet::load_with_local_title_keys(&prod)?;
+    keys.add_ticket_keys_from_nsp(&input)?;
+    let guard = crate::atomic_file::open_stable_input(&input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+    let mut reader = std::io::BufReader::with_capacity(2 * MIB, guard);
+    let index = crate::formats::pfs0::Pfs0Index::parse_reader(&mut reader, 0, stamp.length)?;
+    let mut selected = None;
+    for entry in index.entries.iter().filter(|entry| {
+        entry.name.to_ascii_lowercase().ends_with(".nca")
+            && entry.size >= (NCZ_HEADER_SIZE + BODY) as u64
+    }) {
+        let base = index
+            .data_start
+            .checked_add(entry.offset)
+            .context("Benchmark base overflow")?;
+        reader.seek(std::io::SeekFrom::Start(base))?;
+        let mut header = vec![0; NCZ_HEADER_SIZE];
+        reader.read_exact(&mut header)?;
+        if let Ok(plan) = make_ncz_plan_from_reader(&mut reader, base, entry.size, &header, &keys) {
+            selected = Some((base, entry.size, plan));
+            break;
+        }
+    }
+    let (base, size, plan) = selected.context("No eligible large NCA")?;
+    let mut body = crate::memory_budget::try_zeroed::<u8>(BODY)?;
+    reader.seek(std::io::SeekFrom::Start(base + NCZ_HEADER_SIZE as u64))?;
+    reader.read_exact(&mut body)?;
+    CryptoSpanIndex::new(&plan.crypto_spans, size)?.apply(&mut body, NCZ_HEADER_SIZE as u64)?;
+    let expected = Sha256::digest(&body);
+    let make_encoder = |small: bool| -> Result<_> {
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 22)?;
+        encoder.set_pledged_src_size(Some(BODY as u64))?;
+        encoder.include_contentsize(false)?;
+        encoder.window_log(25)?;
+        encoder.multithread(2)?;
+        encoder.set_parameter(CParameter::JobSize(
+            ((if small { 16 } else { 32 }) * MIB) as u32,
+        ))?;
+        if small {
+            encoder.set_parameter(CParameter::OverlapSizeLog(8))?;
+        }
+        Ok(encoder)
+    };
+    for small in [false, true] {
+        let start = Instant::now();
+        let mut encoder = make_encoder(small)?;
+        for bytes in body.chunks(MIB) {
+            encoder.write_all(bytes)?;
+        }
+        let encoded = encoder.finish()?;
+        let elapsed = start.elapsed();
+        let mut decoded = zstd::stream::read::Decoder::new(encoded.as_slice())?;
+        let mut hash = Sha256::new();
+        assert_eq!(std::io::copy(&mut decoded, &mut hash)?, BODY as u64);
+        assert_eq!(hash.finalize(), expected);
+        println!(
+            "STAGE11009_FULL small={small} input_bytes={BODY} output_bytes={} elapsed_ms={} exact=true",
+            encoded.len(),
+            elapsed.as_millis()
+        );
+    }
+    for small in [false, true, true, false] {
+        let mut encoder = make_encoder(small)?;
+        for bytes in body[..65 * MIB].chunks(MIB) {
+            encoder.write_all(bytes)?;
+        }
+        let start = Instant::now();
+        drop(encoder);
+        println!(
+            "STAGE11009_CANCEL small={small} accepted_bytes={} teardown_ms={}",
+            65 * MIB,
+            start.elapsed().as_millis()
+        );
+    }
+    crate::atomic_file::check_stable_input(&input, reader.get_ref(), &stamp)?;
+    Ok(())
+}
+
 #[test]
 #[ignore = "real complete NSZ->NSP->high-level NSZ->NSP matrix"]
 fn stage4550_real_high_level_package_roundtrip() -> Result<()> {

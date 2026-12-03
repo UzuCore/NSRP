@@ -1275,8 +1275,10 @@ fn stream_worker_plan(
         && requested >= 3;
     // Highest-level ordinary streams are serial by default. A large
     // level22 body can amortize two MT contexts, but only with substantial
-    // memory headroom. Preserve the ordinary 32 MiB job geometry and
-    // default compression search parameters. Do not change level20/21.
+    // memory headroom. Bound its MT job and overlap to 16 MiB so an
+    // aborted encoder has less queued work to drain. Keep the requested
+    // level and window; the shorter overlap can trade ratio for latency.
+    // Do not change level20/21 or the Long geometry.
     // The level22 LDM experiment below needs a separate, larger budget.
     let highest = !long_mode
         && level == 22
@@ -1327,6 +1329,8 @@ fn stream_worker_plan(
     let workers = requested.clamp(1, limit).min((budget / estimate).max(1));
     let job = if highest_long {
         Some((64 * MIB) as u32)
+    } else if highest {
+        Some((16 * MIB) as u32)
     } else if long_mode {
         None
     } else {
@@ -1487,6 +1491,13 @@ where
         encoder.multithread(workers)?;
         if let Some(job_bytes) = job_bytes {
             encoder.set_parameter(zstd::zstd_safe::CParameter::JobSize(job_bytes))?;
+        }
+        if level == 22 && !long_mode {
+            // Level 22's btultra2 default overlap is the full 32 MiB
+            // window. Zstd would otherwise silently enlarge a 16 MiB
+            // job back to that overlap size. The half-window overlap
+            // is limited to this verified ordinary MT policy.
+            encoder.set_parameter(CParameter::OverlapSizeLog(8))?;
         }
     }
     if std::env::var_os("NSRP_STAGE14_PROFILE").is_some() {
@@ -2016,7 +2027,7 @@ mod stage14_tests {
         );
         assert_eq!(
             stream_worker_plan(22, 12, false, body, enough),
-            (2, Some(32 * MIB as u32))
+            (2, Some(16 * MIB as u32))
         );
         assert_eq!(stream_worker_plan(3, 12, true, body, enough), (2, None));
         assert_eq!(
@@ -2057,7 +2068,7 @@ mod stage14_tests {
         assert_eq!(stream_worker_plan(18, 8, true, large, ample), (0, None));
         assert_eq!(
             stream_worker_plan(22, 8, false, large, ample),
-            (2, Some(32 * MIB as u32))
+            (2, Some(16 * MIB as u32))
         );
         assert_eq!(
             stream_worker_plan(18, 8, false, large, 128 * MIB),
@@ -2075,7 +2086,7 @@ mod stage14_tests {
         );
         assert_eq!(
             stream_worker_plan(22, 4, false, body, ample),
-            (2, Some(32 * MIB as u32))
+            (2, Some(16 * MIB as u32))
         );
         for (level, threads, long, size, memory) in [
             (22, 1, false, body, ample),

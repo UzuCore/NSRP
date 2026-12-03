@@ -1,9 +1,10 @@
 use crate::{
     atomic_file::{SourceStamp, check_stable_input, open_stable_input},
+    cancel_io::{CancelIo, check as check_cancel},
     disk_space::ensure_disk_space,
 };
 use anyhow::{Context, Result, bail, ensure};
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use byteorder::{LittleEndian, ReadBytesExt};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
@@ -373,12 +374,7 @@ where
         .tempfile_in(parent)?;
     let result = (|| -> Result<()> {
         let mut out = BufWriter::with_capacity(4 * 1024 * 1024, staged.reopen()?);
-        out.write_all(b"PFS0")?;
-        out.write_u32::<LittleEndian>(names.len() as u32)?;
-        out.write_u32::<LittleEndian>(strings.len() as u32)?;
-        out.write_u32::<LittleEndian>(0)?;
-        out.write_all(&vec![0u8; names.len() * 24])?;
-        out.write_all(&strings)?;
+        write_pfs0_prefix(&mut out, &string_offsets, &strings, None, cancel)?;
 
         let mut lengths = Vec::with_capacity(names.len());
         let mut total_data = 0u64;
@@ -412,16 +408,10 @@ where
             end >= minimum_total,
             "PFS0 stream emitted less than its minimum plan"
         );
-        out.seek(SeekFrom::Start(16))?;
-        let mut rel = 0u64;
-        for (index, len) in lengths.iter().enumerate() {
-            out.write_u64::<LittleEndian>(rel)?;
-            out.write_u64::<LittleEndian>(*len)?;
-            out.write_u32::<LittleEndian>(string_offsets[index])?;
-            out.write_u32::<LittleEndian>(0)?;
-            rel += len;
-        }
-        out.flush()?;
+        let mut header = CancelIo::new(&mut out, cancel);
+        header.seek(SeekFrom::Start(16))?;
+        write_pfs0_records(&mut header, &string_offsets, Some(&lengths), cancel)?;
+        header.flush()?;
         drop(out);
         let actual = staged.as_file().metadata()?.len();
         if actual != end || actual != aligned_header as u64 + total_data {
@@ -520,21 +510,7 @@ pub fn build_from_sources(
         .tempfile_in(parent)?;
     let result = (|| -> Result<()> {
         let mut out = BufWriter::with_capacity(4 * 1024 * 1024, staged.reopen()?);
-        out.write_all(b"PFS0")?;
-        out.write_u32::<LittleEndian>(entries.len() as u32)?;
-        out.write_u32::<LittleEndian>(strings.len() as u32)?;
-        out.write_u32::<LittleEndian>(0)?;
-        let mut rel = 0u64;
-        for (i, size) in sizes.iter().enumerate() {
-            out.write_u64::<LittleEndian>(rel)?;
-            out.write_u64::<LittleEndian>(*size)?;
-            out.write_u32::<LittleEndian>(string_offsets[i])?;
-            out.write_u32::<LittleEndian>(0)?;
-            rel = rel
-                .checked_add(*size)
-                .context("PFS0 데이터 크기 오버플로")?;
-        }
-        out.write_all(&strings)?;
+        write_pfs0_prefix(&mut out, &string_offsets, &strings, Some(&sizes), cancel)?;
         let largest = sizes.iter().copied().max().unwrap_or(0);
         let mut buf =
             crate::memory_budget::try_zeroed::<u8>(largest.clamp(1, 2 * 1024 * 1024) as usize)?;
@@ -582,7 +558,7 @@ pub fn build_from_sources(
                 "PFS0 input changed during assembly"
             );
         }
-        out.flush()?;
+        CancelIo::new(&mut out, cancel).flush()?;
         drop(out);
         let actual = staged.as_file().metadata()?.len();
         if actual != expected_bytes {
@@ -600,6 +576,62 @@ pub fn build_from_sources(
     Ok(())
 }
 
+/// Emit identical PFS0 bytes for both builders with bounded header scratch.
+/// Unknown-size stream builders initially write zero records, then backpatch.
+fn write_pfs0_records<W: Write>(
+    output: &mut W,
+    offsets: &[u32],
+    sizes: Option<&[u64]>,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    if let Some(sizes) = sizes {
+        ensure!(sizes.len() == offsets.len(), "PFS0 record count mismatch");
+    }
+    let mut out = CancelIo::new(output, cancel);
+    let mut records = [0u8; 24 * 256];
+    let mut relative = 0u64;
+    for (batch_index, chunk) in offsets.chunks(256).enumerate() {
+        check_cancel(cancel)?;
+        if let Some(sizes) = sizes {
+            for (i, (offset, record)) in chunk
+                .iter()
+                .zip(records.as_chunks_mut::<24>().0)
+                .enumerate()
+            {
+                let size = sizes[batch_index * 256 + i];
+                record[..8].copy_from_slice(&relative.to_le_bytes());
+                record[8..16].copy_from_slice(&size.to_le_bytes());
+                record[16..20].copy_from_slice(&offset.to_le_bytes());
+                relative = relative
+                    .checked_add(size)
+                    .context("PFS0 payload extent overflow")?;
+            }
+        }
+        out.write_all(&records[..chunk.len() * 24])?;
+    }
+    Ok(())
+}
+
+fn write_pfs0_prefix<W: Write>(
+    output: &mut W,
+    offsets: &[u32],
+    strings: &[u8],
+    sizes: Option<&[u64]>,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let mut out = CancelIo::new(output, cancel);
+    let mut header = [0u8; 16];
+    header[..4].copy_from_slice(b"PFS0");
+    header[4..8].copy_from_slice(&u32::try_from(offsets.len())?.to_le_bytes());
+    header[8..12].copy_from_slice(&u32::try_from(strings.len())?.to_le_bytes());
+    out.write_all(&header)?;
+    write_pfs0_records(&mut out, offsets, sizes, cancel)?;
+    for chunk in strings.chunks(64 * 1024) {
+        out.write_all(chunk)?;
+    }
+    Ok(())
+}
+
 fn validate_name(name: &str) -> Result<()> {
     super::name::validate_container_filename(name)
 }
@@ -612,7 +644,8 @@ fn copy_bounded<R: Read, W: Write>(
     cancel: &AtomicBool,
 ) -> Result<()> {
     ensure!(!scratch.is_empty(), "Empty PFS0 copy buffer");
-    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
+    let mut source = CancelIo::new(source, cancel);
+    let mut output = CancelIo::new(output, cancel);
     while remaining > 0 {
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
@@ -645,6 +678,79 @@ pub fn copy_n<R: Read, W: Write>(src: &mut R, dst: &mut W, mut remaining: u64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use byteorder::WriteBytesExt;
+
+    #[test]
+    fn stage11008_batched_pfs0_header_matches_reference_and_cancels() -> Result<()> {
+        let offsets: Vec<u32> = (0..513).map(|i| i * 19).collect();
+        let sizes: Vec<u64> = (0..513).map(|i| 1 + i * 1023).collect();
+        let strings = vec![0x61; 2 * 64 * 1024 + 31];
+        let cancel = AtomicBool::new(false);
+        for known in [false, true] {
+            let mut reference = Vec::new();
+            reference.extend_from_slice(b"PFS0");
+            reference.write_u32::<LittleEndian>(offsets.len() as u32)?;
+            reference.write_u32::<LittleEndian>(strings.len() as u32)?;
+            reference.write_u32::<LittleEndian>(0)?;
+            let mut offset = 0u64;
+            for (&name, &size) in offsets.iter().zip(&sizes) {
+                reference.write_u64::<LittleEndian>(if known { offset } else { 0 })?;
+                reference.write_u64::<LittleEndian>(if known { size } else { 0 })?;
+                reference.write_u32::<LittleEndian>(if known { name } else { 0 })?;
+                reference.write_u32::<LittleEndian>(0)?;
+                offset += size;
+            }
+            reference.extend_from_slice(&strings);
+            let mut out = Vec::new();
+            write_pfs0_prefix(
+                &mut out,
+                &offsets,
+                &strings,
+                known.then_some(sizes.as_slice()),
+                &cancel,
+            )?;
+            assert_eq!(out, reference);
+        }
+        struct Stop<'a> {
+            calls: usize,
+            stop: usize,
+            cancel: &'a AtomicBool,
+            interrupted: bool,
+        }
+        impl Write for Stop<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.calls == self.stop {
+                    self.cancel.store(true, Ordering::Relaxed);
+                    return if self.interrupted {
+                        Err(io::ErrorKind::Interrupted.into())
+                    } else {
+                        Ok(1)
+                    };
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for stop in [1, 2, 5, 7] {
+            for interrupted in [false, true] {
+                cancel.store(false, Ordering::Relaxed);
+                let mut out = Stop {
+                    calls: 0,
+                    stop,
+                    cancel: &cancel,
+                    interrupted,
+                };
+                assert!(
+                    write_pfs0_prefix(&mut out, &offsets, &strings, Some(&sizes), &cancel).is_err()
+                );
+                assert_eq!(out.calls, stop);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn stage5030_unknown_stream_minimum_rejects_before_encoding_and_preserves_old_output()
