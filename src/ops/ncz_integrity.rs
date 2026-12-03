@@ -481,6 +481,7 @@ pub(crate) fn verify_raw_member_region<R: Read + Seek>(
     offset
         .checked_add(size)
         .context("Raw verification extent overflow")?;
+    let mut reader = crate::cancel_io::CancelIo::new(reader, cancel);
     reader.seek(SeekFrom::Start(offset))?;
     let mut digest = Sha256::new();
     let mut left = size;
@@ -499,7 +500,7 @@ pub(crate) fn verify_raw_member_region<R: Read + Seek>(
     if let (Some(keys), Some(title)) = (keys, expected.title_id.as_deref())
         && keys.prod_key("header_key").is_some()
         && validate_legacy_ticketless_nca_reader_for_hash(
-            reader,
+            &mut reader,
             offset,
             size,
             title,
@@ -594,7 +595,8 @@ pub(crate) fn verify_decoded_ncz<R: Read + Seek>(
                 None => {}
             }
         } else {
-            stage.seek(SeekFrom::Start(start))?;
+            let mut stage_reader = crate::cancel_io::CancelIo::new(&mut *stage, cancel);
+            stage_reader.seek(SeekFrom::Start(start))?;
             let mut hash = Sha256::new();
             let (mut read_time, mut hash_time) = (Duration::ZERO, Duration::ZERO);
             let mut left = size;
@@ -602,7 +604,7 @@ pub(crate) fn verify_decoded_ncz<R: Read + Seek>(
                 ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
                 let count = left.min(buf.len() as u64) as usize;
                 let started = trace.then(Instant::now);
-                stage.read_exact(&mut buf[..count])?;
+                stage_reader.read_exact(&mut buf[..count])?;
                 ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
                 if let Some(started) = started {
                     read_time += started.elapsed();

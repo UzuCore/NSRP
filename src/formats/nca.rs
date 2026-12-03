@@ -454,6 +454,31 @@ pub(crate) fn restore_legacy_rights_header_region_cancelable(
     keys: &KeySet,
     cancel: &AtomicBool,
 ) -> Result<bool> {
+    restore_legacy_rights_header_region_with_verified_digest(
+        path,
+        offset,
+        size,
+        title_id,
+        expected_hash,
+        keys,
+        cancel,
+        false,
+    )
+}
+
+/// Reuse a verified exact digest only on the caller's own unchanged
+/// private stage and identical CNMT record. Still validate header/keys.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn restore_legacy_rights_header_region_with_verified_digest(
+    path: &Path,
+    offset: u64,
+    size: u64,
+    title_id: &str,
+    expected_hash: &[u8; 32],
+    keys: &KeySet,
+    cancel: &AtomicBool,
+    already_exact: bool,
+) -> Result<bool> {
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     if size < NCA_XTS_HEADER_SIZE as u64 {
         return Ok(false);
@@ -465,9 +490,9 @@ pub(crate) fn restore_legacy_rights_header_region_cancelable(
             .is_some_and(|end| end <= reader.get_ref().metadata().map(|m| m.len()).unwrap_or(0)),
         "Historical NCA region outside input"
     );
-    reader.seek(SeekFrom::Start(offset))?;
+    crate::cancel_io::CancelIo::new(&mut reader, cancel).seek(SeekFrom::Start(offset))?;
     let mut encrypted_header = vec![0u8; NCA_XTS_HEADER_SIZE];
-    reader.read_exact(&mut encrypted_header)?;
+    crate::cancel_io::CancelIo::new(&mut reader, cancel).read_exact(&mut encrypted_header)?;
     let info = decrypt_header(&encrypted_header, keys)?;
     if info.rights_id.iter().any(|&byte| byte != 0) {
         return Ok(false);
@@ -476,11 +501,14 @@ pub(crate) fn restore_legacy_rights_header_region_cancelable(
     // With no matching title key there is nothing we may write. Avoid
     // hashing an arbitrarily large rights-free body merely to return false.
     let mut candidates = legacy_retail_header_candidates(&info, title_id, keys, true)?;
-    if candidates.is_empty() {
+    if candidates.is_empty() || already_exact {
+        crate::cancel_io::check(cancel)?;
         return Ok(false);
     }
     let fuse = fuse_candidate_hashes(size);
-    let mut scratch = vec![0u8; (size - NCA_XTS_HEADER_SIZE as u64).clamp(1, 1024 * 1024) as usize];
+    let mut scratch = crate::memory_budget::try_zeroed::<u8>(
+        (size - NCA_XTS_HEADER_SIZE as u64).clamp(1, 1024 * 1024) as usize,
+    )?;
     // Prefer the original header. A bounded pool lets large members share
     // one scan; small or CPU-constrained workloads retain exact-first.
     if fuse {
@@ -515,6 +543,7 @@ pub(crate) fn restore_legacy_rights_header_region_cancelable(
     }
     ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
     let mut file = OpenOptions::new().write(true).open(path)?;
+    // Do not abort in the middle of an in-place header rewrite.
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(&candidates[index])?;
     file.flush()?;
@@ -737,6 +766,7 @@ pub(crate) fn match_hash_headers<R: Read + Seek>(
         !scratch.is_empty() && headers.iter().all(|h| h.len() == NCA_XTS_HEADER_SIZE),
         "Invalid candidate header or scratch size"
     );
+    let mut reader = crate::cancel_io::CancelIo::new(reader, cancel);
     let mut hashes = headers
         .iter()
         .map(|header| {
@@ -1281,6 +1311,18 @@ mod tests {
         with_title_key
             .title
             .insert(title_id.to_ascii_uppercase(), vec![0x77; 16]);
+        let exact: [u8; 32] = Sha256::digest(&ticketless_header).into();
+        assert!(!restore_legacy_rights_header_region_with_verified_digest(
+            &target,
+            0,
+            NCA_XTS_HEADER_SIZE as u64,
+            title_id,
+            &exact,
+            &with_title_key,
+            &AtomicBool::new(false),
+            true,
+        )?);
+        assert_eq!(std::fs::read(&target)?, ticketless_header);
         assert!(
             restore_legacy_rights_header_region_cancelable(
                 &target,
@@ -1316,7 +1358,14 @@ mod tests {
         }
         impl Read for Counted<'_> {
             fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-                let n = self.inner.read(bytes)?;
+                // Simulate a partial read, then cancellation. read_exact
+                // must not consume the rest of this chunk.
+                let limit = if self.stop.is_some() {
+                    bytes.len().min(1)
+                } else {
+                    bytes.len()
+                };
+                let n = self.inner.read(&mut bytes[..limit])?;
                 self.read += n;
                 if let Some(stop) = self.stop {
                     stop.store(true, Ordering::Relaxed);
@@ -1406,7 +1455,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(reader.read < body.len());
+        assert_eq!(reader.read, 1);
         assert_eq!(reader.inner.get_ref(), &source);
         cancel.store(false, Ordering::Relaxed);
         reader.stop = None;

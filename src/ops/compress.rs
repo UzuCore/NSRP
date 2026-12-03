@@ -401,6 +401,22 @@ pub(crate) fn decompress_nsz_verified(
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
 ) -> Result<()> {
+    decompress_nsz_verified_records(input, output, expected, keys, cancel, progress, log)
+        .map(|_| ())
+}
+
+/// Exact records belong only to the just-published private stage.
+/// Historical/counter recovery matches must still run the repair policy.
+#[allow(clippy::too_many_arguments)]
+fn decompress_nsz_verified_records(
+    input: &Path,
+    output: &Path,
+    expected: &ExpectedNcas,
+    keys: Option<&KeySet>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+    log: &mut dyn FnMut(String),
+) -> Result<ExpectedNcas> {
     anyhow::ensure!(
         !crate::atomic_file::same_file(input, output)?,
         "NSZ output aliases source"
@@ -467,9 +483,11 @@ pub(crate) fn decompress_nsz_verified(
     // Allocate only what unchanged members can actually consume.
     let mut scratch =
         crate::memory_budget::try_zeroed::<u8>(largest_raw.clamp(1, 2 * 1024 * 1024) as usize)?;
+    let mut exact = ExpectedNcas::new();
     build_from_sized_streams(&names, &planned, output, cancel, |i, out| {
         let entry = &index.entries[i];
         let abs = index.data_start + entry.offset;
+        let lower = names[i].to_ascii_lowercase();
         if entry.name.to_ascii_lowercase().ends_with(".ncz") {
             let base_done = done_bytes;
             let start = out.stream_position()?;
@@ -479,7 +497,7 @@ pub(crate) fn decompress_nsz_verified(
                     &mut source,
                     abs,
                     entry.size,
-                    expected.get(&names[i].to_ascii_lowercase()),
+                    expected.get(&lower),
                     cancel,
                 )?,
             };
@@ -498,7 +516,7 @@ pub(crate) fn decompress_nsz_verified(
                     progress((weighted / total_payload as f64 * 0.94) as f32);
                 },
             )?;
-            if let Some(record) = expected.get(&names[i].to_ascii_lowercase()) {
+            if let Some(record) = expected.get(&lower) {
                 out.flush()?;
                 let result = verify_decoded_ncz(
                     &mut source,
@@ -511,7 +529,9 @@ pub(crate) fn decompress_nsz_verified(
                     keys,
                     cancel,
                 )?;
-                if result != NczVerification::Exact {
+                if result == NczVerification::Exact {
+                    exact.insert(lower, record.clone());
+                } else {
                     log(format!(
                         "Verified historical NCZ: {} ({result:?})",
                         entry.name
@@ -519,7 +539,7 @@ pub(crate) fn decompress_nsz_verified(
                 }
             }
             log(format!("NCZ 해제: {}", entry.name));
-        } else if let Some(record) = expected.get(&names[i].to_ascii_lowercase()) {
+        } else if let Some(record) = expected.get(&lower) {
             // A package can mix compressed and unchanged NCAs. Known
             // CNMT digests must protect both before atomic publication.
             let verification = copy_raw_member_verified_with_progress(
@@ -535,13 +555,15 @@ pub(crate) fn decompress_nsz_verified(
                     progress(((done_bytes + current) as f64 / total_payload as f64 * 0.94) as f32)
                 },
             )?;
-            if let Some(result) = verification
-                && result != NczVerification::Exact
-            {
-                log(format!(
-                    "Verified historical NCA: {} ({result:?})",
-                    entry.name
-                ));
+            if let Some(result) = verification {
+                if result == NczVerification::Exact {
+                    exact.insert(lower, record.clone());
+                } else {
+                    log(format!(
+                        "Verified historical NCA: {} ({result:?})",
+                        entry.name
+                    ));
+                }
             }
         } else {
             copy_plain_region_with_progress(
@@ -565,7 +587,7 @@ pub(crate) fn decompress_nsz_verified(
     })
     .context("NSP PFS0 패키징 실패")?;
     progress(1.0);
-    Ok(())
+    Ok(exact)
 }
 
 pub(crate) fn copy_plain_region<R: Read + Seek, W: Write>(
@@ -640,7 +662,7 @@ pub fn decompress_nsz_repaired(
         .prefix("nsrp_verified_nsp_")
         .tempdir_in(parent)?;
     let staged = stage.path().join("verified.nsp");
-    decompress_nsz_verified(
+    let exact = decompress_nsz_verified_records(
         input,
         &staged,
         &expected,
@@ -649,10 +671,13 @@ pub fn decompress_nsz_repaired(
         &mut |p| progress(p * 0.92),
         log,
     )?;
-    repair_legacy_nsp_headers(
+    repair_legacy_container_headers_policy(
         &staged,
+        false,
         hactool,
         prod_keys,
+        None,
+        Some(&exact),
         cancel,
         &mut |p| progress(0.92 + p * 0.075),
         log,
@@ -697,6 +722,7 @@ pub fn repair_legacy_nsp_headers_for_launch(
         hactool,
         prod_keys,
         Some(available_keys),
+        None,
         cancel,
         progress,
         log,
@@ -718,6 +744,7 @@ pub fn repair_legacy_container_headers(
         skip_system_partitions,
         hactool,
         prod_keys,
+        None,
         None,
         cancel,
         progress,
@@ -741,6 +768,7 @@ pub(crate) fn repair_legacy_container_headers_regions(
         hactool,
         prod_keys,
         None,
+        None,
         cancel,
         progress,
         log,
@@ -754,6 +782,7 @@ fn repair_legacy_container_headers_policy(
     hactool: &Path,
     prod_keys: &Path,
     available_keys: Option<&KeySet>,
+    verified_exact: Option<&ExpectedNcas>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f32),
     log: &mut dyn FnMut(String),
@@ -805,16 +834,18 @@ fn repair_legacy_container_headers_policy(
         None => KeySet::load(prod_keys, None)?,
     };
     let mut ticket_reader = BufReader::new(File::open(output)?);
+    let mut ticket_prefix = [0u8; 0x190];
     for entry in entries.iter().filter(|entry| {
         entry.name.to_ascii_lowercase().ends_with(".tik") && entry.size <= 1024 * 1024
     }) {
         if cancel.load(Ordering::Relaxed) {
             bail!("작업이 중단되었습니다");
         }
-        ticket_reader.seek(SeekFrom::Start(entry.offset))?;
-        let mut ticket = vec![0u8; entry.size as usize];
-        ticket_reader.read_exact(&mut ticket)?;
-        package_keys.add_ticket_data(&entry.name, &ticket);
+        let mut reader = crate::cancel_io::CancelIo::new(&mut ticket_reader, cancel);
+        reader.seek(SeekFrom::Start(entry.offset))?;
+        let len = entry.size.min(ticket_prefix.len() as u64) as usize;
+        reader.read_exact(&mut ticket_prefix[..len])?;
+        package_keys.add_ticket_data(&entry.name, &ticket_prefix[..len]);
     }
     if package_keys.title.is_empty() {
         log("포함된 유효 티켓 없음: 무티켓 NCA 헤더 보존 (외부 title.keys 비의존)".to_owned());
@@ -828,29 +859,46 @@ fn repair_legacy_container_headers_policy(
         .max(1);
     let mut checked = 0usize;
     let mut repaired = Vec::new();
+    let mut reused_exact = 0usize;
+    // Preserve the former first-match precedence for legacy containers.
+    // Index once instead of scanning all package entries for every record.
+    let mut by_name = std::collections::HashMap::with_capacity(entries.len());
+    for entry in &entries {
+        crate::cancel_io::check(cancel)?;
+        by_name
+            .entry(entry.name.to_ascii_lowercase())
+            .or_insert(entry);
+    }
 
     for cnmt in &cnmts {
         for content in &cnmt.contents {
             if cancel.load(Ordering::Relaxed) {
                 bail!("작업이 중단되었습니다");
             }
-            let name = format!("{}.nca", content.nca_id);
-            if let Some(entry) = entries
-                .iter()
-                .find(|entry| entry.name.eq_ignore_ascii_case(&name))
-            {
+            let name = format!("{}.nca", content.nca_id.to_ascii_lowercase());
+            if let Some(entry) = by_name.get(&name) {
                 // Never introduce a retail Rights ID without an available
                 // title key, including the ordinary NSZ/XCZ decompressor
                 // path. This must be consistent with split and merge.
-                let restored = crate::formats::nca::restore_legacy_rights_header_region_cancelable(
-                    output,
-                    entry.offset,
-                    entry.size,
-                    &cnmt.title_id,
-                    &content.hash,
-                    &package_keys,
-                    cancel,
-                )?;
+                let exact = verified_exact
+                    .and_then(|records| records.get(&name))
+                    .is_some_and(|record| {
+                        record.hash == content.hash
+                            && record.size == entry.size
+                            && record.size == content.size
+                    });
+                let restored =
+                    crate::formats::nca::restore_legacy_rights_header_region_with_verified_digest(
+                        output,
+                        entry.offset,
+                        entry.size,
+                        &cnmt.title_id,
+                        &content.hash,
+                        &package_keys,
+                        cancel,
+                        exact,
+                    )?;
+                reused_exact += usize::from(exact);
                 if restored {
                     repaired.push((entry.offset, entry.size));
                     log(format!("레거시 NCZ rights 헤더 복원: {name}"));
@@ -864,6 +912,11 @@ fn repair_legacy_container_headers_policy(
         log(format!("Legacy NCZ headers repaired: {}", repaired.len()));
     }
     progress(1.0);
+    if reused_exact != 0 {
+        log(format!(
+            "CNMT exact digest reused for {reused_exact} NCA header checks"
+        ));
+    }
     Ok(repaired)
 }
 
@@ -1495,7 +1548,7 @@ mod tests {
         ]);
         let output = temp.path().join("output.nsp");
         let cancel = AtomicBool::new(false);
-        decompress_nsz_verified(
+        let exact = decompress_nsz_verified_records(
             &source,
             &output,
             &expected,
@@ -1504,6 +1557,7 @@ mod tests {
             &mut |_| {},
             &mut |_| {},
         )?;
+        assert_eq!(exact, expected);
         let index = Pfs0Index::parse(&output)?;
         for name in ["packed.nca", "Program.NCA"] {
             assert_eq!(
@@ -1512,6 +1566,45 @@ mod tests {
             );
         }
         let previous = fs::read(&output)?;
+        // Both raw and compressed historical headers may authenticate, but
+        // neither is an exact digest that can suppress header repair.
+        let keys = synthetic_keys();
+        let title_id = "01006d901dbc6800";
+        let header_key = keys.prod_key("header_key").unwrap();
+        let mut retail = original.clone();
+        nca_xts_transform(&mut retail[..NCA_XTS_HEADER_SIZE], header_key, false)?;
+        retail[0x230..0x240].fill(0);
+        retail[0x230..0x238].copy_from_slice(&hex::decode(title_id)?);
+        retail[0x23f] = 1;
+        retail[0x300..0x340].fill(0);
+        nca_xts_transform(&mut retail[..NCA_XTS_HEADER_SIZE], header_key, true)?;
+        let historical = ExpectedNca {
+            hash: Sha256::digest(&retail).into(),
+            size: record.size,
+            title_id: Some(title_id.into()),
+        };
+        for (exact_name, historical_name) in
+            [("packed.nca", "program.nca"), ("program.nca", "packed.nca")]
+        {
+            let records = ExpectedNcas::from([
+                (exact_name.to_owned(), record.clone()),
+                (historical_name.to_owned(), historical.clone()),
+            ]);
+            let result = decompress_nsz_verified_records(
+                &source,
+                &output,
+                &records,
+                Some(&keys),
+                &cancel,
+                &mut |_| {},
+                &mut |_| {},
+            )?;
+            assert_eq!(
+                result,
+                ExpectedNcas::from([(exact_name.to_owned(), record.clone())])
+            );
+            assert_eq!(fs::read(&output)?, previous);
+        }
         for invalid in [
             ExpectedNca {
                 size: record.size + 1,
@@ -1563,7 +1656,7 @@ mod tests {
 
         // Unknown content retains the standard byte-preserving copy path.
         expected.remove("program.nca");
-        decompress_nsz_verified(
+        let exact = decompress_nsz_verified_records(
             &source,
             &output,
             &expected,
@@ -1572,6 +1665,7 @@ mod tests {
             &mut |_| {},
             &mut |_| {},
         )?;
+        assert_eq!(exact, expected);
         let index = Pfs0Index::parse(&output)?;
         assert_eq!(
             index.read_entry(&output, index.entry("Program.NCA").unwrap())?,
