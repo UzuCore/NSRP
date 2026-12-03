@@ -230,6 +230,83 @@ struct Entry {
     physical_size: i32,
 }
 
+/// Validate each original mapping before it is eligible for compaction.
+/// Adjacent plain spans with contiguous physical addresses, and adjacent
+/// zero spans, can share a single reader mapping. LZ4 boundaries must
+/// remain independent because each describes one encoded block.
+fn append_validated_mapping(
+    entries: &mut Vec<Entry>,
+    entry: Entry,
+    end: u64,
+    index_offset: u64,
+    max_entries: usize,
+) -> Result<()> {
+    let span = end
+        .checked_sub(entry.virtual_offset)
+        .filter(|&n| n > 0)
+        .context("compressed BKTR mappings are not strictly ordered")?;
+    match entry.compression {
+        Compression::Plain => ensure!(
+            (entry.physical_size == -1 || u64::try_from(entry.physical_size).ok() == Some(span))
+                && entry
+                    .physical_offset
+                    .checked_add(span)
+                    .is_some_and(|n| n <= index_offset),
+            "compressed BKTR uncompressed span exceeds physical data"
+        ),
+        Compression::Zeros => ensure!(
+            entry.physical_size == 0 && entry.physical_offset <= index_offset,
+            "compressed BKTR zero span has invalid physical metadata"
+        ),
+        Compression::Lz4 => ensure!(
+            span <= MAX_BLOCK as u64
+                && entry.physical_size > 0
+                && entry.physical_size as usize <= MAX_BLOCK
+                && entry.physical_offset.is_multiple_of(16)
+                && entry
+                    .physical_offset
+                    .checked_add(entry.physical_size as u64)
+                    .is_some_and(|n| n <= index_offset),
+            "compressed BKTR LZ4 block is too large or out of bounds"
+        ),
+    }
+    if let Some(previous) = entries.last_mut()
+        && previous.compression == entry.compression
+    {
+        let contiguous = match entry.compression {
+            Compression::Zeros => true,
+            Compression::Plain => {
+                entry
+                    .virtual_offset
+                    .checked_sub(previous.virtual_offset)
+                    .and_then(|n| previous.physical_offset.checked_add(n))
+                    == Some(entry.physical_offset)
+            }
+            Compression::Lz4 => false,
+        };
+        if contiguous {
+            // The private plain mapping uses its validated virtual
+            // extent, not a possibly overflowing combined i32 length.
+            if entry.compression == Compression::Plain {
+                previous.physical_size = -1;
+            }
+            return Ok(());
+        }
+    }
+    if entries.len() == entries.capacity() {
+        let capacity = (entries.len().max(2) * 2).min(max_entries);
+        ensure!(
+            capacity > entries.len(),
+            "compressed BKTR mapping count exceeded"
+        );
+        entries
+            .try_reserve_exact(capacity - entries.len())
+            .context("compressed BKTR mapping allocation failed")?;
+    }
+    entries.push(entry);
+    Ok(())
+}
+
 pub(crate) struct CompressedBktrReader<R> {
     source: R,
     data_offset: u64,
@@ -510,9 +587,12 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
                 && (1..=MAX_IMAGE).contains(&logical_size),
             "compressed BKTR BucketTree root invalid"
         );
+        // Validate root/leaf starts independently of the compacted map.
+        // Legacy all-zero root offset lists remain supported.
+        let root_offsets_declared = root[0x10..0x10 + bucket_count * 8].iter().any(|&b| b != 0);
         let mut entries = Vec::new();
-        entries.try_reserve_exact(count)?;
         let mut previous_bucket_end = 0u64;
+        let mut pending: Option<Entry> = None;
         for bucket in 0..bucket_count {
             source.read_exact(&mut leaf)?;
             let leaf = leaf.as_slice();
@@ -540,87 +620,54 @@ impl<R: Read + Seek> CompressedBktrReader<R> {
                     virtual_offset >= 0 && physical_offset >= 0,
                     "compressed BKTR mapping has invalid signed offset"
                 );
-                // The three bytes after the one-byte CompressionType are
-                // structure alignment padding, not flags. Real compressed
-                // NCA entries can contain nonzero padding. All meaningful
-                // fields still receive strict range, ordering, size,
-                // compression-type and authenticated-section validation.
-                if bucket > 0 && i == 0 {
+                let virtual_offset = virtual_offset as u64;
+                // Alignment padding after CompressionType is not a flag.
+                // Check every original boundary, even if it is redundant.
+                ensure!(
+                    virtual_offset < leaf_end,
+                    "compressed BKTR mapping outside leaf"
+                );
+                if i == 0 {
                     ensure!(
-                        virtual_offset as u64 == previous_bucket_end,
+                        virtual_offset == previous_bucket_end,
                         "compressed BKTR leaves have a discontinuous logical boundary"
                     );
+                    if root_offsets_declared {
+                        ensure!(
+                            read_u64(&root, 0x10 + bucket * 8)? == virtual_offset,
+                            "BucketTree root/leaf offset mismatch at {bucket}"
+                        );
+                    }
                 }
-                entries.push(Entry {
-                    virtual_offset: virtual_offset as u64,
+                if let Some(previous) = pending.take() {
+                    append_validated_mapping(
+                        &mut entries,
+                        previous,
+                        virtual_offset,
+                        index_offset,
+                        count,
+                    )?;
+                }
+                pending = Some(Entry {
+                    virtual_offset,
                     physical_offset: physical_offset as u64,
                     compression,
                     physical_size,
                 });
             }
-            ensure!(
-                entries
-                    .last()
-                    .is_some_and(|last| last.virtual_offset < leaf_end),
-                "compressed BKTR leaf end does not cover its final entry"
-            );
             previous_bucket_end = leaf_end;
         }
         ensure!(
             previous_bucket_end == logical_size,
             "compressed BKTR leaves do not cover the declared RomFS length"
         );
-        ensure!(
-            entries[0].virtual_offset == 0
-                && entries
-                    .last()
-                    .is_some_and(|entry| entry.virtual_offset < logical_size)
-                && entries
-                    .windows(2)
-                    .all(|w| w[0].virtual_offset < w[1].virtual_offset),
-            "compressed BKTR mappings are not strictly ordered"
-        );
-        crate::formats::bktr::validate_declared_root_offsets(&root, bucket_count, |i| {
-            entries[i * per_leaf].virtual_offset
-        })?;
-        for (i, entry) in entries.iter().enumerate() {
-            let end = entries
-                .get(i + 1)
-                .map_or(logical_size, |next| next.virtual_offset);
-            let span = end - entry.virtual_offset;
-            match entry.compression {
-                Compression::Plain => {
-                    ensure!(
-                        (entry.physical_size == -1
-                            || u64::try_from(entry.physical_size).ok() == Some(span))
-                            && entry
-                                .physical_offset
-                                .checked_add(span)
-                                .is_some_and(|n| n <= index_offset),
-                        "compressed BKTR uncompressed span exceeds physical data"
-                    );
-                }
-                Compression::Zeros => {
-                    ensure!(
-                        entry.physical_size == 0 && entry.physical_offset <= index_offset,
-                        "compressed BKTR zero span has invalid physical metadata"
-                    );
-                }
-                Compression::Lz4 => {
-                    ensure!(
-                        span <= MAX_BLOCK as u64
-                            && entry.physical_size > 0
-                            && entry.physical_size as usize <= MAX_BLOCK
-                            && entry.physical_offset.is_multiple_of(16)
-                            && entry
-                                .physical_offset
-                                .checked_add(entry.physical_size as u64)
-                                .is_some_and(|n| n <= index_offset),
-                        "compressed BKTR LZ4 block is too large or out of bounds"
-                    );
-                }
-            }
-        }
+        append_validated_mapping(
+            &mut entries,
+            pending.context("compressed BKTR mapping absent")?,
+            logical_size,
+            index_offset,
+            count,
+        )?;
         let index = CompressedBktrIndex {
             data_offset,
             logical_size,
@@ -1140,6 +1187,239 @@ mod tests {
         bytes[0x6038] = 3;
         bytes[0x603c..0x6040].copy_from_slice(&5i32.to_le_bytes());
         (fs, bytes)
+    }
+
+    #[test]
+    fn stage11048_compact_multileaf_map_matches_independent_reference() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let count = 2048usize;
+        let per = (NODE_SIZE - 16) / RECORD_SIZE;
+        let leaves = count.div_ceil(per);
+        let logical = count as u64 * 4;
+        let mut raw = Vec::new();
+        let mut expected = Vec::new();
+        let mut records = Vec::new();
+        for i in 0..count {
+            let block: [u8; 4] = std::array::from_fn(|j| ((i * 17 + j * 29) % 251) as u8);
+            match (i / 128) % 4 {
+                0 | 3 => {
+                    records.push((raw.len() as u64, 0u8, 4i32));
+                    raw.extend_from_slice(&block);
+                    expected.extend_from_slice(&block);
+                }
+                1 => {
+                    records.push((raw.len() as u64, 1u8, 0i32));
+                    expected.extend_from_slice(&[0; 4]);
+                }
+                _ => {
+                    raw.resize(raw.len().next_multiple_of(16), 0);
+                    records.push((raw.len() as u64, 3u8, 5i32));
+                    raw.push(0x40);
+                    raw.extend_from_slice(&block);
+                    expected.extend_from_slice(&block);
+                }
+            }
+        }
+        raw.resize(raw.len().next_multiple_of(512), 0);
+        let index_offset = raw.len();
+        let index_bytes = (leaves + 1) * NODE_SIZE;
+        raw.resize(index_offset + index_bytes, 0);
+        let put32 =
+            |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put64 =
+            |b: &mut [u8], at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        put32(&mut raw, index_offset + 4, leaves as u32);
+        put64(&mut raw, index_offset + 8, logical);
+        for i in 0..leaves {
+            let first = i * per;
+            let n = (count - first).min(per);
+            let at = index_offset + (i + 1) * NODE_SIZE;
+            put64(&mut raw, index_offset + 16 + i * 8, first as u64 * 4);
+            put32(&mut raw, at, i as u32);
+            put32(&mut raw, at + 4, n as u32);
+            put64(&mut raw, at + 8, (first + n) as u64 * 4);
+            for j in 0..n {
+                let k = first + j;
+                let p = at + 16 + j * RECORD_SIZE;
+                let (physical, kind, size) = records[k];
+                put64(&mut raw, p, k as u64 * 4);
+                put64(&mut raw, p + 8, physical);
+                raw[p + 16] = kind;
+                put32(&mut raw, p + 20, size as u32);
+            }
+        }
+        // Independent Python struct/hashlib fixture, using literal-only LZ4
+        // blocks rather than the implementation's encoder.
+        assert_eq!(
+            hex::encode(Sha256::digest(&raw)),
+            "4679af0d231e74edef0f26a09b2a7a034f210229cb629efc1b0ba14d8bf7dbf6"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(&expected)),
+            "dcd0503c3451c8d0b5a9ccac44b4aee0231a7b91af57479d6e564cf5ed67a579"
+        );
+        let mut fs = vec![0u8; 0x200];
+        fs[2..6].copy_from_slice(&[0, 3, 1, 0]);
+        fs[8..12].copy_from_slice(b"IVFC");
+        put32(&mut fs, 0x14, 3);
+        put64(&mut fs, 0x38, raw.len() as u64);
+        put64(&mut fs, 0x178, index_offset as u64);
+        put64(&mut fs, 0x180, index_bytes as u64);
+        fs[0x188..0x18c].copy_from_slice(b"BKTR");
+        put32(&mut fs, 0x18c, 1);
+        put32(&mut fs, 0x190, count as u32);
+        let mut reader =
+            CompressedBktrReader::open_standalone(Cursor::new(&raw), &fs, raw.len() as u64)?;
+        assert_eq!(reader.entries.len(), 521); // 512 LZ4 blocks, five plain and four zero ranges
+        let mut actual = Vec::new();
+        reader.read_to_end(&mut actual)?;
+        assert_eq!(actual, expected);
+        let mut worker = CompressedBktrReader::open_shared(
+            Cursor::new(&raw),
+            &reader.shared_index(),
+            raw.len() as u64,
+        )?;
+        for i in 0..513usize {
+            let from = (i * 173 + 37) % expected.len();
+            let n = (expected.len() - from).min(1 + (i * 31) % 127);
+            let mut out = vec![0; n];
+            worker.seek(SeekFrom::Start(from as u64))?;
+            worker.read_exact(&mut out)?;
+            assert_eq!(out, expected[from..from + n]);
+        }
+        // All original records must be checked, even those eliminated by
+        // compaction. A corrupt redundant plain or zero span is fatal.
+        for (record, offset, value) in [(1usize, 20usize, 5u8), (129, 20, 1), (1, 0, 0)] {
+            let mut invalid = raw.clone();
+            let at =
+                index_offset + (1 + record / per) * NODE_SIZE + 16 + (record % per) * RECORD_SIZE;
+            invalid[at + offset] = value;
+            assert!(
+                CompressedBktrReader::open_standalone(
+                    Cursor::new(&invalid),
+                    &fs,
+                    invalid.len() as u64
+                )
+                .is_err()
+            );
+        }
+        let mut invalid = raw.clone();
+        invalid[index_offset + 24] ^= 1;
+        assert!(
+            CompressedBktrReader::open_standalone(Cursor::new(&invalid), &fs, invalid.len() as u64)
+                .is_err()
+        );
+        println!(
+            "STAGE11048_COMPRESSED_MAP original={count} compacted={} capacity={} independent_sha=true random_reads=513",
+            reader.entries.len(),
+            reader.entries.capacity()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage11049_million_compressed_zero_records_use_one_mapping() -> Result<()> {
+        // Generate only one on-disk node at a time: exercise the full
+        // parser without allocating the synthetic input's entire tree.
+        struct ZeroIndex {
+            position: u64,
+            count: usize,
+            invalid: bool,
+            reads: usize,
+        }
+        impl Read for ZeroIndex {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let per = (NODE_SIZE - 16) / RECORD_SIZE;
+                let leaves = self.count.div_ceil(per);
+                assert_eq!(out.len(), NODE_SIZE);
+                assert!(self.position >= 512);
+                assert!((self.position - 512).is_multiple_of(NODE_SIZE as u64));
+                let node = ((self.position - 512) / NODE_SIZE as u64) as usize;
+                if node > leaves {
+                    return Ok(0);
+                }
+                out.fill(0);
+                let put32 = |b: &mut [u8], at: usize, v: u32| {
+                    b[at..at + 4].copy_from_slice(&v.to_le_bytes())
+                };
+                let put64 = |b: &mut [u8], at: usize, v: u64| {
+                    b[at..at + 8].copy_from_slice(&v.to_le_bytes())
+                };
+                if node == 0 {
+                    put32(out, 4, leaves as u32);
+                    put64(out, 8, self.count as u64 * 16);
+                    for i in 0..leaves {
+                        put64(out, 16 + i * 8, (i * per) as u64 * 16);
+                    }
+                } else {
+                    let first = (node - 1) * per;
+                    let n = (self.count - first).min(per);
+                    put32(out, 0, (node - 1) as u32);
+                    put32(out, 4, n as u32);
+                    put64(out, 8, (first + n) as u64 * 16);
+                    for j in 0..n {
+                        let at = 16 + j * RECORD_SIZE;
+                        put64(out, at, (first + j) as u64 * 16);
+                        out[at + 16] = 1;
+                        if self.invalid && first + j == self.count - 1 {
+                            put32(out, at + 20, 1);
+                        }
+                    }
+                }
+                self.position += NODE_SIZE as u64;
+                self.reads += 1;
+                Ok(NODE_SIZE)
+            }
+        }
+        impl Seek for ZeroIndex {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                match pos {
+                    SeekFrom::Start(n) => {
+                        self.position = n;
+                        Ok(n)
+                    }
+                    _ => Err(io::Error::other("unexpected index seek")),
+                }
+            }
+        }
+        let count = 1_000_000usize;
+        let leaves = count.div_ceil((NODE_SIZE - 16) / RECORD_SIZE);
+        let index_bytes = ((leaves + 1) * NODE_SIZE) as u64;
+        let physical = 512 + index_bytes;
+        let mut fs = vec![0u8; 0x200];
+        fs[2..6].copy_from_slice(&[0, 3, 1, 0]);
+        fs[8..12].copy_from_slice(b"IVFC");
+        fs[0x14..0x18].copy_from_slice(&3u32.to_le_bytes());
+        fs[0x38..0x40].copy_from_slice(&physical.to_le_bytes());
+        fs[0x178..0x180].copy_from_slice(&512u64.to_le_bytes());
+        fs[0x180..0x188].copy_from_slice(&index_bytes.to_le_bytes());
+        fs[0x188..0x18c].copy_from_slice(b"BKTR");
+        fs[0x18c..0x190].copy_from_slice(&1u32.to_le_bytes());
+        fs[0x190..0x194].copy_from_slice(&(count as u32).to_le_bytes());
+        let source = |invalid| ZeroIndex {
+            position: 0,
+            count,
+            invalid,
+            reads: 0,
+        };
+        let mut reader = CompressedBktrReader::open_standalone(source(false), &fs, physical)?;
+        assert_eq!(reader.entries.len(), 1);
+        assert!(reader.entries.capacity() <= 4);
+        assert_eq!(reader.source.reads, leaves + 1);
+        let mut out = [1u8; 4096];
+        reader.seek(SeekFrom::End(-(out.len() as i64)))?;
+        reader.read_exact(&mut out)?;
+        assert!(out.iter().all(|&n| n == 0));
+        assert_eq!(reader.source.reads, leaves + 1);
+        assert!(CompressedBktrReader::open_standalone(source(true), &fs, physical).is_err());
+        let old_bytes = count * std::mem::size_of::<Entry>();
+        let new_bytes = reader.entries.capacity() * std::mem::size_of::<Entry>();
+        println!(
+            "STAGE11049_COMPRESSED_ZERO records={count} compacted={} old_mapping_bytes={old_bytes} new_mapping_bytes={new_bytes} nodes={} final_corruption_rejected=true",
+            reader.entries.len(),
+            reader.source.reads
+        );
+        Ok(())
     }
 
     #[test]

@@ -4,8 +4,8 @@ use crate::{
     keys::KeySet,
     ops::{
         cnmt::{
-            ContentMetaType, discover_game_metadata_for_split, get_title_from_control_nca,
-            select_latest_by_title,
+            CnmtContent, ContentMetaType, discover_game_metadata_for_split,
+            get_title_from_control_nca, select_latest_by_title,
         },
         container::ContainerEntry,
         ncz_integrity::{
@@ -58,6 +58,9 @@ pub fn split_package(
     // external title key (Eden loader error 0007-0012).
     let repair_keys = KeySet::load(prod_keys, None)?;
     let expected = expected_ncas(&discovered_cnmts)?;
+    let ticketless = !entries
+        .iter()
+        .any(|entry| crate::formats::name::ends_with_ascii_case(&entry.name, ".tik"));
     let mut cnmts = select_latest_by_title(&discovered_cnmts);
     cnmts.sort_by_key(|c| (meta_order(c.meta_type), c.title_id.clone()));
     if cnmts.is_empty() {
@@ -162,8 +165,17 @@ pub fn split_package(
         for (content_index, content) in info.contents.iter().enumerate() {
             ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
             let wanted = format!("{}.nca", content.nca_id);
-            let entry = resolve_unique_entry(&entries, &wanted)?
-                .with_context(|| format!("Missing required content: {wanted}"))?;
+            let Some(entry) = resolve_split_content(
+                &entries,
+                content,
+                ticketless && info.meta_type == ContentMetaType::Update,
+            )?
+            else {
+                log(format!(
+                    "Split: absent optional CNMT delta fragment {wanted} (type 6); original CNMT preserved"
+                ));
+                continue;
+            };
             let record = expected.get(&wanted.to_ascii_lowercase());
             if record.is_none() {
                 unverified_content_count += 1;
@@ -425,6 +437,30 @@ fn resolve_unique_entry<'a>(
     Ok(first)
 }
 
+/// A complete, ticketless update may omit incremental delta fragments.
+/// Match the existing direct-conversion policy without accepting absent
+/// required content, ambiguous members, or placeholder delta descriptors.
+/// A present delta follows the same size and hash checks as other members.
+fn resolve_split_content<'a>(
+    entries: &'a [ContainerEntry],
+    content: &CnmtContent,
+    allow_absent_delta: bool,
+) -> Result<Option<&'a ContainerEntry>> {
+    let wanted = format!("{}.nca", content.nca_id);
+    let entry = resolve_unique_entry(entries, &wanted)?;
+    if entry.is_none() {
+        ensure!(
+            allow_absent_delta
+                && content.content_type == 6
+                && content.size != 0
+                && content.hash != [0; 32],
+            "Missing required content: {wanted} (CNMT type {})",
+            content.content_type
+        );
+    }
+    Ok(entry)
+}
+
 fn meta_order(value: ContentMetaType) -> u8 {
     match value {
         ContentMetaType::Base => 0,
@@ -456,6 +492,45 @@ pub fn sanitize_filename(value: &str) -> String {
 mod stage70_split_tests {
     use super::*;
     use crate::{formats::nca, ops::container};
+
+    #[test]
+    fn stage11050_ticketless_update_split_omits_only_absent_delta() -> Result<()> {
+        let mut content = CnmtContent {
+            hash: [0x39; 32],
+            nca_id: "00112233445566778899aabbccddeeff".into(),
+            size: 4096,
+            content_type: 6,
+        };
+        assert!(resolve_split_content(&[], &content, true)?.is_none());
+        assert!(resolve_split_content(&[], &content, false).is_err());
+        for kind in [0, 1, 2, 3, 4, 5, 7, 255] {
+            content.content_type = kind;
+            assert!(resolve_split_content(&[], &content, true).is_err());
+        }
+        content.content_type = 6;
+        content.hash = [0; 32];
+        assert!(resolve_split_content(&[], &content, true).is_err());
+        content.hash = [0x39; 32];
+        content.size = 0;
+        assert!(resolve_split_content(&[], &content, true).is_err());
+        content.size = 4096;
+        let present = ContainerEntry {
+            name: format!("{}.ncz", content.nca_id),
+            offset: 512,
+            size: 2048,
+        };
+        assert_eq!(
+            resolve_split_content(std::slice::from_ref(&present), &content, true)?,
+            Some(&present)
+        );
+        let raw = ContainerEntry {
+            name: format!("{}.nca", content.nca_id),
+            offset: 4096,
+            size: 4096,
+        };
+        assert!(resolve_split_content(&[present, raw], &content, true).is_err());
+        Ok(())
+    }
 
     #[test]
     fn stage303_raw_split_hash_and_source_lock_preserve_prior_outputs() -> Result<()> {
