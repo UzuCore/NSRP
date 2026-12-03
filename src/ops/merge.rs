@@ -11,12 +11,18 @@ use crate::{
             self, CnmtContent, CnmtInfo, ContentMetaType, base_title_id, discover_game_metadata,
             get_title_from_control_nca, parse_nacp_title, resolve_content_entry,
         },
-        compress::{CompressOptions, compress_nsp, decompress_nsz, decompress_nsz_repaired},
+        compress::{
+            CompressOptions, compress_nsp, copy_plain_region, decompress_nsz,
+            decompress_nsz_repaired,
+        },
         container::{self, ContainerEntry},
         convert::game_info_preset_data,
         native_fs,
         native_xci::{self, XciSource},
-        ncz_integrity::{ExpectedNca, copy_raw_member_verified_with_progress, verify_decoded_ncz},
+        ncz_integrity::{
+            ExpectedNca, copy_raw_member_verified_with_progress, discover_expected_ncas,
+            verify_decoded_ncz, verify_raw_member_region,
+        },
         split::sanitize_filename,
         xci_output::{
             build_xci_auto_verified, build_xci_native_sources_verified, build_xci_virtual_verified,
@@ -31,7 +37,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
-    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{BufReader, BufWriter, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -378,15 +384,24 @@ pub fn merge_packages(
             let preset = game_info_preset_data(resource_dir)?;
             if let Some(members) = plan_direct_xci_members(&candidates, &sources, &preset, cancel)?
             {
-                let xci = group_dir.join(format!("{base_name}.xci"));
-                write_direct_merged_xci(&xci, &members, &preset, keys, cancel)?;
+                let xci = if options.compress_after {
+                    group_dir.join(format!("{base_name}.xci"))
+                } else {
+                    final_path.clone()
+                };
+                let base = 0.20 + 0.80 * group_index as f32 / group_count as f32;
+                let span = 0.80 / group_count as f32;
+                let assemble = if options.compress_after { 0.5 } else { 1.0 };
+                write_direct_merged_xci(&xci, &members, &preset, keys, cancel, &mut |fraction| {
+                    progress(base + span * assemble * fraction);
+                })?;
                 let ncz_count = members.iter().filter(|member| member.ncz).count();
                 log(format!(
                     "XCI 병합: 원본 패키지 영역 직접 스트리밍 (콘텐츠 NCA 임시 추출 0개, 제목용 Control NCA 임시 {}, NCZ→XCI 직접 {ncz_count}개)",
                     if title_control_staged { 1 } else { 0 }
                 ));
-                ensure_distinct_output(inputs.iter().map(PathBuf::as_path), &final_path)?;
                 if options.compress_after {
+                    ensure_distinct_output(inputs.iter().map(PathBuf::as_path), &final_path)?;
                     compress_xci_verified(
                         &xci,
                         &final_path,
@@ -400,8 +415,6 @@ pub fn merge_packages(
                         cancel,
                         log,
                     )?;
-                } else {
-                    publish_verified_xci(&xci, &final_path, cancel)?;
                 }
                 outputs.push(final_path);
                 progress(0.20 + 0.80 * (group_index + 1) as f32 / group_count as f32);
@@ -526,6 +539,79 @@ pub fn merge_packages(
     Ok(outputs)
 }
 
+/// A conservative scheduling hint, not a hard process-memory limit. Inner
+/// NCZ codecs already have their own workers and buffers. Raw packages do
+/// not need preparation workers at all.
+fn merge_preparation_workers(requested: usize, compressed: usize, available: usize) -> usize {
+    const MIB: usize = 1024 * 1024;
+    let memory_slots = (available.saturating_sub(512 * MIB) / (512 * MIB)).max(1);
+    requested
+        .max(1)
+        .min(compressed.max(1))
+        .min(memory_slots)
+        .min(8)
+}
+
+/// An NSZ may contain only ordinary PFS0 members (no NCZ payload). In this
+/// narrowly qualified ticketless case, rebuilding a complete intermediate
+/// NSP changes neither its member names nor bytes. Keep the full source
+/// preflight, including known digests of *unselected* entries, and read
+/// unknown members too. Never use this path when rights-header repair or
+/// any NCZ reconstruction could be necessary.
+fn verify_raw_only_ticketless_nsz(
+    input: &Path,
+    hactool: &Path,
+    prod_keys: &Path,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    crate::cancel_io::check(cancel)?;
+    let mut file = crate::atomic_file::open_stable_input(input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+    let entries = container::list_entries(input, false)?;
+    if entries.iter().any(|entry| {
+        crate::formats::name::ends_with_ascii_case(&entry.name, ".ncz")
+            || crate::formats::name::ends_with_ascii_case(&entry.name, ".tik")
+    }) {
+        return Ok(false);
+    }
+    let Ok(keys) = KeySet::load(prod_keys, None) else {
+        return Ok(false);
+    };
+    let expected = discover_expected_ncas(input, hactool, prod_keys, cancel, &mut |_| {})?;
+    if expected.is_empty() {
+        return Ok(false);
+    }
+    let largest = entries.iter().map(|entry| entry.size).max().unwrap_or(0);
+    let mut scratch =
+        crate::memory_budget::try_zeroed::<u8>(largest.clamp(1, 2 * 1024 * 1024) as usize)?;
+    for entry in &entries {
+        crate::cancel_io::check(cancel)?;
+        if let Some(record) = expected.get(&entry.name.to_ascii_lowercase()) {
+            verify_raw_member_region(
+                &mut file,
+                entry.offset,
+                entry.size,
+                record,
+                Some(&keys),
+                &mut scratch,
+                cancel,
+            )?;
+        } else {
+            copy_plain_region(
+                &mut file,
+                entry.offset,
+                entry.size,
+                &mut std::io::sink(),
+                &mut scratch,
+                cancel,
+            )?;
+        }
+    }
+    crate::atomic_file::check_stable_input(input, &file, &stamp)?;
+    crate::cancel_io::check(cancel)?;
+    Ok(true)
+}
+
 fn prepare_merge_inputs(
     inputs: &[PathBuf],
     temp_root: &Path,
@@ -551,7 +637,11 @@ fn prepare_merge_inputs(
             .collect());
     }
 
-    let worker_count = threads.max(1).min(inputs.len().max(1));
+    let worker_count = merge_preparation_workers(
+        threads,
+        compressed_count,
+        crate::memory_budget::available_memory_bytes(),
+    );
     log(format!(
         "압축 파일 사전 해제: {compressed_count}개 (스레드: {worker_count})"
     ));
@@ -578,6 +668,12 @@ fn prepare_merge_inputs(
                         if direct_nsz_keys.is_some_and(|keys| {
                             native_compressed_cnmts_readable(input, keys, cancel)
                         }) {
+                            return Ok((input.clone(), input.clone()));
+                        }
+                        if direct_nsz_keys.is_none()
+                            && let Some((hactool, prod_keys)) = verification_tools
+                            && verify_raw_only_ticketless_nsz(input, hactool, prod_keys, cancel)?
+                        {
                             return Ok((input.clone(), input.clone()));
                         }
                         let output = temp_root.join(format!("prepared_{index}.nsp"));
@@ -643,8 +739,13 @@ fn prepare_merge_inputs(
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("nsz") || ext.eq_ignore_ascii_case("xcz"))
         {
+            let mode = if direct_nsz_keys.is_some() {
+                "XCI direct input"
+            } else {
+                "Verified raw-only NSZ"
+            };
             log(format!(
-                "XCI 병합: 압축 입력 원본 컨테이너 직접 사용 (전체 NSP/XCI 사전 해제 없음): {}",
+                "{mode}: 원본 컨테이너 직접 사용 (전체 NSP/XCI 사전 해제 없음): {}",
                 original.display()
             ));
         }
@@ -856,56 +957,74 @@ fn plan_direct_xci_members(
     Ok(Some(members))
 }
 
-/// Preserve the previous NSP member ordering and verify the content while
-/// streaming into the transactional PFS0 writer. All selected source handles
-/// remain stable until publication, including repeated entries in one file.
-fn write_direct_merged_nsp(
-    output: &Path,
-    members: &[DirectMergeMember],
-    keys: &KeySet,
-    cancel: &AtomicBool,
-    progress: &mut dyn FnMut(f32),
-) -> Result<()> {
-    let mut ordered: Vec<_> = members.iter().collect();
-    ordered.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut inputs = BTreeMap::new();
-    for member in &ordered {
-        crate::cancel_io::check(cancel)?;
-        if let std::collections::btree_map::Entry::Vacant(slot) =
-            inputs.entry(member.path.as_path())
-        {
-            let file = crate::atomic_file::open_stable_input(&member.path)?;
-            let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
-            slot.insert((file, stamp));
+/// Hold one stable handle per selected source and reuse one raw copy buffer
+/// for the entire group. Both package writers share the same digest,
+/// historical-header, cancellation and progress rules.
+struct DirectMergeIo<'a> {
+    inputs: BTreeMap<&'a Path, (File, crate::atomic_file::SourceStamp)>,
+    scratch: Vec<u8>,
+    total: u64,
+    done: u64,
+    remaining: usize,
+}
+
+impl<'a> DirectMergeIo<'a> {
+    fn new(members: &'a [DirectMergeMember], output: &Path, cancel: &AtomicBool) -> Result<Self> {
+        let mut inputs = BTreeMap::new();
+        let mut total = 0u64;
+        let mut max_raw = 0u64;
+        for member in members {
+            crate::cancel_io::check(cancel)?;
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                inputs.entry(member.path.as_path())
+            {
+                let file = crate::atomic_file::open_stable_input(&member.path)?;
+                let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+                slot.insert((file, stamp));
+            }
+            let (_, stamp) = &inputs[member.path.as_path()];
+            ensure!(
+                member
+                    .offset
+                    .checked_add(member.encoded_len)
+                    .is_some_and(|end| end <= stamp.length),
+                "Merge member exceeds stable source extent"
+            );
+            if !member.ncz {
+                ensure!(
+                    member.encoded_len == member.decoded_len,
+                    "Invalid raw merge extent"
+                );
+                max_raw = max_raw.max(member.decoded_len);
+            }
+            total = total
+                .checked_add(member.decoded_len)
+                .context("Merge payload length overflow")?;
         }
-        let (_, stamp) = &inputs[member.path.as_path()];
-        ensure!(
-            member
-                .offset
-                .checked_add(member.encoded_len)
-                .is_some_and(|end| end <= stamp.length),
-            "Merge member exceeds stable source extent"
-        );
+        ensure_distinct_output(inputs.keys().copied(), output)?;
+        Ok(Self {
+            inputs,
+            scratch: crate::memory_budget::try_zeroed::<u8>(
+                max_raw.clamp(1, 2 * 1024 * 1024) as usize
+            )?,
+            total,
+            done: 0,
+            remaining: members.len(),
+        })
     }
-    ensure_distinct_output(inputs.keys().copied(), output)?;
-    let names: Vec<_> = ordered.iter().map(|member| member.name.clone()).collect();
-    let sizes: Vec<_> = ordered.iter().map(|member| member.decoded_len).collect();
-    let total = sizes
-        .iter()
-        .try_fold(0u64, |sum, size| sum.checked_add(*size))
-        .context("Merge payload length overflow")?;
-    let mut done = 0u64;
-    let max_raw = ordered
-        .iter()
-        .filter(|member| !member.ncz)
-        .map(|member| member.decoded_len)
-        .max()
-        .unwrap_or(0);
-    let mut scratch =
-        crate::memory_budget::try_zeroed::<u8>(max_raw.clamp(1, 2 * 1024 * 1024) as usize)?;
-    build_from_sized_streams(&names, &sizes, output, cancel, |index, out| {
-        let member = ordered[index];
-        let (input, stamp) = inputs
+
+    fn write_member<W: Read + Write + Seek + std::borrow::BorrowMut<File>>(
+        &mut self,
+        member: &DirectMergeMember,
+        out: &mut BufWriter<W>,
+        output: &Path,
+        keys: &KeySet,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(f32),
+    ) -> Result<()> {
+        crate::cancel_io::check(cancel)?;
+        let (input, stamp) = self
+            .inputs
             .get_mut(member.path.as_path())
             .context("Missing merge source")?;
         let expected = member.authenticated.as_ref().map(|record| ExpectedNca {
@@ -913,10 +1032,14 @@ fn write_direct_merged_nsp(
             size: member.decoded_len,
             title_id: Some(record.title_id.clone()),
         });
-        // Reserve the last percentage point for verification/publication.
-        let mut report = |current: u64, _total: u64| {
-            let ratio = (done + current.min(member.decoded_len)) as f64 / total.max(1) as f64;
-            progress((ratio * 0.99) as f32);
+        let base = self.done;
+        let total = self.total.max(1);
+        // NCZ reconstruction reports body bytes, not its copied 0x4000
+        // header. Include that header in the logical member progress.
+        let mut report = |current: u64, body: u64| {
+            let header = member.decoded_len.saturating_sub(body);
+            let current = header.saturating_add(current).min(member.decoded_len);
+            progress(((base + current) as f64 / total as f64 * 0.99) as f32);
         };
         if member.ncz {
             let start = out.stream_position()?;
@@ -939,13 +1062,14 @@ fn write_direct_merged_nsp(
                     input,
                     member.offset,
                     member.encoded_len,
-                    out.get_mut(),
+                    std::borrow::BorrowMut::borrow_mut(out.get_mut()),
                     start,
                     written,
                     expected,
                     Some(keys),
                     cancel,
-                )?;
+                )
+                .with_context(|| format!("Merge NCZ verification failed: {}", member.name))?;
             }
         } else {
             copy_raw_member_verified_with_progress(
@@ -955,92 +1079,61 @@ fn write_direct_merged_nsp(
                 out,
                 expected.as_ref(),
                 Some(keys),
-                &mut scratch,
+                &mut self.scratch,
                 cancel,
                 &mut report,
             )?;
         }
-        done += member.decoded_len;
+        self.done = self
+            .done
+            .checked_add(member.decoded_len)
+            .context("Merge progress overflow")?;
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .context("Merge member count mismatch")?;
         crate::atomic_file::check_stable_input(&member.path, input, stamp)?;
-        if index + 1 == ordered.len() {
-            for (path, (file, stamp)) in &inputs {
+        progress((self.done as f64 / total as f64 * 0.99) as f32);
+        crate::cancel_io::check(cancel)?;
+        if self.remaining == 0 {
+            for (path, (file, stamp)) in &self.inputs {
                 crate::atomic_file::check_stable_input(path, file, stamp)?;
             }
-            ensure_distinct_output(inputs.keys().copied(), output)?;
+            ensure_distinct_output(self.inputs.keys().copied(), output)?;
         }
         Ok(())
+    }
+}
+
+/// Preserve the previous NSP member ordering, with one transactional stage.
+fn write_direct_merged_nsp(
+    output: &Path,
+    members: &[DirectMergeMember],
+    keys: &KeySet,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
+) -> Result<()> {
+    let mut ordered: Vec<_> = members.iter().collect();
+    ordered.sort_by(|a, b| a.name.cmp(&b.name));
+    let names: Vec<_> = ordered.iter().map(|member| member.name.clone()).collect();
+    let sizes: Vec<_> = ordered.iter().map(|member| member.decoded_len).collect();
+    let mut io = DirectMergeIo::new(members, output, cancel)?;
+    build_from_sized_streams(&names, &sizes, output, cancel, |index, out| {
+        io.write_member(ordered[index], out, output, keys, cancel, progress)
     })?;
     progress(1.0);
     Ok(())
 }
 
-/// Write a bounded package region and calculate the CNMT SHA-256 in the same
-/// pass. No second copy or entire NCA-sized heap allocation is required.
-fn write_merge_raw_member(
-    source: &DirectMergeMember,
-    out: &mut File,
-    keys: &KeySet,
-    cancel: &AtomicBool,
-) -> Result<()> {
-    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    let mut input = crate::atomic_file::open_stable_input(&source.path)?;
-    let stamp = crate::atomic_file::SourceStamp::capture(&input)?;
-    ensure!(
-        source
-            .offset
-            .checked_add(source.decoded_len)
-            .is_some_and(|end| end <= stamp.length),
-        "Merge source region outside package"
-    );
-    input.seek(SeekFrom::Start(source.offset))?;
-    let mut hasher = source.authenticated.as_ref().map(|_| Sha256::new());
-    let mut remaining = source.decoded_len;
-    let mut scratch =
-        crate::memory_budget::try_zeroed::<u8>(remaining.clamp(1, 1024 * 1024) as usize)?;
-    while remaining != 0 {
-        ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-        let take = remaining.min(scratch.len() as u64) as usize;
-        input.read_exact(&mut scratch[..take])?;
-        ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-        out.write_all(&scratch[..take])?;
-        if let Some(digest) = hasher.as_mut() {
-            digest.update(&scratch[..take]);
-        }
-        remaining -= take as u64;
-    }
-    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    if let (Some(hasher), Some(expected)) = (hasher, source.authenticated.as_ref()) {
-        let direct_hash_matches = hasher.finalize().as_slice() == expected.sha256;
-        ensure!(
-            direct_hash_matches
-                || validate_legacy_ticketless_nca_region_for_hash(
-                    &source.path,
-                    source.offset,
-                    source.decoded_len,
-                    &expected.title_id,
-                    &expected.sha256,
-                    keys,
-                    cancel,
-                )?,
-            "병합 원본 NCA CNMT SHA 불일치: {}",
-            source.name
-        );
-    }
-    crate::atomic_file::check_stable_input(&source.path, &input, &stamp)?;
-    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-    Ok(())
-}
-
-/// Stage36 native path: metadata and content bytes go from bounded NSP/XCI/
-/// NSZ source regions into the one private XCI staging file. A legacy header
-/// repair never writes to the original input. The HFS0 writer calculates its
-/// hashes only after the whole-NCA CNMT verification is finished.
+/// Build and verify the XCI in a private stage on its destination volume.
+/// HFS0 hashes are calculated only after each full NCA digest is checked.
 fn write_direct_merged_xci(
     output: &Path,
     members: &[DirectMergeMember],
     preset: &[u8],
     keys: &KeySet,
     cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f32),
 ) -> Result<()> {
     let virtual_sources = members
         .iter()
@@ -1051,6 +1144,7 @@ fn write_direct_merged_xci(
         .filter(|(name, _)| name.to_ascii_lowercase().ends_with(".nca"))
         .cloned()
         .collect::<Vec<_>>();
+    let mut io = DirectMergeIo::new(members, output, cancel)?;
     ensure!(
         build_xci_virtual_verified(
             output,
@@ -1059,66 +1153,17 @@ fn write_direct_merged_xci(
             preset,
             cancel,
             |index, out, _staged| {
-                ensure!(!cancel.load(Ordering::Relaxed), "작업이 중단되었습니다");
-                let member = &members[index];
-                if member.ncz {
-                    let start = out.stream_position()?;
-                    let file = crate::atomic_file::open_stable_input(&member.path)?;
-                    let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
-                    ensure!(
-                        member
-                            .offset
-                            .checked_add(member.encoded_len)
-                            .is_some_and(|end| end <= stamp.length),
-                        "Merge NCZ region outside package"
-                    );
-                    let mut input = BufReader::with_capacity(
-                        member.encoded_len.clamp(1, 1024 * 1024) as usize,
-                        file,
-                    );
-                    let decoded = decompress_ncz_region_to_nca(
-                        &mut input,
-                        member.offset,
-                        member.encoded_len,
-                        out,
-                        cancel,
-                        |_, _| {},
-                    )?;
-                    ensure!(
-                        decoded == member.decoded_len,
-                        "병합 NCZ 복원 길이 불일치: {}",
-                        member.name
-                    );
-                    if let Some(authenticated) = &member.authenticated {
-                        verify_decoded_ncz(
-                            &mut input,
-                            member.offset,
-                            member.encoded_len,
-                            out,
-                            start,
-                            decoded,
-                            &ExpectedNca {
-                                hash: authenticated.sha256,
-                                size: member.decoded_len,
-                                title_id: Some(authenticated.title_id.clone()),
-                            },
-                            Some(keys),
-                            cancel,
-                        )
-                        .with_context(|| {
-                            format!("Merge NCZ verification failed: {}", member.name)
-                        })?;
-                    }
-                    crate::atomic_file::check_stable_input(&member.path, input.get_ref(), &stamp)?;
-                    ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
-                } else {
-                    write_merge_raw_member(member, out, keys, cancel)?;
-                }
+                // The shared writer already copies bounded large chunks.
+                // Avoid another heap buffer and preserve the HFS0 cursor.
+                let mut writer = BufWriter::with_capacity(0, out);
+                io.write_member(&members[index], &mut writer, output, keys, cancel, progress)?;
+                writer.flush()?;
                 Ok(())
             },
         )?,
         "Native XCI merge was rejected after the supported-layout planning gate"
     );
+    progress(1.0);
     Ok(())
 }
 
@@ -1492,6 +1537,7 @@ mod tests {
     use crate::ops::cnmt::CnmtContent;
     use crate::ops::cnmt::compressed_tests::fixture as encrypted_cnmt_fixture;
     use std::collections::HashMap;
+    use std::io::SeekFrom;
 
     #[test]
     fn stage7500_merge_raw_staging_is_exact_and_preserves_previous_on_failure() -> Result<()> {
@@ -1783,7 +1829,7 @@ mod tests {
             }
 
             let merged = temp.path().join(format!("stage38_{block}.xci"));
-            write_direct_merged_xci(&merged, &members, preset, &f.keys, &cancel)?;
+            write_direct_merged_xci(&merged, &members, preset, &f.keys, &cancel, &mut |_| {})?;
             let leaf = hfs0::collect_leaf_entries(&merged, true)?;
             assert_eq!(leaf.len(), 4);
             for (name, offset, size) in &leaf {
@@ -1808,7 +1854,15 @@ mod tests {
             fs::write(&protected, b"prior verified XCI must remain")?;
             let aborted = AtomicBool::new(true);
             assert!(
-                write_direct_merged_xci(&protected, &members, preset, &f.keys, &aborted).is_err()
+                write_direct_merged_xci(
+                    &protected,
+                    &members,
+                    preset,
+                    &f.keys,
+                    &aborted,
+                    &mut |_| {}
+                )
+                .is_err()
             );
             assert_eq!(fs::read(&protected)?, b"prior verified XCI must remain");
 
@@ -1831,8 +1885,15 @@ mod tests {
                 plan_direct_xci_members(&[candidate], &[damaged_source], preset, &cancel)?
                     .context("Corrupted input should reach SHA verification")?;
             assert!(
-                write_direct_merged_xci(&protected, &damaged_members, preset, &f.keys, &cancel)
-                    .is_err()
+                write_direct_merged_xci(
+                    &protected,
+                    &damaged_members,
+                    preset,
+                    &f.keys,
+                    &cancel,
+                    &mut |_| {}
+                )
+                .is_err()
             );
             let protected_nsp = temp.path().join(format!("prior_{block}.nsp"));
             fs::write(&protected_nsp, b"prior verified NSP must remain")?;
@@ -1945,7 +2006,53 @@ mod tests {
             title: HashMap::new(),
         };
         let direct = work.path().join("native_direct.xci");
-        write_direct_merged_xci(&direct, &planned, preset, &keys, &cancel)?;
+        let mut xci_progress = Vec::new();
+        write_direct_merged_xci(&direct, &planned, preset, &keys, &cancel, &mut |fraction| {
+            if fraction == 1.0 {
+                assert!(
+                    direct.is_file(),
+                    "completion reported before XCI publication"
+                );
+            }
+            xci_progress.push(fraction);
+        })?;
+        assert_eq!(xci_progress.last().copied(), Some(1.0));
+        assert!(xci_progress.len() > 2);
+        assert!(xci_progress.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(
+            xci_progress[..xci_progress.len() - 1]
+                .iter()
+                .all(|&p| p < 1.0)
+        );
+        let previous_xci = fs::read(&direct)?;
+        let stop_xci = AtomicBool::new(false);
+        let before_xci_count = fs::read_dir(work.path())?.count();
+        assert!(
+            write_direct_merged_xci(
+                &direct,
+                &planned,
+                preset,
+                &keys,
+                &stop_xci,
+                &mut |fraction| {
+                    if fraction > 0.0 {
+                        stop_xci.store(true, Ordering::Relaxed);
+                    }
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&direct)?, previous_xci);
+        assert_eq!(fs::read_dir(work.path())?.count(), before_xci_count);
+        let xci_alias = work.path().join("source_alias.xci");
+        fs::hard_link(&sources[0].path, &xci_alias)?;
+        let xci_alias_hash = Sha256::digest(fs::read(&xci_alias)?);
+        assert!(
+            write_direct_merged_xci(&xci_alias, &planned, preset, &keys, &cancel, &mut |_| {})
+                .is_err()
+        );
+        assert_eq!(Sha256::digest(fs::read(&xci_alias)?), xci_alias_hash);
+        assert_eq!(Sha256::digest(fs::read(&sources[0].path)?), xci_alias_hash);
         let direct_nsp = work.path().join("native_direct.nsp");
         let mut progress = Vec::new();
         write_direct_merged_nsp(&direct_nsp, &planned, &keys, &cancel, &mut |fraction| {
@@ -2016,10 +2123,16 @@ mod tests {
         corrupted.write_all(&[0xfe])?;
         corrupted.flush()?;
         drop(corrupted);
-        assert!(write_direct_merged_xci(&protected, &planned, preset, &keys, &cancel).is_err());
+        assert!(
+            write_direct_merged_xci(&protected, &planned, preset, &keys, &cancel, &mut |_| {})
+                .is_err()
+        );
         assert_eq!(fs::read(&protected)?, b"keep the old verified output");
         let aborted = AtomicBool::new(true);
-        assert!(write_direct_merged_xci(&protected, &planned, preset, &keys, &aborted).is_err());
+        assert!(
+            write_direct_merged_xci(&protected, &planned, preset, &keys, &aborted, &mut |_| {})
+                .is_err()
+        );
         assert_eq!(fs::read(&protected)?, b"keep the old verified output");
         Ok(())
     }
@@ -2175,6 +2288,211 @@ mod tests {
     }
 
     #[test]
+    fn stage11013_raw_only_nsz_keeps_complete_preflight() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let f = encrypted_cnmt_fixture(temp.path(), false)?;
+        let prod = temp.path().join("synthetic.keys");
+        fs::write(
+            &prod,
+            f.keys
+                .prod
+                .iter()
+                .map(|(name, value)| format!("{name} = {}", hex::encode(value)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        let helper = temp.path().join("missing-helper.exe");
+        let raw = temp.path().join("raw.nsz");
+        fs::copy(&f.nsp, &raw)?;
+        let original = fs::read(&raw)?;
+        let cancel = AtomicBool::new(false);
+        let work = temp.path().join("work");
+        fs::create_dir(&work)?;
+        let mut logs = Vec::new();
+        let prepared = prepare_merge_inputs(
+            std::slice::from_ref(&raw),
+            &work,
+            8,
+            None,
+            Some((&helper, &prod)),
+            &cancel,
+            &mut |line| logs.push(line),
+        )?;
+        assert_eq!(prepared, [(raw.clone(), raw.clone())]);
+        assert_eq!(fs::read_dir(&work)?.count(), 0);
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("Verified raw-only NSZ"))
+        );
+        let baseline = temp.path().join("baseline.nsp");
+        decompress_nsz_repaired(
+            &raw,
+            &baseline,
+            &helper,
+            &prod,
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )?;
+        assert_eq!(fs::read(&baseline)?, original);
+        assert_eq!(fs::read(&raw)?, original);
+
+        // A damaged member that would not be chosen by a later group must
+        // still fail the whole preparation, before publishing any output.
+        let damaged = temp.path().join("damaged.nsz");
+        fs::copy(&raw, &damaged)?;
+        let index = Pfs0Index::parse(&damaged)?;
+        let last = index
+            .entry(&f.content_paths.last().unwrap().0)
+            .context("Missing content")?;
+        {
+            let mut file = fs::OpenOptions::new().write(true).open(&damaged)?;
+            file.seek(SeekFrom::Start(
+                index.data_start + last.offset + last.size - 1,
+            ))?;
+            file.write_all(&[0xff])?;
+        }
+        let err = prepare_merge_inputs(
+            &[damaged],
+            &work,
+            8,
+            None,
+            Some((&helper, &prod)),
+            &cancel,
+            &mut |_| {},
+        )
+        .expect_err("Corrupt unselected member must fail preflight");
+        assert!(crate::integrity::is_mismatch(&err), "{err:#}");
+        assert_eq!(fs::read_dir(&work)?.count(), 0);
+        assert!(
+            verify_raw_only_ticketless_nsz(&raw, &helper, &prod, &AtomicBool::new(true)).is_err()
+        );
+        assert!(!verify_raw_only_ticketless_nsz(
+            &f.nsz, &helper, &prod, &cancel
+        )?);
+
+        let ticket = temp.path().join("ticket.bin");
+        fs::write(&ticket, vec![0x44; 0x190])?;
+        let ticketed = temp.path().join("ticketed.nsz");
+        let mut files = vec![(f.meta_name.clone(), f.nca_path.clone())];
+        files.extend(f.content_paths.iter().cloned());
+        files.push(("01001234567800000000000000000001.tik".into(), ticket));
+        build_from_paths(&files, &ticketed)?;
+        assert!(!verify_raw_only_ticketless_nsz(
+            &ticketed, &helper, &prod, &cancel
+        )?);
+        assert_eq!(fs::read(&raw)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn stage11014_preparation_workers_are_bounded_by_actual_work_and_memory() {
+        const MIB: usize = 1024 * 1024;
+        for (requested, count, available, want) in [
+            (0, 8, 8192, 1),
+            (64, 1, 8192, 1),
+            (4, 8, 0, 1),
+            (4, 8, 1024, 1),
+            (4, 8, 1536, 2),
+            (4, 8, 4096, 4),
+            (64, 64, 4096, 7),
+            (64, 64, 32768, 8),
+        ] {
+            assert_eq!(
+                merge_preparation_workers(requested, count, available * MIB),
+                want
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "real ticketless NSZ preflight comparison; isolated authorized package and runtime keys required"]
+    fn stage11015_real_raw_only_merge_preflight() -> Result<()> {
+        use std::time::Instant;
+        let env_path = |name: &str| -> Result<PathBuf> {
+            Ok(PathBuf::from(
+                std::env::var_os(name).context("Missing isolated QA argument")?,
+            ))
+        };
+        let input = env_path("NSRP_STAGE451_INPUT")?;
+        let prod = env_path("NSRP_STAGE451_KEYS")?;
+        let root = env_path("NSRP_STAGE451_OUTPUT")?;
+        ensure!(!root.exists(), "Refusing previous QA run");
+        fs::create_dir(&root)?;
+        let helper = root.join("missing-helper.exe");
+        let raw = root.join("raw-only.nsz");
+        let cancel = AtomicBool::new(false);
+        let source_guard = crate::atomic_file::open_stable_input(&input)?;
+        let source_stamp = crate::atomic_file::SourceStamp::capture(&source_guard)?;
+        decompress_nsz_repaired(
+            &input,
+            &raw,
+            &helper,
+            &prod,
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )?;
+        let entries = container::list_entries(&raw, false)?;
+        ensure!(
+            entries
+                .iter()
+                .all(
+                    |entry| !crate::formats::name::ends_with_ascii_case(&entry.name, ".tik")
+                        && !crate::formats::name::ends_with_ascii_case(&entry.name, ".ncz")
+                ),
+            "Expected ticketless raw-only fixture"
+        );
+        let raw_size = fs::metadata(&raw)?.len();
+        let digest_file = |path: &Path| -> Result<[u8; 32]> {
+            let mut hash = Sha256::new();
+            std::io::copy(&mut File::open(path)?, &mut hash)?;
+            Ok(hash.finalize().into())
+        };
+        let expected = digest_file(&raw)?;
+        for (run, direct) in [false, true, true, false].into_iter().enumerate() {
+            let work = root.join(format!("run_{run}"));
+            fs::create_dir(&work)?;
+            let started = Instant::now();
+            let path = if direct {
+                let prepared = prepare_merge_inputs(
+                    std::slice::from_ref(&raw),
+                    &work,
+                    4,
+                    None,
+                    Some((&helper, &prod)),
+                    &cancel,
+                    &mut |_| {},
+                )?;
+                assert_eq!(prepared, [(raw.clone(), raw.clone())]);
+                assert_eq!(fs::read_dir(&work)?.count(), 0);
+                raw.clone()
+            } else {
+                let out = work.join("prepared.nsp");
+                decompress_nsz_repaired(
+                    &raw,
+                    &out,
+                    &helper,
+                    &prod,
+                    &cancel,
+                    &mut |_| {},
+                    &mut |_| {},
+                )?;
+                out
+            };
+            let elapsed = started.elapsed().as_millis();
+            assert_eq!(digest_file(&path)?, expected);
+            println!(
+                "STAGE11015_RAW_ONLY direct={direct} input_bytes={raw_size} members={} staged_bytes={} elapsed_ms={elapsed} exact=true",
+                entries.len(),
+                if direct { 0 } else { raw_size }
+            );
+        }
+        crate::atomic_file::check_stable_input(&input, &source_guard, &source_stamp)?;
+        Ok(())
+    }
+
+    #[test]
     fn compressed_merge_inputs_are_predecompressed() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let payload = temp.path().join("payload.bin");
@@ -2206,7 +2524,7 @@ mod tests {
         let index = Pfs0Index::parse(&prepared[0].1)?;
         assert!(index.entry("payload.bin").is_some());
         assert_eq!(prepared[1], (plain.clone(), plain));
-        assert!(logs.iter().any(|line| line.contains("스레드: 2")));
+        assert!(logs.iter().any(|line| line.contains("스레드: 1")));
         Ok(())
     }
 }
