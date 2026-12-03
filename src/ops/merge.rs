@@ -21,7 +21,7 @@ use crate::{
         native_xci::{self, XciSource},
         ncz_integrity::{
             ExpectedNca, copy_raw_member_verified_with_progress, discover_expected_ncas,
-            verify_decoded_ncz, verify_raw_member_region,
+            verify_decoded_ncz, verify_prepared_ncz_readonly, verify_raw_member_region,
         },
         split::sanitize_filename,
         xci_output::{
@@ -563,8 +563,8 @@ fn direct_ncz_preflight_allowed(decoded: u64, total: u64, available: usize) -> b
 }
 
 /// Verify all members of a ticketless NSZ before allowing direct merge.
-/// A bounded mixed package may decode small NCZ members in RAM instead of
-/// creating a full intermediate NSP. A failed exact/historical digest
+/// A bounded mixed package can hash decoded NCZ members as a stream instead
+/// of creating a full intermediate NSP. A failed exact/historical digest
 /// qualification retains the full disk-backed counter recovery path.
 fn verify_direct_ticketless_nsz(
     input: &Path,
@@ -661,9 +661,8 @@ fn verify_direct_ticketless_nsz(
         return Ok(false);
     }
 
-    let mut scratch = crate::memory_budget::try_zeroed::<u8>(
-        largest_raw.max(decoded_ncz).clamp(1, 2 * 1024 * 1024) as usize,
-    )?;
+    let mut scratch =
+        crate::memory_budget::try_zeroed::<u8>(largest_raw.clamp(1, 2 * 1024 * 1024) as usize)?;
     for (i, entry) in entries.iter().enumerate() {
         crate::cancel_io::check(cancel)?;
         let lower = entry.name.to_ascii_lowercase();
@@ -678,43 +677,14 @@ fn verify_direct_ticketless_nsz(
             let size = prepared.size();
             ensure!(size == planned[i], "NCZ preflight extent changed");
             if let Some(record) = record {
-                crate::integrity::require_match(
-                    size == record.size && record.hash != [0; 32],
-                    "NCZ decoded size or digest differs from CNMT",
-                )?;
-                // At most 32 MiB across all compressed members and only
-                // one payload allocation alive per preparation worker.
-                let mut decoded = Vec::new();
-                decoded.try_reserve_exact(usize::try_from(size)?)?;
-                let written = restore_prepared_ncz_region(
-                    &mut file,
-                    prepared,
-                    &mut decoded,
-                    cancel,
-                    |_, _| {},
-                )?;
-                ensure!(
-                    written == size && decoded.len() as u64 == size,
-                    "NCZ preflight length mismatch"
-                );
-                let mut reader = std::io::Cursor::new(decoded);
-                match verify_raw_member_region(
-                    &mut reader,
-                    0,
-                    size,
-                    record,
-                    Some(&keys),
-                    &mut scratch,
-                    cancel,
-                ) {
-                    Ok(_) => {}
-                    Err(error) if crate::integrity::is_mismatch(&error) => {
-                        // The disk-backed verifier may recover a historical
-                        // counter. Do not accept or modify bytes here.
-                        crate::cancel_io::check(cancel)?;
-                        return Ok(false);
-                    }
-                    Err(error) => return Err(error),
+                // Hash the decoded payload as a bounded stream. No whole
+                // NCA allocation or second memory scan is needed. A
+                // mismatch retains the existing full repair path.
+                if verify_prepared_ncz_readonly(&mut file, prepared, record, Some(&keys), cancel)?
+                    .is_none()
+                {
+                    crate::cancel_io::check(cancel)?;
+                    return Ok(false);
                 }
             } else {
                 let written = restore_prepared_ncz_region(
@@ -761,9 +731,26 @@ fn prepare_merge_inputs(
     cancel: &AtomicBool,
     log: &mut dyn FnMut(String),
 ) -> Result<Vec<(PathBuf, PathBuf)>> {
-    let compressed_count = inputs
+    // A repeated literal input path is one preparation job. Preserve the
+    // original ordering and multiplicity for downstream metadata selection,
+    // but do not decode or stage the same large package twice. No alias or
+    // canonical-path inference: distinct paths still get independently
+    // validated, and merge_packages retains its original source guards.
+    let mut jobs = Vec::with_capacity(inputs.len());
+    let mut seen = BTreeMap::new();
+    let mut mapping = Vec::with_capacity(inputs.len());
+    for (index, input) in inputs.iter().enumerate() {
+        crate::cancel_io::check(cancel)?;
+        let job = *seen.entry(input.as_os_str()).or_insert_with(|| {
+            let job = jobs.len();
+            jobs.push((index, input));
+            job
+        });
+        mapping.push(job);
+    }
+    let compressed_count = jobs
         .iter()
-        .filter(|path| {
+        .filter(|(_, path)| {
             path.extension()
                 .and_then(|value| value.to_str())
                 .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "nsz" | "xcz"))
@@ -791,10 +778,8 @@ fn prepare_merge_inputs(
         .context("병합 압축 해제 스레드 풀 생성 실패")?;
 
     let results = pool.install(|| {
-        inputs
-            .par_iter()
-            .enumerate()
-            .map(|(index, input)| -> Result<(PathBuf, PathBuf)> {
+        jobs.par_iter()
+            .map(|&(index, input)| -> Result<(PathBuf, PathBuf)> {
                 if cancel.load(Ordering::Relaxed) {
                     bail!("작업이 중단되었습니다");
                 }
@@ -891,7 +876,11 @@ fn prepare_merge_inputs(
         }
         prepared.push((original, path));
     }
-    Ok(prepared)
+    crate::cancel_io::check(cancel)?;
+    Ok(mapping
+        .into_iter()
+        .map(|job| prepared[job].clone())
+        .collect())
 }
 
 /// Use the original NSZ/XCZ package only when *all* CNMT sections can be
@@ -2667,6 +2656,166 @@ mod tests {
             .expect_err("NCZ/NCA output alias must fail");
         assert!(format!("{err:#}").contains("Duplicate restored NSP member"));
         assert_eq!(fs::read(&mixed)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn stage11020_repeated_ticketed_input_shares_verified_preparation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let f = encrypted_cnmt_fixture(temp.path(), false)?;
+        let prod = temp.path().join("synthetic.keys");
+        fs::write(
+            &prod,
+            f.keys
+                .prod
+                .iter()
+                .map(|(name, value)| format!("{name} = {}", hex::encode(value)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        let helper = temp.path().join("missing-helper.exe");
+        let ticket = temp.path().join("ticket.bin");
+        // Force the ticket-bearing preparation path without a usable rights key:
+        // this fixture has opaque dummy NCA headers, not retail NCA headers.
+        fs::write(&ticket, vec![0; 0x190])?;
+        let ticketed = temp.path().join("ticketed.nsz");
+        let mut files = vec![("base.cnmt.ncz".into(), f.ncz_path.clone())];
+        files.extend(f.content_paths.iter().cloned());
+        files.push(("01001234567800000000000000000001.tik".into(), ticket));
+        build_from_paths(&files, &ticketed)?;
+        let original = fs::read(&ticketed)?;
+        let work = temp.path().join("work");
+        fs::create_dir(&work)?;
+        let cancel = AtomicBool::new(false);
+        let inputs = [ticketed.clone(), f.nsp.clone(), ticketed.clone()];
+        let prepared = prepare_merge_inputs(
+            &inputs,
+            &work,
+            8,
+            None,
+            Some((&helper, &prod)),
+            &cancel,
+            &mut |_| {},
+        )?;
+        let stage = work.join("prepared_0.nsp");
+        assert_eq!(
+            prepared,
+            [
+                (ticketed.clone(), stage.clone()),
+                (f.nsp.clone(), f.nsp.clone()),
+                (ticketed.clone(), stage.clone()),
+            ]
+        );
+        assert_eq!(fs::read_dir(&work)?.count(), 1);
+        let reference = temp.path().join("reference.nsp");
+        decompress_nsz_repaired(
+            &ticketed,
+            &reference,
+            &helper,
+            &prod,
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )?;
+        assert_eq!(fs::read(&stage)?, fs::read(&reference)?);
+        assert_eq!(fs::read(&ticketed)?, original);
+        assert!(
+            prepare_merge_inputs(
+                &inputs,
+                &work,
+                8,
+                None,
+                Some((&helper, &prod)),
+                &AtomicBool::new(true),
+                &mut |_| {},
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an authorized multi-GiB real NSZ and isolated QA paths"]
+    fn stage11021_real_repeated_large_nsz_preparation() -> Result<()> {
+        let env_path = |name: &str| -> Result<PathBuf> {
+            Ok(PathBuf::from(
+                std::env::var_os(name).context("Missing isolated QA argument")?,
+            ))
+        };
+        let input = env_path("NSRP_STAGE4280_INPUT")?;
+        let prod = env_path("NSRP_STAGE4280_KEYS")?;
+        let root = env_path("NSRP_STAGE4280_OUTPUT")?;
+        ensure!(!root.exists(), "Refusing previous QA run");
+        ensure!(
+            fs::metadata(&input)?.len() > 4 * 1024u64.pow(3),
+            "Expected multi-GiB NSZ"
+        );
+        fs::create_dir(&root)?;
+        let helper = root.join("missing-helper.exe");
+        let work = root.join("work");
+        fs::create_dir(&work)?;
+        let cancel = AtomicBool::new(false);
+        let source = crate::atomic_file::open_stable_input(&input)?;
+        let stamp = crate::atomic_file::SourceStamp::capture(&source)?;
+        let reference = root.join("reference.nsp");
+        let start = std::time::Instant::now();
+        decompress_nsz_repaired(
+            &input,
+            &reference,
+            &helper,
+            &prod,
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )?;
+        let baseline_ms = start.elapsed().as_millis();
+        let start = std::time::Instant::now();
+        let prepared = prepare_merge_inputs(
+            &[input.clone(), input.clone()],
+            &work,
+            2,
+            None,
+            Some((&helper, &prod)),
+            &cancel,
+            &mut |_| {},
+        )?;
+        let shared_ms = start.elapsed().as_millis();
+        let stage = work.join("prepared_0.nsp");
+        ensure!(
+            prepared
+                == [
+                    (input.clone(), stage.clone()),
+                    (input.clone(), stage.clone())
+                ]
+        );
+        ensure!(fs::read_dir(&work)?.count() == 1);
+        let restored = fs::metadata(&stage)?.len();
+        ensure!(restored == fs::metadata(&reference)?.len());
+        let hash = |path: &Path| -> Result<[u8; 32]> {
+            let mut file = fs::File::open(path)?;
+            let mut buffer = vec![0u8; 1024 * 1024];
+            let mut digest = Sha256::new();
+            loop {
+                let n = std::io::Read::read(&mut file, &mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                digest.update(&buffer[..n]);
+            }
+            Ok(digest.finalize().into())
+        };
+        let expected = hash(&reference)?;
+        ensure!(
+            hash(&stage)? == expected,
+            "Shared preparation changed restored bytes"
+        );
+        ensure!(
+            crate::atomic_file::SourceStamp::capture(&source)? == stamp,
+            "Source changed"
+        );
+        println!(
+            "STAGE11021 repeated=2 prepared=1 restored_bytes={restored} avoided_staged_bytes={restored} baseline_single_ms={baseline_ms} shared_ms={shared_ms} exact=true"
+        );
         Ok(())
     }
 

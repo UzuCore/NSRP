@@ -460,6 +460,131 @@ pub(crate) enum NczVerification {
     CounterRecovered,
 }
 
+/// Read-only NCZ preflight: hash the reconstructed bytes as they stream
+/// out of the decoder. Only the encrypted NCA header and a bounded number
+/// of SHA-256 states are retained. Historical candidates are hash-only;
+/// counter recovery still requires the existing private read/write stage.
+struct StreamingNcaDigest<'a> {
+    expected: &'a ExpectedNca,
+    keys: Option<&'a KeySet>,
+    cancel: &'a AtomicBool,
+    exact: Sha256,
+    historical: Vec<Sha256>,
+    header: [u8; crate::formats::nca::NCA_XTS_HEADER_SIZE],
+    written: u64,
+}
+
+impl<'a> StreamingNcaDigest<'a> {
+    fn new(expected: &'a ExpectedNca, keys: Option<&'a KeySet>, cancel: &'a AtomicBool) -> Self {
+        Self {
+            expected,
+            keys,
+            cancel,
+            exact: Sha256::new(),
+            historical: Vec::new(),
+            header: [0; crate::formats::nca::NCA_XTS_HEADER_SIZE],
+            written: 0,
+        }
+    }
+
+    fn finish(self) -> Result<Option<NczVerification>> {
+        crate::cancel_io::check(self.cancel)?;
+        crate::integrity::require_match(
+            self.written == self.expected.size && self.expected.hash != [0; 32],
+            "NCZ streamed size or digest differs from CNMT",
+        )?;
+        if self.exact.finalize().as_slice() == self.expected.hash {
+            return Ok(Some(NczVerification::Exact));
+        }
+        Ok(self
+            .historical
+            .into_iter()
+            .any(|hash| hash.finalize().as_slice() == self.expected.hash)
+            .then_some(NczVerification::HistoricalHeader))
+    }
+}
+
+impl Write for StreamingNcaDigest<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        use std::io::{Error, ErrorKind};
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(Error::other("NCZ preflight cancelled"));
+        }
+        let end = self
+            .written
+            .checked_add(bytes.len() as u64)
+            .filter(|end| *end <= self.expected.size)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "NCZ preflight extent exceeded"))?;
+        self.exact.update(bytes);
+        let mut body = bytes;
+        if self.written < self.header.len() as u64 {
+            let start = self.written as usize;
+            let n = (self.header.len() - start).min(bytes.len());
+            self.header[start..start + n].copy_from_slice(&bytes[..n]);
+            body = &bytes[n..];
+            if start + n == self.header.len()
+                && let (Some(keys), Some(title)) = (self.keys, self.expected.title_id.as_deref())
+                && keys.prod_key("header_key").is_some()
+            {
+                // This helper reads only the fixed encrypted header. It
+                // has the same historical candidate policy as raw/staged
+                // verification; unusable keys still permit exact matching.
+                let headers = crate::formats::nca::legacy_hash_headers(
+                    &mut std::io::Cursor::new(&self.header),
+                    0,
+                    self.expected.size,
+                    title,
+                    keys,
+                )
+                .unwrap_or_default();
+                self.historical = headers
+                    .into_iter()
+                    .map(|header| {
+                        let mut hash = Sha256::new();
+                        hash.update(header);
+                        hash
+                    })
+                    .collect();
+            }
+        }
+        for hash in &mut self.historical {
+            hash.update(body);
+        }
+        self.written = end;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// No output bytes are published here. A digest mismatch returns None so
+/// callers can retain the existing disk-backed repair/rejection path.
+pub(crate) fn verify_prepared_ncz_readonly<R: Read + Seek>(
+    reader: &mut R,
+    prepared: crate::formats::ncz_stream::PreparedNczRegion,
+    expected: &ExpectedNca,
+    keys: Option<&KeySet>,
+    cancel: &AtomicBool,
+) -> Result<Option<NczVerification>> {
+    crate::cancel_io::check(cancel)?;
+    crate::integrity::require_match(
+        prepared.size() == expected.size && expected.hash != [0; 32],
+        "NCZ decoded size or digest differs from CNMT",
+    )?;
+    let mut digest = StreamingNcaDigest::new(expected, keys, cancel);
+    let written = crate::formats::ncz_stream::restore_prepared_ncz_region(
+        reader,
+        prepared,
+        &mut digest,
+        cancel,
+        |_, _| {},
+    )?;
+    ensure!(written == expected.size, "NCZ preflight length mismatch");
+    digest.finish()
+}
+
 /// Verify a raw region which is contained in an opaque partition. It will
 /// be copied later, under the same stable source handle, without rewriting
 /// its bytes. No temporary payload is needed just to check its digest.
@@ -845,6 +970,103 @@ mod tests {
         let mut copied_bytes = Vec::new();
         copied.read_to_end(&mut copied_bytes)?;
         assert_eq!(copied_bytes, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn stage11019_streamed_ncz_digest_matches_exact_and_historical_headers() -> Result<()> {
+        use std::io::{Cursor, Write};
+        let title_id = "01006d901dbc6800";
+        let mut keys = KeySet {
+            prod: HashMap::new(),
+            title: HashMap::new(),
+        };
+        keys.prod.insert("header_key".into(), (0..32u8).collect());
+        let key = keys.prod_key("header_key").unwrap();
+        let mut plain = vec![0u8; NCA_XTS_HEADER_SIZE];
+        plain[0x200..0x204].copy_from_slice(b"NCA3");
+        plain[0x206] = 1;
+        plain[0x300..0x340].fill(0x44);
+        let mut original = plain.clone();
+        crate::crypto::nca_xts_transform(&mut original, key, true)?;
+        let mut retail = plain;
+        retail[0x230..0x238].copy_from_slice(&hex::decode(title_id)?);
+        retail[0x23f] = 1;
+        retail[0x300..0x340].fill(0);
+        crate::crypto::nca_xts_transform(&mut retail, key, true)?;
+        let body: Vec<u8> = (0..(128 * 1024 + 17))
+            .map(|i| ((i * 17 + i / 257) % 251) as u8)
+            .collect();
+        let digest = |header: &[u8]| -> [u8; 32] {
+            let mut h = Sha256::new();
+            h.update(header);
+            h.update(&body);
+            h.finalize().into()
+        };
+        let mut input = original.clone();
+        input.extend_from_slice(&body);
+        let cancel = AtomicBool::new(false);
+        let size = input.len() as u64;
+        for (hash, expect) in [
+            (digest(&original), Some(NczVerification::Exact)),
+            (digest(&retail), Some(NczVerification::HistoricalHeader)),
+            ([0x7f; 32], None),
+        ] {
+            let record = ExpectedNca {
+                hash,
+                size,
+                title_id: Some(title_id.into()),
+            };
+            for chunk in [1, 1013, NCA_XTS_HEADER_SIZE, 65536] {
+                let mut writer = StreamingNcaDigest::new(&record, Some(&keys), &cancel);
+                for bytes in input.chunks(chunk) {
+                    writer.write_all(bytes)?;
+                }
+                assert_eq!(writer.finish()?, expect);
+            }
+        }
+        // Run the same historical comparison through an actual NCZ decoder.
+        use crate::formats::ncz::{ENC_NONE, NCZ_HEADER_SIZE, NczSection, build_streaming};
+        let encoded = build_streaming(
+            &input[..NCZ_HEADER_SIZE],
+            &input[NCZ_HEADER_SIZE..],
+            &[NczSection {
+                offset: NCZ_HEADER_SIZE as u64,
+                size: size - NCZ_HEADER_SIZE as u64,
+                crypto_type: ENC_NONE,
+                crypto_key: [0; 16],
+                crypto_counter: [0; 16],
+            }],
+            3,
+        )?;
+        let record = ExpectedNca {
+            hash: digest(&retail),
+            size,
+            title_id: Some(title_id.into()),
+        };
+        let mut reader = Cursor::new(&encoded);
+        let prepared = crate::formats::ncz_stream::prepare_ncz_region_with_cancel(
+            &mut reader,
+            0,
+            encoded.len() as u64,
+            &cancel,
+        )?;
+        assert_eq!(
+            verify_prepared_ncz_readonly(&mut reader, prepared, &record, Some(&keys), &cancel)?,
+            Some(NczVerification::HistoricalHeader)
+        );
+        let mut writer = StreamingNcaDigest::new(&record, None, &cancel);
+        writer.write_all(&input)?;
+        assert_eq!(writer.finish()?, None);
+        let mut writer = StreamingNcaDigest::new(&record, Some(&keys), &cancel);
+        writer.write_all(&input[..10])?;
+        assert!(writer.finish().is_err());
+        let mut writer = StreamingNcaDigest::new(&record, Some(&keys), &cancel);
+        writer.write_all(&input)?;
+        assert!(writer.write_all(&[0]).is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(writer.write(&[]).is_err());
+        assert!(writer.finish().is_err());
         Ok(())
     }
 
