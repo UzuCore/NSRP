@@ -468,8 +468,8 @@ struct StreamingNcaDigest<'a> {
     expected: &'a ExpectedNca,
     keys: Option<&'a KeySet>,
     cancel: &'a AtomicBool,
-    exact: Sha256,
-    historical: Vec<Sha256>,
+    hashes: Vec<Sha256>,
+    pool: Option<&'static rayon::ThreadPool>,
     header: [u8; crate::formats::nca::NCA_XTS_HEADER_SIZE],
     written: u64,
 }
@@ -480,8 +480,8 @@ impl<'a> StreamingNcaDigest<'a> {
             expected,
             keys,
             cancel,
-            exact: Sha256::new(),
-            historical: Vec::new(),
+            hashes: vec![Sha256::new()],
+            pool: None,
             header: [0; crate::formats::nca::NCA_XTS_HEADER_SIZE],
             written: 0,
         }
@@ -493,12 +493,17 @@ impl<'a> StreamingNcaDigest<'a> {
             self.written == self.expected.size && self.expected.hash != [0; 32],
             "NCZ streamed size or digest differs from CNMT",
         )?;
-        if self.exact.finalize().as_slice() == self.expected.hash {
+        let mut hashes = self.hashes.into_iter();
+        if hashes
+            .next()
+            .context("Missing exact NCZ digest")?
+            .finalize()
+            .as_slice()
+            == self.expected.hash
+        {
             return Ok(Some(NczVerification::Exact));
         }
-        Ok(self
-            .historical
-            .into_iter()
+        Ok(hashes
             .any(|hash| hash.finalize().as_slice() == self.expected.hash)
             .then_some(NczVerification::HistoricalHeader))
     }
@@ -515,12 +520,12 @@ impl Write for StreamingNcaDigest<'_> {
             .checked_add(bytes.len() as u64)
             .filter(|end| *end <= self.expected.size)
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "NCZ preflight extent exceeded"))?;
-        self.exact.update(bytes);
         let mut body = bytes;
         if self.written < self.header.len() as u64 {
             let start = self.written as usize;
             let n = (self.header.len() - start).min(bytes.len());
             self.header[start..start + n].copy_from_slice(&bytes[..n]);
+            self.hashes[0].update(&bytes[..n]);
             body = &bytes[n..];
             if start + n == self.header.len()
                 && let (Some(keys), Some(title)) = (self.keys, self.expected.title_id.as_deref())
@@ -537,19 +542,21 @@ impl Write for StreamingNcaDigest<'_> {
                     keys,
                 )
                 .unwrap_or_default();
-                self.historical = headers
-                    .into_iter()
-                    .map(|header| {
-                        let mut hash = Sha256::new();
-                        hash.update(header);
-                        hash
-                    })
-                    .collect();
+                self.hashes.extend(headers.into_iter().map(|header| {
+                    let mut hash = Sha256::new();
+                    hash.update(header);
+                    hash
+                }));
+                // Reuse the bounded candidate pool for large bodies. Small
+                // decoder chunks stay inline; no pool per package/member.
+                self.pool = crate::formats::nca::candidate_pool_for_body(
+                    self.expected.size - self.header.len() as u64,
+                    self.hashes.len(),
+                    256 * 1024,
+                );
             }
         }
-        for hash in &mut self.historical {
-            hash.update(body);
-        }
+        crate::formats::nca::update_candidate_hashes(&mut self.hashes, body, self.pool);
         self.written = end;
         Ok(bytes.len())
     }

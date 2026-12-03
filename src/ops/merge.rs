@@ -562,15 +562,46 @@ fn direct_ncz_preflight_allowed(decoded: u64, total: u64, available: usize) -> b
             && decoded <= (available / 32) as u64)
 }
 
-/// Verify all members of a ticketless NSZ before allowing direct merge.
-/// A bounded mixed package can hash decoded NCZ members as a stream instead
-/// of creating a full intermediate NSP. A failed exact/historical digest
-/// qualification retains the full disk-backed counter recovery path.
+// Avoid a full private NSP on a constrained workspace only when the
+// restored payload alone cannot fit under the normal capacity policy.
+// Keep normal heavy inputs on the existing staged route (double decoding
+// can cost more CPU). Stream buffers are still bounded by the native codec.
+const DIRECT_NCZ_PRESSURE_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const DIRECT_NCZ_PRESSURE_MIN_MEMORY: usize = 1024 * 1024 * 1024;
+
+fn direct_ncz_pressure_allowed(
+    decoded: u64,
+    total: u64,
+    available: usize,
+    workspace_space: Option<u64>,
+) -> bool {
+    decoded > 0
+        && decoded <= DIRECT_NCZ_PRESSURE_MAX_BYTES
+        && available >= DIRECT_NCZ_PRESSURE_MIN_MEMORY
+        && workspace_space
+            .is_some_and(|space| space < crate::disk_space::required_disk_space(total))
+}
+
+#[cfg(test)]
 fn verify_direct_ticketless_nsz(
     input: &Path,
     hactool: &Path,
     prod_keys: &Path,
     cancel: &AtomicBool,
+) -> Result<bool> {
+    verify_direct_ticketless_nsz_with_space(input, hactool, prod_keys, cancel, None)
+}
+
+/// Verify all members of a ticketless NSZ before allowing direct merge.
+/// A bounded mixed package can hash decoded NCZ members as a stream instead
+/// of creating a full intermediate NSP. A failed exact/historical digest
+/// qualification retains the full disk-backed counter recovery path.
+fn verify_direct_ticketless_nsz_with_space(
+    input: &Path,
+    hactool: &Path,
+    prod_keys: &Path,
+    cancel: &AtomicBool,
+    workspace_space: Option<u64>,
 ) -> Result<bool> {
     use crate::formats::{
         name::{ends_with_ascii_case, filename_collision_key, validate_container_filename},
@@ -610,7 +641,15 @@ fn verify_direct_ticketless_nsz(
             decoded_ncz = decoded_ncz
                 .checked_add(size)
                 .context("NCZ merge preflight size overflow")?;
-            if decoded_ncz > DIRECT_NCZ_MAX_BYTES || decoded_ncz > (available / 32) as u64 {
+            let exceeds_small =
+                decoded_ncz > DIRECT_NCZ_MAX_BYTES || decoded_ncz > (available / 32) as u64;
+            // A workspace capacity query does not authorize allocation of
+            // the whole payload; it only permits bounded streaming later.
+            if exceeds_small
+                && (workspace_space.is_none()
+                    || available < DIRECT_NCZ_PRESSURE_MIN_MEMORY
+                    || decoded_ncz > DIRECT_NCZ_PRESSURE_MAX_BYTES)
+            {
                 return Ok(false);
             }
             cache.retain(i, prepared);
@@ -630,7 +669,9 @@ fn verify_direct_ticketless_nsz(
             .context("Merge preflight total overflow")?;
         planned.push(size);
     }
-    if !direct_ncz_preflight_allowed(decoded_ncz, total, available) {
+    if !direct_ncz_preflight_allowed(decoded_ncz, total, available)
+        && !direct_ncz_pressure_allowed(decoded_ncz, total, available, workspace_space)
+    {
         return Ok(false);
     }
 
@@ -797,7 +838,15 @@ fn prepare_merge_inputs(
                         }
                         if direct_nsz_keys.is_none()
                             && let Some((hactool, prod_keys)) = verification_tools
-                            && verify_direct_ticketless_nsz(input, hactool, prod_keys, cancel)?
+                            && verify_direct_ticketless_nsz_with_space(
+                                input,
+                                hactool,
+                                prod_keys,
+                                cancel,
+                                crate::disk_space::available_disk_bytes(temp_root)
+                                    .ok()
+                                    .flatten(),
+                            )?
                         {
                             return Ok((input.clone(), input.clone()));
                         }
@@ -2563,6 +2612,20 @@ mod tests {
         assert!(!verify_direct_ticketless_nsz(
             &heavy, &helper, &prod, &cancel
         )?);
+        assert!(verify_direct_ticketless_nsz_with_space(
+            &heavy,
+            &helper,
+            &prod,
+            &cancel,
+            Some(0)
+        )?);
+        assert!(!verify_direct_ticketless_nsz_with_space(
+            &heavy,
+            &helper,
+            &prod,
+            &cancel,
+            Some(u64::MAX)
+        )?);
         files.push(("auxiliary.bin".into(), padding));
         let mixed = temp.path().join("mixed.nsz");
         build_from_paths(&files, &mixed)?;
@@ -2636,6 +2699,13 @@ mod tests {
         build_from_paths(&files, &bad)?;
         assert!(!verify_direct_ticketless_nsz(
             &bad, &helper, &prod, &cancel
+        )?);
+        assert!(!verify_direct_ticketless_nsz_with_space(
+            &bad,
+            &helper,
+            &prod,
+            &cancel,
+            Some(0)
         )?);
         let err = prepare_merge_inputs(
             &[bad],
@@ -2731,6 +2801,102 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a user-authorized multi-GiB ticketless NSZ and isolated keys"]
+    fn stage11023_real_heavy_nsz_pressure_route() -> Result<()> {
+        let env_path = |name: &str| -> Result<PathBuf> {
+            Ok(PathBuf::from(
+                std::env::var_os(name).context("Missing isolated QA argument")?,
+            ))
+        };
+        let input = env_path("NSRP_STAGE4280_INPUT")?;
+        let prod = env_path("NSRP_STAGE4280_KEYS")?;
+        let root = env_path("NSRP_STAGE4280_OUTPUT")?;
+        ensure!(!root.exists(), "Refusing previous QA run");
+        fs::create_dir(&root)?;
+        let helper = root.join("missing-helper");
+        let cancel = AtomicBool::new(false);
+        let source = crate::atomic_file::open_stable_input(&input)?;
+        let stamp = crate::atomic_file::SourceStamp::capture(&source)?;
+        ensure!(stamp.length > 4 * 1024u64.pow(3));
+        let keys = KeySet::load_with_local_title_keys(&prod)?;
+        let mut reference = None;
+        let mut baseline_bytes = 0;
+        for (i, direct) in [false, true].into_iter().enumerate() {
+            let work = root.join(format!("run_{i}"));
+            fs::create_dir(&work)?;
+            let start = std::time::Instant::now();
+            let path = if direct {
+                ensure!(
+                    verify_direct_ticketless_nsz_with_space(
+                        &input,
+                        &helper,
+                        &prod,
+                        &cancel,
+                        Some(0)
+                    )?,
+                    "Real sample requires the staged recovery path"
+                );
+                assert_eq!(fs::read_dir(&work)?.count(), 0);
+                input.clone()
+            } else {
+                let path = work.join("prepared.nsp");
+                decompress_nsz_repaired(
+                    &input,
+                    &path,
+                    &helper,
+                    &prod,
+                    &cancel,
+                    &mut |_| {},
+                    &mut |_| {},
+                )?;
+                baseline_bytes = fs::metadata(&path)?.len();
+                path
+            };
+            let prepare_ms = start.elapsed().as_millis();
+            let (entries, cnmts, _) =
+                discover_game_metadata(&path, &work.join("metadata"), &helper, &prod, &cancel)?;
+            let candidates = cnmts
+                .iter()
+                .cloned()
+                .map(|cnmt| Candidate { source: 0, cnmt })
+                .collect::<Vec<_>>();
+            let members = plan_direct_merge_members(
+                &candidates,
+                &[SourceInfo {
+                    original: input.clone(),
+                    path,
+                    entries,
+                    cnmts,
+                }],
+                &cancel,
+            )?;
+            let output = work.join("merged.nsp");
+            write_direct_merged_nsp(&output, &members, &keys, &cancel, &mut |_| {})?;
+            let total_ms = start.elapsed().as_millis();
+            let mut hash = Sha256::new();
+            std::io::copy(&mut File::open(&output)?, &mut hash)?;
+            let digest: [u8; 32] = hash.finalize().into();
+            let size = fs::metadata(&output)?.len();
+            let result = (digest, size, members.len());
+            if let Some(expected) = reference {
+                assert_eq!(result, expected);
+            } else {
+                reference = Some(result);
+            }
+            println!(
+                "STAGE11023_HEAVY direct={direct} encoded_bytes={} prepared_bytes={} merged_bytes={size} members={} prepare_ms={prepare_ms} total_ms={total_ms} exact=true",
+                stamp.length,
+                if direct { 0 } else { baseline_bytes },
+                members.len()
+            );
+            // Keep peak QA disk use bounded even though both hashes are retained.
+            fs::remove_dir_all(&work)?;
+        }
+        crate::atomic_file::check_stable_input(&input, &source, &stamp)?;
         Ok(())
     }
 
@@ -2836,6 +3002,46 @@ mod tests {
                 allowed
             );
         }
+    }
+
+    #[test]
+    fn stage11022_workspace_pressure_gate_is_bounded_and_requires_known_capacity() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let memory = GIB as usize;
+        let total = 5 * GIB;
+        let required = crate::disk_space::required_disk_space(total);
+        assert!(direct_ncz_pressure_allowed(
+            4 * GIB,
+            total,
+            memory,
+            Some(required - 1)
+        ));
+        assert!(!direct_ncz_pressure_allowed(
+            4 * GIB,
+            total,
+            memory,
+            Some(required)
+        ));
+        assert!(!direct_ncz_pressure_allowed(4 * GIB, total, memory, None));
+        assert!(!direct_ncz_pressure_allowed(
+            4 * GIB,
+            total,
+            memory - 1,
+            Some(0)
+        ));
+        assert!(direct_ncz_pressure_allowed(
+            8 * GIB,
+            8 * GIB,
+            memory,
+            Some(0)
+        ));
+        assert!(!direct_ncz_pressure_allowed(
+            8 * GIB + 1,
+            9 * GIB,
+            memory,
+            Some(0)
+        ));
+        assert!(!direct_ncz_pressure_allowed(0, total, memory, Some(0)));
     }
 
     #[test]

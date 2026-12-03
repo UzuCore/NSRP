@@ -8,14 +8,18 @@
 use anyhow::{Result, ensure};
 use std::path::Path;
 
-pub(crate) fn ensure_disk_space(directory: &Path, requested: u64) -> Result<()> {
+/// Filesystem headroom policy shared by output creation and merge planning.
+pub(crate) fn required_disk_space(requested: u64) -> u64 {
     if requested == 0 {
-        return Ok(());
+        return 0;
     }
+    requested.saturating_add((requested / 20).max(32 * 1024 * 1024))
+}
+
+/// Caller/quota-aware capacity, when supported. This is not a reservation.
+pub(crate) fn available_disk_bytes(directory: &Path) -> Result<Option<u64>> {
     #[cfg(windows)]
     {
-        // A filename without a directory component resolves relative to
-        // the current directory; GetDiskFreeSpaceExW does not accept "".
         let directory = if directory.as_os_str().is_empty() {
             Path::new(".")
         } else {
@@ -23,13 +27,13 @@ pub(crate) fn ensure_disk_space(directory: &Path, requested: u64) -> Result<()> 
         };
         use std::os::windows::ffi::OsStrExt;
         use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::PCWSTR};
-
         let wide = directory
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect::<Vec<_>>();
         let mut caller_available = 0u64;
+        // SAFETY: NUL-terminated wide path and live output pointer.
         unsafe {
             GetDiskFreeSpaceExW(
                 PCWSTR(wide.as_ptr()),
@@ -38,9 +42,21 @@ pub(crate) fn ensure_disk_space(directory: &Path, requested: u64) -> Result<()> 
                 None,
             )?;
         }
-        // The 32 MiB floor covers filesystem metadata and other in-flight
-        // operations, while the 5% term scales for large (>4 GiB) archives.
-        let required = requested.saturating_add((requested / 20).max(32 * 1024 * 1024));
+        Ok(Some(caller_available))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = directory;
+        Ok(None)
+    }
+}
+
+pub(crate) fn ensure_disk_space(directory: &Path, requested: u64) -> Result<()> {
+    if requested == 0 {
+        return Ok(());
+    }
+    if let Some(caller_available) = available_disk_bytes(directory)? {
+        let required = required_disk_space(requested);
         ensure!(
             caller_available >= required,
             "출력 디스크 공간 부족: 필요 {} MiB, 사용 가능 {} MiB",
@@ -48,8 +64,6 @@ pub(crate) fn ensure_disk_space(directory: &Path, requested: u64) -> Result<()> 
             caller_available / (1024 * 1024)
         );
     }
-    #[cfg(not(windows))]
-    let _ = directory;
     Ok(())
 }
 
