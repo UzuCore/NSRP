@@ -343,14 +343,11 @@ pub(crate) fn collect_plain_indirect<R: Read + Seek>(
     );
     let count = LittleEndian::read_u32(&fs[0x118..0x11c]) as usize;
     let buckets = count.div_ceil((NODE_SIZE - NODE_HEADER_SIZE) / RELOC_ENTRY_SIZE);
-    let mut tree = vec![0; usize::try_from(size)?];
-    let at = nca_base
-        .checked_add(section_offset)
-        .and_then(|v| v.checked_add(offset))
+    let relative = section_offset
+        .checked_add(offset)
         .context("Plain indirect offset overflow")?;
-    reader.seek(SeekFrom::Start(at))?;
-    reader.read_exact(&mut tree)?;
-    let relocation = parse_relocation_tree(&tree, count, buckets, NODE_SIZE, offset)?;
+    let mut nodes = BucketNodes::new(reader, nca_base, relative, size, None)?;
+    let relocation = parse_relocation_nodes(count, buckets, offset, |node| nodes.next(node))?;
     // A validated inert clear mapping cannot invoke AES. The relocation
     // reader can share its existing bounded virtual I/O path.
     let crypto = BktrSectionInfo {
@@ -365,6 +362,61 @@ pub(crate) fn collect_plain_indirect<R: Read + Seek>(
         }],
     };
     Ok((relocation, crypto))
+}
+
+/// Bounded sequential reader shared by clear and encrypted BucketTree
+/// metadata. Decryption uses the NCA-relative position, not the enclosing
+/// container offset. A complete tree needs only a root and one leaf buffer.
+struct BucketNodes<'a, R> {
+    reader: &'a mut R,
+    relative: u64,
+    end: u64,
+    cipher: Option<(&'a [u8; 16], [u8; 16])>,
+}
+
+impl<'a, R: Read + Seek> BucketNodes<'a, R> {
+    fn new(
+        reader: &'a mut R,
+        nca_base: u64,
+        relative: u64,
+        bytes: u64,
+        cipher: Option<(&'a [u8; 16], [u8; 16])>,
+    ) -> Result<Self> {
+        ensure!(
+            bytes > 0 && bytes.is_multiple_of(NODE_SIZE as u64),
+            "Invalid BKTR node extent"
+        );
+        let end = relative
+            .checked_add(bytes)
+            .context("BKTR node extent overflow")?;
+        nca_base
+            .checked_add(end)
+            .context("BKTR source extent overflow")?;
+        let absolute = nca_base
+            .checked_add(relative)
+            .context("BKTR source offset overflow")?;
+        reader.seek(SeekFrom::Start(absolute))?;
+        Ok(Self {
+            reader,
+            relative,
+            end,
+            cipher,
+        })
+    }
+
+    fn next(&mut self, node: &mut [u8; NODE_SIZE]) -> Result<()> {
+        let next = self
+            .relative
+            .checked_add(NODE_SIZE as u64)
+            .context("BKTR node offset overflow")?;
+        ensure!(next <= self.end, "BKTR node exceeds validated extent");
+        self.reader.read_exact(node)?;
+        if let Some((key, counter)) = self.cipher {
+            nca_ctr_xcrypt_range(node, key, &counter, self.relative)?;
+        }
+        self.relative = next;
+        Ok(())
+    }
 }
 
 /// Decode the on-disk BKTR indirect (relocation) table. The table itself is
@@ -424,13 +476,12 @@ fn collect_relocations_from_reader_inner<R: Read + Seek>(
     let total_count = total_count as usize;
     let per_node = (NODE_SIZE - NODE_HEADER_SIZE) / RELOC_ENTRY_SIZE;
     let bucket_count = total_count.div_ceil(per_node);
-    let root_nodes = 1 + usize::from(bucket_count > (NODE_SIZE - NODE_HEADER_SIZE) / 8);
     // For huge tables (>two tree levels), fall back rather than relying on a
     // partial interpretation of the bucket-tree indexing geometry.
     if bucket_count > (NODE_SIZE - NODE_HEADER_SIZE) / 8 {
         bail!("BKTR relocation table requires unsupported multi-level index");
     }
-    let node_bytes = root_nodes * NODE_SIZE;
+    let node_bytes = NODE_SIZE;
     let leaf_bytes = bucket_count
         .checked_mul(NODE_SIZE)
         .context("BKTR relocation leaf length overflow")?;
@@ -441,32 +492,34 @@ fn collect_relocations_from_reader_inner<R: Read + Seek>(
         bail!("BKTR relocation table is truncated or too large");
     }
 
-    let mut tree = vec![0u8; full_size];
-    let absolute = nca_base
-        .checked_add(section_offset)
-        .and_then(|x| x.checked_add(tree_offset))
+    let relative = section_offset
+        .checked_add(tree_offset)
         .context("BKTR relocation physical offset overflow")?;
-    reader.seek(SeekFrom::Start(absolute))?;
-    reader.read_exact(&mut tree)?;
-    let ctr = normal_section_counter(fs_header);
-    if let Some(key) = section_key {
-        nca_ctr_xcrypt_range(&mut tree, key, &ctr, section_offset + tree_offset)?;
-    }
-
-    parse_relocation_tree(&tree, total_count, bucket_count, node_bytes, tree_offset)
+    let cipher = section_key.map(|key| (key, normal_section_counter(fs_header)));
+    let mut nodes = BucketNodes::new(reader, nca_base, relative, full_size as u64, cipher)?;
+    parse_relocation_nodes(total_count, bucket_count, tree_offset, |node| {
+        nodes.next(node)
+    })
 }
 
-fn parse_relocation_tree(
-    tree: &[u8],
+fn parse_relocation_nodes(
     total_count: usize,
     bucket_count: usize,
-    node_bytes: usize,
     tree_offset: u64,
+    mut read_node: impl FnMut(&mut [u8; NODE_SIZE]) -> Result<()>,
 ) -> Result<BktrRelocationTable> {
     let per_node = (NODE_SIZE - NODE_HEADER_SIZE) / RELOC_ENTRY_SIZE;
-    let actual_buckets = LittleEndian::read_u32(&tree[4..8]) as usize;
-    let virtual_size = LittleEndian::read_u64(&tree[8..16]);
-    if LittleEndian::read_u32(&tree[0..4]) != 0
+    ensure!(
+        (1..=1_000_000).contains(&total_count)
+            && bucket_count == total_count.div_ceil(per_node)
+            && bucket_count <= (NODE_SIZE - NODE_HEADER_SIZE) / 8,
+        "Invalid BKTR relocation geometry"
+    );
+    let mut root = [0u8; NODE_SIZE];
+    read_node(&mut root)?;
+    let actual_buckets = LittleEndian::read_u32(&root[4..8]) as usize;
+    let virtual_size = LittleEndian::read_u64(&root[8..16]);
+    if LittleEndian::read_u32(&root[0..4]) != 0
         || actual_buckets != bucket_count
         || virtual_size == 0
     {
@@ -474,11 +527,14 @@ fn parse_relocation_tree(
             "BKTR relocation root invalid: buckets={actual_buckets}/{bucket_count}, virtual_size={virtual_size}"
         );
     }
-    let mut entries = Vec::with_capacity(total_count);
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(total_count)
+        .context("BKTR relocation allocation failed")?;
+    let mut leaf = [0u8; NODE_SIZE];
     let mut previous_end = 0u64;
     for bucket in 0..bucket_count {
-        let start = node_bytes + bucket * NODE_SIZE;
-        let leaf = &tree[start..start + NODE_SIZE];
+        read_node(&mut leaf)?;
         let leaf_index = LittleEndian::read_i32(&leaf[0..4]);
         let count = LittleEndian::read_i32(&leaf[4..8]);
         let bucket_end = LittleEndian::read_i64(&leaf[8..16]);
@@ -525,7 +581,7 @@ fn parse_relocation_tree(
     if tree_offset == 0 && entries.iter().any(|entry| entry.from_patch) {
         bail!("BKTR zero-offset relocation references absent patch data");
     }
-    validate_declared_root_offsets(&tree[..NODE_SIZE], bucket_count, |i| {
+    validate_declared_root_offsets(&root, bucket_count, |i| {
         entries[i * per_node].virtual_offset
     })?;
     Ok(BktrRelocationTable {
@@ -664,15 +720,8 @@ fn collect_from_reader_inner<R: Read + Seek>(
         bail!("BKTR section이 NCA 범위를 벗어납니다");
     }
 
-    let entry_rel = enc_tree_offset
-        .checked_add(node_storage_size as u64)
-        .context("BKTR entry storage offset 오버플로")?;
-    let entry_abs_in_nca = section_offset
-        .checked_add(entry_rel)
-        .context("BKTR entry absolute offset 오버플로")?;
-    // Read and validate the root as well as the leaves. A zero-filled
-    // root is the historical leaf-only compatibility layout; a declared
-    // root must agree with every validated leaf.
+    // Read the root and leaves sequentially without an entire encrypted
+    // entry-storage allocation. Preserve the rootless legacy representation.
     ensure!(
         node_storage_size == NODE_SIZE,
         "BKTR crypto multi-level root unsupported"
@@ -680,31 +729,10 @@ fn collect_from_reader_inner<R: Read + Seek>(
     let root_abs = section_offset
         .checked_add(enc_tree_offset)
         .context("BKTR root offset overflow")?;
-    let mut root = vec![0u8; NODE_SIZE];
-    reader.seek(SeekFrom::Start(
-        nca_base
-            .checked_add(root_abs)
-            .context("BKTR root source offset overflow")?,
-    ))?;
-    reader.read_exact(&mut root)?;
-    if let Some(key) = section_key {
-        nca_ctr_xcrypt_range(&mut root, key, &normal_section_counter(fs_header), root_abs)?;
-    }
-    let mut entry_storage = vec![0u8; entry_storage_size];
-    reader.seek(SeekFrom::Start(
-        nca_base
-            .checked_add(entry_abs_in_nca)
-            .context("BKTR source offset 오버플로")?,
-    ))?;
-    reader.read_exact(&mut entry_storage)?;
-
-    let mut normal_counter = [0u8; 16];
-    for i in 0..8 {
-        normal_counter[i] = fs_header[FS_COUNTER_OFFSET + 7 - i];
-    }
-    if let Some(key) = section_key {
-        nca_ctr_xcrypt_range(&mut entry_storage, key, &normal_counter, entry_abs_in_nca)?;
-    }
+    let cipher = section_key.map(|key| (key, normal_section_counter(fs_header)));
+    let mut nodes = BucketNodes::new(reader, nca_base, root_abs, expected_size as u64, cipher)?;
+    let mut root = [0u8; NODE_SIZE];
+    nodes.next(&mut root)?;
 
     // BucketTree stores its entries in physical, ascending order. Sorting
     // untrusted records can hide swapped or damaged encryption leaves and
@@ -724,7 +752,7 @@ fn collect_from_reader_inner<R: Read + Seek>(
     } else {
         bktr_offset
     };
-    let mut entries = parse_entry_storage(&entry_storage, entry_count, crypto_end)?;
+    let mut entries = parse_entry_nodes(entry_count, crypto_end, |node| nodes.next(node))?;
     ensure!(
         entries.first().map(|entry| entry.offset) == Some(0),
         "BKTR first entry is not zero"
@@ -863,29 +891,29 @@ pub(crate) fn validate_declared_root_offsets(
     Ok(())
 }
 
-fn parse_entry_storage(
-    data: &[u8],
+fn parse_entry_nodes(
     total_entry_count: usize,
     physical_end: u64,
+    mut read_node: impl FnMut(&mut [u8; NODE_SIZE]) -> Result<()>,
 ) -> Result<Vec<AesCtrExEntry>> {
+    ensure!(
+        (1..=1_000_000).contains(&total_entry_count),
+        "Invalid BKTR crypto count"
+    );
     let set_count = entry_set_count(total_entry_count)?;
     let max_per_node = entry_count_per_node();
-    let mut entries = Vec::with_capacity(total_entry_count);
-    // Legacy fixtures and some older indexes omit all leaf end fields.
-    // Once any boundary is declared, however, every leaf must agree
-    // with adjacent spans and with the physical patch-data limit.
-    let declared = (0..set_count).any(|i| {
-        data.get(i * NODE_SIZE + 8..i * NODE_SIZE + 16)
-            .is_some_and(|raw| raw.iter().any(|&b| b != 0))
-    });
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(total_entry_count)
+        .context("BKTR crypto allocation failed")?;
+    // A legacy tree omits ALL leaf ends. A declared tree supplies every
+    // positive end; mixed representations fail just as in the full scan.
+    let mut declared = false;
     let mut previous_end = 0u64;
+    let mut node = [0u8; NODE_SIZE];
     for set_index in 0..set_count {
-        let set_offset = set_index
-            .checked_mul(NODE_SIZE)
-            .context("BKTR entry set offset 오버플로")?;
-        let header = data
-            .get(set_offset..set_offset + NODE_HEADER_SIZE)
-            .context("BKTR entry set header가 잘렸습니다")?;
+        read_node(&mut node)?;
+        let header = &node[..NODE_HEADER_SIZE];
         let node_index = LittleEndian::read_i32(&header[0..4]);
         let node_count = LittleEndian::read_i32(&header[4..8]);
         if node_index != set_index as i32 {
@@ -898,18 +926,22 @@ fn parse_entry_storage(
             bail!("BKTR entry set count 범위 오류: {node_count}");
         }
         let leaf_end = LittleEndian::read_u64(&header[8..16]);
+        if set_index == 0 {
+            declared = leaf_end != 0;
+        }
+        ensure!(
+            declared == (leaf_end != 0),
+            "Mixed BKTR crypto leaf boundaries"
+        );
         if declared {
             ensure!(
                 leaf_end > previous_end && leaf_end <= physical_end,
                 "BKTR crypto leaf end {leaf_end} exceeds physical bounds {physical_end}"
             );
         }
-        let entry_base = set_offset + NODE_HEADER_SIZE;
         for local_index in 0..node_count as usize {
-            let offset = entry_base + local_index * ENTRY_SIZE;
-            let raw = data
-                .get(offset..offset + ENTRY_SIZE)
-                .context("BKTR entry가 잘렸습니다")?;
+            let offset = NODE_HEADER_SIZE + local_index * ENTRY_SIZE;
+            let raw = &node[offset..offset + ENTRY_SIZE];
             let virtual_offset = LittleEndian::read_i64(&raw[0..8]);
             if virtual_offset < 0 {
                 bail!("BKTR entry offset이 음수입니다");
@@ -1005,6 +1037,360 @@ mod tests {
             fs[at..at + 8].copy_from_slice(&value.to_le_bytes());
         }
         fs
+    }
+
+    #[test]
+    fn stage11043_streamed_bktr_tables_match_independent_ctr_reference() -> Result<()> {
+        // Packed multi-leaf fixtures and encrypted SHA-256 references were
+        // generated independently with Python struct and PyCryptodome.
+        // All keys and bytes here are synthetic; no helper is needed.
+        use std::io::Cursor;
+        struct BoundedReader<'a> {
+            inner: Cursor<&'a [u8]>,
+            bytes: usize,
+            max_request: usize,
+        }
+        impl Read for BoundedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.max_request = self.max_request.max(buf.len());
+                assert!(buf.len() <= NODE_SIZE);
+                // Deliberately return short reads inside every node.
+                let take = buf.len().min(333);
+                let n = self.inner.read(&mut buf[..take])?;
+                self.bytes += n;
+                Ok(n)
+            }
+        }
+        impl Seek for BoundedReader<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        let count = 2480usize;
+        let rel_per = (NODE_SIZE - NODE_HEADER_SIZE) / RELOC_ENTRY_SIZE;
+        let enc_per = entry_count_per_node();
+        let rel_leaves = count.div_ceil(rel_per);
+        let enc_leaves = count.div_ceil(enc_per);
+        let nca_base = 0x600u64;
+        let section_offset = 0x2000u64;
+        let rel_at = 0x10000u64;
+        let rel_size = (rel_leaves + 1) * NODE_SIZE;
+        let enc_at = rel_at + rel_size as u64 + 0x200;
+        let enc_size = (enc_leaves + 1) * NODE_SIZE;
+        let section_size = enc_at + enc_size as u64;
+        let nca_size = section_offset + section_size;
+        let virtual_size = count as u64 * 16;
+        let mut fs = tree_header(
+            rel_at as i64,
+            rel_size as i64,
+            enc_at as i64,
+            enc_size as i64,
+        );
+        for at in [PATCH_RELOC_HEADER, PATCH_ENC_HEADER] {
+            fs[at..at + 4].copy_from_slice(b"BKTR");
+            fs[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes());
+            fs[at + 8..at + 12].copy_from_slice(&(count as u32).to_le_bytes());
+        }
+        fs[FS_COUNTER_OFFSET..FS_COUNTER_OFFSET + 8]
+            .copy_from_slice(&[0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+        let key = std::array::from_fn(|i| i as u8);
+        let put32 =
+            |b: &mut [u8], at: usize, n: u32| b[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        let put64 =
+            |b: &mut [u8], at: usize, n: u64| b[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        let make_tree = |reloc: bool| {
+            let (per, leaves, stride, limit) = if reloc {
+                (rel_per, rel_leaves, RELOC_ENTRY_SIZE, virtual_size)
+            } else {
+                (enc_per, enc_leaves, ENTRY_SIZE, rel_at)
+            };
+            let mut t = vec![0; (leaves + 1) * NODE_SIZE];
+            put32(&mut t, 4, leaves as u32);
+            put64(&mut t, 8, limit);
+            for i in 0..leaves {
+                let first = i * per;
+                let n = (count - first).min(per);
+                let at = (i + 1) * NODE_SIZE;
+                put64(&mut t, 16 + i * 8, first as u64 * 16);
+                put32(&mut t, at, i as u32);
+                put32(&mut t, at + 4, n as u32);
+                put64(
+                    &mut t,
+                    at + 8,
+                    if i + 1 == leaves {
+                        limit
+                    } else {
+                        (first + n) as u64 * 16
+                    },
+                );
+                for j in 0..n {
+                    let k = first + j;
+                    let p = at + NODE_HEADER_SIZE + j * stride;
+                    put64(&mut t, p, k as u64 * 16);
+                    if reloc {
+                        put64(&mut t, p + 8, (k / 2) as u64 * 32);
+                        put32(&mut t, p + 16, (k % 2) as u32);
+                    } else {
+                        t[p + 8] = (k % 2) as u8;
+                        put32(&mut t, p + 12, ((k * 7 + 3) % 65536) as u32);
+                    }
+                }
+            }
+            t
+        };
+        let rel = make_tree(true);
+        let enc = make_tree(false);
+        let build = |rel: &[u8], enc: &[u8]| -> Result<Vec<u8>> {
+            let mut data = vec![0xa5; (nca_base + nca_size + 128) as usize];
+            for (at, t) in [(rel_at, rel), (enc_at, enc)] {
+                let base = (nca_base + section_offset + at) as usize;
+                data[base..base + t.len()].copy_from_slice(t);
+                nca_ctr_xcrypt_range(
+                    &mut data[base..base + t.len()],
+                    &key,
+                    &normal_section_counter(&fs),
+                    section_offset + at,
+                )?;
+            }
+            Ok(data)
+        };
+        let data = build(&rel, &enc)?;
+        let a = (nca_base + section_offset + rel_at) as usize;
+        let b = (nca_base + section_offset + enc_at) as usize;
+        assert_eq!(
+            hex::encode(Sha256::digest(&data[a..a + rel_size])),
+            "137c7dff09bb537fdf38a853d367260ae8c9c81fc2ebfb93114b93b2eb8ff3a6"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(&data[b..b + enc_size])),
+            "b49b26eba752bebdd51f7a00e183e011ffc4a7826d69ec7987f934dcc547b3da"
+        );
+        let mut r = BoundedReader {
+            inner: Cursor::new(data.as_slice()),
+            bytes: 0,
+            max_request: 0,
+        };
+        let relocation = collect_relocations_from_reader(
+            &mut r,
+            nca_base,
+            nca_size,
+            section_offset,
+            section_size,
+            &fs,
+            &key,
+        )?;
+        assert_eq!(r.bytes, rel_size);
+        assert_eq!(r.inner.position(), (a + rel_size) as u64);
+        assert_eq!(relocation.virtual_size, virtual_size);
+        assert_eq!(relocation.entries.len(), count);
+        let crypto = collect_from_reader(
+            &mut r,
+            nca_base,
+            nca_size,
+            section_offset,
+            section_size,
+            &fs,
+            &key,
+        )?;
+        assert_eq!(r.bytes, rel_size + enc_size);
+        assert_eq!(r.max_request, NODE_SIZE);
+        assert_eq!(r.inner.position(), (b + enc_size) as u64);
+        assert_eq!(crypto.entries.len(), count);
+        for i in 0..count {
+            assert_eq!(
+                relocation.entries[i],
+                BktrRelocationEntry {
+                    virtual_offset: i as u64 * 16,
+                    source_offset: (i / 2) as u64 * 32,
+                    from_patch: i % 2 == 1
+                }
+            );
+            assert_eq!(
+                crypto.entries[i],
+                AesCtrExEntry {
+                    offset: i as u64 * 16,
+                    encrypted: i % 2 == 0,
+                    generation: ((i * 7 + 3) % 65536) as u32
+                }
+            );
+        }
+        let parse_crypto = |tree: &[u8]| -> Result<BktrSectionInfo> {
+            let data = build(&rel, tree)?;
+            collect_from_reader(
+                &mut Cursor::new(data),
+                nca_base,
+                nca_size,
+                section_offset,
+                section_size,
+                &fs,
+                &key,
+            )
+        };
+        // Both all-zero legacy leaf ends and declared ends work, but a
+        // mixture must fail regardless of which leaf first declares one.
+        let mut legacy = enc.clone();
+        legacy[..NODE_SIZE].fill(0);
+        for i in 0..enc_leaves {
+            put64(&mut legacy, (i + 1) * NODE_SIZE + 8, 0);
+        }
+        assert_eq!(parse_crypto(&legacy)?.entries, crypto.entries);
+        for at in [NODE_SIZE + 8, 2 * NODE_SIZE + 8] {
+            let mut damaged = enc.clone();
+            put64(&mut damaged, at, 0);
+            assert!(parse_crypto(&damaged).is_err());
+        }
+        let mut bad = enc.clone();
+        bad[24] ^= 1;
+        assert!(parse_crypto(&bad).is_err());
+        let mut bad = rel.clone();
+        bad[24] ^= 1;
+        let malformed = build(&bad, &enc)?;
+        assert!(
+            collect_relocations_from_reader(
+                &mut Cursor::new(malformed),
+                nca_base,
+                nca_size,
+                section_offset,
+                section_size,
+                &fs,
+                &key
+            )
+            .is_err()
+        );
+        assert!(
+            collect_from_reader(
+                &mut Cursor::new(&data[..b + enc_size - 1]),
+                nca_base,
+                nca_size,
+                section_offset,
+                section_size,
+                &fs,
+                &key
+            )
+            .is_err()
+        );
+        assert!(
+            collect_relocations_from_reader(
+                &mut Cursor::new(&data[..a + rel_size - 1]),
+                nca_base,
+                nca_size,
+                section_offset,
+                section_size,
+                &fs,
+                &key
+            )
+            .is_err()
+        );
+        assert!(
+            collect_from_reader(
+                &mut Cursor::new(&data),
+                u64::MAX - 1,
+                nca_size,
+                section_offset,
+                section_size,
+                &fs,
+                &key
+            )
+            .is_err()
+        );
+        // The shared plain-indirect reader uses the same streamed geometry.
+        let mut plain = fs.clone();
+        plain[2..6].copy_from_slice(&[0, 3, 1, 0]);
+        plain[8..12].copy_from_slice(b"IVFC");
+        plain[0x10..0x14].copy_from_slice(&32u32.to_le_bytes());
+        plain[0xc8..0xe8].fill(1);
+        plain[0x120..].fill(0);
+        let plain_size = rel_at + rel_size as u64;
+        let mut clear = vec![0u8; a + rel_size];
+        clear[a..].copy_from_slice(&rel);
+        let (plain_map, inert) = collect_plain_indirect(
+            &mut Cursor::new(clear),
+            nca_base,
+            section_offset + plain_size,
+            section_offset,
+            plain_size,
+            &plain,
+        )?;
+        assert_eq!(plain_map.entries, relocation.entries);
+        assert_eq!(plain_map.virtual_size, virtual_size);
+        assert!(!inert.entries[0].encrypted);
+        println!(
+            "STAGE11043_BKTR_REFERENCE reloc_records={count} crypto_records={count} raw_tree_bytes={} max_read_request={} exact=true",
+            rel_size + enc_size,
+            r.max_request
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stage11044_bktr_million_record_nodes_keep_bounded_scratch() -> Result<()> {
+        let count = 1_000_000usize;
+        let virtual_size = count as u64 * 16;
+        let per = (NODE_SIZE - NODE_HEADER_SIZE) / RELOC_ENTRY_SIZE;
+        let leaves = count.div_ceil(per);
+        let put32 =
+            |b: &mut [u8], at: usize, n: u32| b[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        let put64 =
+            |b: &mut [u8], at: usize, n: u64| b[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        let mut reads = 0;
+        let table = parse_relocation_nodes(count, leaves, virtual_size, |node| {
+            node.fill(0);
+            if reads == 0 {
+                put32(node, 4, leaves as u32);
+                put64(node, 8, virtual_size);
+                for i in 0..leaves {
+                    put64(node, 16 + i * 8, i as u64 * per as u64 * 16);
+                }
+            } else {
+                let i = reads - 1;
+                let first = i * per;
+                let n = (count - first).min(per);
+                put32(node, 0, i as u32);
+                put32(node, 4, n as u32);
+                put64(node, 8, (first + n) as u64 * 16);
+                for j in 0..n {
+                    let at = NODE_HEADER_SIZE + j * RELOC_ENTRY_SIZE;
+                    let offset = (first + j) as u64 * 16;
+                    put64(node, at, offset);
+                    put64(node, at + 8, offset);
+                }
+            }
+            reads += 1;
+            Ok(())
+        })?;
+        assert_eq!(reads, leaves + 1);
+        assert_eq!(table.entries.len(), count);
+        assert_eq!(table.entries[count - 1].virtual_offset, virtual_size - 16);
+        drop(table);
+        let per = entry_count_per_node();
+        let sets = count.div_ceil(per);
+        let mut reads = 0;
+        let entries = parse_entry_nodes(count, virtual_size, |node| {
+            node.fill(0);
+            let first = reads * per;
+            let n = (count - first).min(per);
+            put32(node, 0, reads as u32);
+            put32(node, 4, n as u32);
+            put64(node, 8, (first + n) as u64 * 16);
+            for j in 0..n {
+                let at = NODE_HEADER_SIZE + j * ENTRY_SIZE;
+                put64(node, at, (first + j) as u64 * 16);
+                put32(node, at + 12, 7);
+            }
+            reads += 1;
+            Ok(())
+        })?;
+        assert_eq!(reads, sets);
+        assert_eq!(entries.len(), count);
+        assert_eq!(entries[count - 1].offset, virtual_size - 16);
+        assert!(entries.iter().all(|e| e.encrypted && e.generation == 7));
+        println!(
+            "STAGE11044_BKTR_NODES records_per_table={count} old_relocation_bytes={} old_crypto_bytes={} node_scratch_bytes={} exact=true",
+            (leaves + 1) * NODE_SIZE,
+            (sets + 1) * NODE_SIZE,
+            2 * NODE_SIZE
+        );
+        Ok(())
     }
 
     #[test]
