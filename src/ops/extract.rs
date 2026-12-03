@@ -1,6 +1,5 @@
 use crate::{
     atomic_file::write_atomic,
-    formats::ncz_stream::restore_prepared_ncz_region,
     keys::{KeySet, parse_key_file, sanitize_title_keys_file},
     ops::{
         cnmt::{
@@ -13,7 +12,7 @@ use crate::{
         native_fs,
         ncz_integrity::{
             ExpectedNca, NczVerification, expected_ncas, materialize_entry_verified,
-            prepare_verified_ncz_region, verify_decoded_ncz,
+            prepare_verified_ncz_region, restore_verified_ncz_to_stage,
         },
     },
 };
@@ -781,12 +780,14 @@ pub fn extract(
             } else {
                 decoded_size.clamp(1, 2 * 1024 * 1024) as usize
             };
-            let decoded = {
+            let (decoded, verification) = {
                 let mut out = BufWriter::with_capacity(capacity, staged.as_file_mut());
-                let decoded = restore_prepared_ncz_region(
+                let decoded = restore_verified_ncz_to_stage(
                     &mut input_file,
                     prepared,
                     &mut out,
+                    record,
+                    repair_keys.as_ref(),
                     cancel,
                     &mut member_progress,
                 )?;
@@ -797,18 +798,7 @@ pub fn extract(
                 decoded == decoded_size && staged.as_file().metadata()?.len() == decoded_size,
                 "Extracted NCZ length differs from preflight"
             );
-            if let Some(record) = record {
-                let result = verify_decoded_ncz(
-                    &mut input_file,
-                    entry.offset,
-                    entry.size,
-                    staged.as_file_mut(),
-                    0,
-                    decoded,
-                    record,
-                    repair_keys.as_ref(),
-                    cancel,
-                )?;
+            if let (Some(record), Some(result)) = (record, verification) {
                 if result != NczVerification::Exact {
                     log(format!(
                         "Verified historical NCZ: {output_name} ({result:?})"
@@ -818,7 +808,7 @@ pub fn extract(
                     && let (Some(title_id), Some(keys)) =
                         (record.title_id.as_deref(), repair_keys.as_ref())
                     && !keys.title.is_empty()
-                    && crate::formats::nca::restore_legacy_rights_header_region_cancelable(
+                    && crate::formats::nca::restore_legacy_rights_header_region_with_verified_digest(
                         staged.path(),
                         0,
                         decoded,
@@ -826,6 +816,7 @@ pub fn extract(
                         &record.hash,
                         keys,
                         cancel,
+                        result == NczVerification::Exact,
                     )?
                 {
                     log(format!(

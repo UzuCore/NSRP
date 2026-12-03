@@ -375,50 +375,30 @@ pub(crate) fn materialize_entry_verified(
         .prefix("nsrp_materialize_")
         .tempfile_in(parent)?;
     let result = if let Some(prepared) = prepared {
-        let written = if prepared.prefer_direct_materialization() {
-            // The private file still receives a full read-back digest,
-            // length check, sync and stable-source check before persist.
-            let written = crate::formats::ncz_stream::restore_prepared_ncz_region(
-                &mut reader,
-                prepared,
-                stage.as_file_mut(),
-                cancel,
-                |_, _| {},
-            )?;
-            stage.as_file_mut().flush()?;
-            written
+        // A zero-capacity BufWriter retains the direct-write policy for
+        // large block NCZs while sharing the same authenticated writer.
+        let capacity = if prepared.prefer_direct_materialization() {
+            0
         } else {
-            let mut out =
-                BufWriter::with_capacity(materialization_buffer_size(size), stage.as_file_mut());
-            let written = crate::formats::ncz_stream::restore_prepared_ncz_region(
-                &mut reader,
-                prepared,
-                &mut out,
-                cancel,
-                |_, _| {},
-            )?;
-            out.flush()?;
-            written
+            materialization_buffer_size(size)
         };
+        let mut out = BufWriter::with_capacity(capacity, stage.as_file_mut());
+        let (written, verification) = restore_verified_ncz_to_stage(
+            &mut reader,
+            prepared,
+            &mut out,
+            expected,
+            keys,
+            cancel,
+            |_, _| {},
+        )?;
+        out.flush()?;
+        drop(out);
         ensure!(
             written == size && stage.as_file().metadata()?.len() == size,
             "NCZ materialized length mismatch"
         );
-        expected
-            .map(|record| {
-                verify_decoded_ncz(
-                    &mut reader,
-                    entry.offset,
-                    entry.size,
-                    stage.as_file_mut(),
-                    0,
-                    size,
-                    record,
-                    keys,
-                    cancel,
-                )
-            })
-            .transpose()?
+        verification
     } else {
         // Raw members are verified against available CNMT digests too.
         // Preserve historical header compatibility through the existing
@@ -564,6 +544,102 @@ impl Write for StreamingNcaDigest<'_> {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Hash precisely the bytes accepted by the private output writer. A
+/// short write contributes only its accepted prefix; an I/O or digest
+/// failure aborts the whole transaction. No whole-body buffer is retained.
+struct VerifiedNczWriter<'a, 'b, W> {
+    out: &'a mut W,
+    digest: StreamingNcaDigest<'b>,
+}
+
+impl<W: Write> Write for VerifiedNczWriter<'_, '_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.out.write(bytes)?;
+        if written > bytes.len() {
+            return Err(std::io::Error::other("Invalid NCZ output write length"));
+        }
+        self.digest.write_all(&bytes[..written])?;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// Reconstruct and authenticate in a single bounded write pass. Exact and
+/// historical matches avoid rereading the private output. Preserve the
+/// complete disk-backed hash/counter recovery on an unmatched digest; it
+/// alone may repair the private stage. Flush and check the extent before
+/// accepting either type of streamed proof, as in the previous readback.
+/// The source and output must be the same validated, private handles used
+/// by the caller's transactional container writer.
+pub(crate) fn restore_verified_ncz_to_stage<R, W, F>(
+    reader: &mut R,
+    prepared: crate::formats::ncz_stream::PreparedNczRegion,
+    out: &mut BufWriter<W>,
+    expected: Option<&ExpectedNca>,
+    keys: Option<&KeySet>,
+    cancel: &AtomicBool,
+    progress: F,
+) -> Result<(u64, Option<NczVerification>)>
+where
+    R: Read + Seek,
+    W: Read + Write + Seek + std::borrow::BorrowMut<File>,
+    F: FnMut(u64, u64),
+{
+    use crate::formats::ncz_stream::restore_prepared_ncz_region;
+    let Some(record) = expected else {
+        let written = restore_prepared_ncz_region(reader, prepared, out, cancel, progress)?;
+        return Ok((written, None));
+    };
+    crate::cancel_io::check(cancel)?;
+    crate::integrity::require_match(
+        prepared.size() == record.size && record.hash != [0; 32],
+        "NCZ decoded size or digest differs from CNMT",
+    )?;
+    let (base, encoded_size) = prepared.encoded_region();
+    let start = out.stream_position()?;
+    let (written, matched) = {
+        let mut writer = VerifiedNczWriter {
+            out,
+            digest: StreamingNcaDigest::new(record, keys, cancel),
+        };
+        let written = restore_prepared_ncz_region(reader, prepared, &mut writer, cancel, progress)?;
+        writer.flush()?;
+        (written, writer.digest.finish()?)
+    };
+    ensure!(
+        written == record.size,
+        "NCZ decoded length differs from preflight"
+    );
+    let end = start
+        .checked_add(written)
+        .context("NCZ output extent overflow")?;
+    let stage = std::borrow::BorrowMut::borrow_mut(out.get_mut());
+    ensure!(
+        stage.stream_position()? == end && stage.metadata()?.len() >= end,
+        "NCZ decoded region exceeds private stage"
+    );
+    crate::cancel_io::check(cancel)?;
+    let verified = match matched {
+        Some(verified) => verified,
+        None => verify_decoded_ncz(
+            reader,
+            base,
+            encoded_size,
+            stage,
+            start,
+            written,
+            record,
+            keys,
+            cancel,
+        )?,
+    };
+    crate::cancel_io::check(cancel)?;
+    Ok((written, Some(verified)))
 }
 
 /// No output bytes are published here. A digest mismatch returns None so
@@ -1062,6 +1138,104 @@ mod tests {
             verify_prepared_ncz_readonly(&mut reader, prepared, &record, Some(&keys), &cancel)?,
             Some(NczVerification::HistoricalHeader)
         );
+        // The shared private-stage writer must preserve both surrounding
+        // regions, return the exact same authentication decision as the
+        // read-only path, and never rewrite historical headers itself.
+        for capacity in [0, 8192] {
+            for (hash, expect) in [
+                (digest(&original), Some(NczVerification::Exact)),
+                (digest(&retail), Some(NczVerification::HistoricalHeader)),
+            ] {
+                let record = ExpectedNca {
+                    hash,
+                    size,
+                    title_id: Some(title_id.into()),
+                };
+                let prefix = b"unchanged prefix";
+                let suffix = b"unchanged suffix";
+                let mut stage = tempfile::tempfile()?;
+                stage.write_all(prefix)?;
+                stage.write_all(&vec![0; size as usize])?;
+                stage.write_all(suffix)?;
+                stage.seek(SeekFrom::Start(prefix.len() as u64))?;
+                let mut out = BufWriter::with_capacity(capacity, stage);
+                let prepared = prepare_verified_ncz_region(
+                    &mut reader,
+                    0,
+                    encoded.len() as u64,
+                    Some(&record),
+                    &cancel,
+                )?;
+                assert_eq!(
+                    restore_verified_ncz_to_stage(
+                        &mut reader,
+                        prepared,
+                        &mut out,
+                        Some(&record),
+                        Some(&keys),
+                        &cancel,
+                        |_, _| {}
+                    )?,
+                    (size, expect)
+                );
+                assert_eq!(out.stream_position()?, prefix.len() as u64 + size);
+                out.seek(SeekFrom::Start(0))?;
+                let mut got = Vec::new();
+                out.get_mut().read_to_end(&mut got)?;
+                assert_eq!(
+                    got,
+                    [prefix.as_slice(), input.as_slice(), suffix.as_slice()].concat()
+                );
+            }
+        }
+        // A mismatch must still run the old fail-closed repair verifier;
+        // cancellation before or during decoding must not return a proof.
+        let invalid = ExpectedNca {
+            hash: [0x7f; 32],
+            size,
+            title_id: Some(title_id.into()),
+        };
+        let mut out = BufWriter::new(tempfile::tempfile()?);
+        let prepared = prepare_verified_ncz_region(
+            &mut reader,
+            0,
+            encoded.len() as u64,
+            Some(&invalid),
+            &cancel,
+        )?;
+        assert!(
+            restore_verified_ncz_to_stage(
+                &mut reader,
+                prepared,
+                &mut out,
+                Some(&invalid),
+                Some(&keys),
+                &cancel,
+                |_, _| {}
+            )
+            .is_err()
+        );
+        let mut out = BufWriter::new(tempfile::tempfile()?);
+        let prepared = prepare_verified_ncz_region(
+            &mut reader,
+            0,
+            encoded.len() as u64,
+            Some(&record),
+            &cancel,
+        )?;
+        assert!(
+            restore_verified_ncz_to_stage(
+                &mut reader,
+                prepared,
+                &mut out,
+                Some(&record),
+                Some(&keys),
+                &cancel,
+                |_, _| cancel.store(true, Ordering::Relaxed)
+            )
+            .is_err()
+        );
+        cancel.store(false, Ordering::Relaxed);
         let mut writer = StreamingNcaDigest::new(&record, None, &cancel);
         writer.write_all(&input)?;
         assert_eq!(writer.finish()?, None);
@@ -1074,6 +1248,230 @@ mod tests {
         cancel.store(true, Ordering::Relaxed);
         assert!(writer.write(&[]).is_err());
         assert!(writer.finish().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stage11031_digest_writer_counts_only_successful_short_writes() -> Result<()> {
+        struct ShortWriter {
+            bytes: Vec<u8>,
+            limit: usize,
+        }
+        impl Write for ShortWriter {
+            fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+                let n = input.len().min(self.limit);
+                self.bytes.extend_from_slice(&input[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let bytes = vec![0x42; 16 * 1024 + 17];
+        let expected = ExpectedNca {
+            hash: Sha256::digest(&bytes).into(),
+            size: bytes.len() as u64,
+            title_id: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut out = ShortWriter {
+            bytes: Vec::new(),
+            limit: 13,
+        };
+        let mut writer = VerifiedNczWriter {
+            out: &mut out,
+            digest: StreamingNcaDigest::new(&expected, None, &cancel),
+        };
+        writer.write_all(&bytes)?;
+        writer.flush()?;
+        assert_eq!(writer.digest.finish()?, Some(NczVerification::Exact));
+        assert_eq!(out.bytes, bytes);
+        let mut out = ShortWriter {
+            bytes: Vec::new(),
+            limit: 0,
+        };
+        let mut writer = VerifiedNczWriter {
+            out: &mut out,
+            digest: StreamingNcaDigest::new(&expected, None, &cancel),
+        };
+        assert!(writer.write_all(&bytes).is_err());
+        assert!(writer.digest.finish().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stage11033_independent_legacy_counter_fallback_restores_only_member() -> Result<()> {
+        // Independent reference: Python PyCryptodome AES-CTR and Zstandard.
+        // Synthetic header 0x5a * 0x4000, key 00..0f, prefix 1020304050607056,
+        // 257 plaintext bytes (i*13+i/7)%251, encrypted with the absolute
+        // block counter, then decoded using the historical prefix nibble.
+        // Neither archive bytes nor expected SHA uses the production codec.
+        let mut encoded = vec![0x5a; 0x4000];
+        encoded.extend(hex::decode(concat!(
+            "4e435a534543544e01000000000000000040000000000000010100000000000003000000000000000000000000000000000102030405060708090a0b0c0d0e0f10203040506070560000000000000000",
+            "28b52ffd60010009080097d0ec0b5e9192354c7429100f7e7c9d217101cdf97f49320690cff2a8e85f9fef87e1b94e0585c5cf31458565600a20428698d7c4dd41bef251d1db516f9612901d9dc02bbcd8a229720b28b0449d7d4c13aa8d58a2b43014dd4f8f1808b43e0bf321a92332e0513543b4cc0e4149713df11dc115d4a6251529b74fc0afa7b0f0f7e2cf1e1f7ffb1f788c54b2ce73355d19d19169879ca9d4c92761cc4dcd06ba249d71776351eeb81ab6d7cb6514232b485c95baab7790216157778532e5aa8a47913ce63b1d75e1b82105faa1aa712d821897d14faf636e42c1e03a7e3cf10449523dfb3c5f305a9358f37454068720d0d6324e8722af84270a5b9fc4bcb333",
+        ))?);
+        let size = 0x4000 + 257;
+        let expected = ExpectedNca {
+            hash: hex::decode("2ef1dc19b821bcb16587b908806679599277e15c31d78db71c6dc4a975fed5b3")?
+                .try_into()
+                .expect("fixed SHA length"),
+            size,
+            title_id: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut reader = std::io::Cursor::new(&encoded);
+        let prepare = |reader: &mut std::io::Cursor<&Vec<u8>>| {
+            prepare_verified_ncz_region(reader, 0, encoded.len() as u64, Some(&expected), &cancel)
+        };
+        let prepared = prepare(&mut reader)?;
+        assert_eq!(
+            verify_prepared_ncz_readonly(&mut reader, prepared, &expected, None, &cancel)?,
+            None
+        );
+        let prefix = b"prefix";
+        let suffix = b"suffix";
+        let mut file = tempfile::tempfile()?;
+        file.write_all(prefix)?;
+        file.write_all(&vec![0; size as usize])?;
+        file.write_all(suffix)?;
+        file.seek(SeekFrom::Start(prefix.len() as u64))?;
+        let mut out = BufWriter::with_capacity(4096, file);
+        let prepared = prepare(&mut reader)?;
+        assert_eq!(
+            restore_verified_ncz_to_stage(
+                &mut reader,
+                prepared,
+                &mut out,
+                Some(&expected),
+                None,
+                &cancel,
+                |_, _| {}
+            )?,
+            (size, Some(NczVerification::CounterRecovered))
+        );
+        assert_eq!(out.stream_position()?, prefix.len() as u64 + size);
+        out.seek(SeekFrom::Start(0))?;
+        let mut restored = Vec::new();
+        out.get_mut().read_to_end(&mut restored)?;
+        let end = prefix.len() + size as usize;
+        assert_eq!(&restored[..prefix.len()], prefix);
+        assert_eq!(&restored[end..], suffix);
+        assert_eq!(
+            Sha256::digest(&restored[prefix.len()..end]).as_slice(),
+            expected.hash
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "authorized multi-GiB NCZ and isolated QA workspace required"]
+    fn stage11032_real_streamed_restore_digest_abba() -> Result<()> {
+        let env_path = |name: &str| -> Result<std::path::PathBuf> {
+            Ok(std::path::PathBuf::from(
+                std::env::var_os(name).context("Missing QA argument")?,
+            ))
+        };
+        let input = env_path("NSRP_STAGE4280_INPUT")?;
+        let prod = env_path("NSRP_STAGE4280_KEYS")?;
+        let root = env_path("NSRP_STAGE4280_OUTPUT")?;
+        ensure!(!root.exists(), "Refusing previous QA workspace");
+        fs::create_dir(&root)?;
+        let cancel = AtomicBool::new(false);
+        let mut source = crate::atomic_file::open_stable_input(&input)?;
+        let stamp = crate::atomic_file::SourceStamp::capture(&source)?;
+        let records = discover_expected_ncas(
+            &input,
+            &root.join("missing-helper"),
+            &prod,
+            &cancel,
+            &mut |_| {},
+        )?;
+        let keys = KeySet::load(&prod, None)?;
+        let entries = list_entries(&input, false)?;
+        let (entry, expected) = entries
+            .iter()
+            .filter_map(|entry| {
+                let lower = entry.name.to_ascii_lowercase();
+                let stem = lower.strip_suffix(".ncz")?;
+                Some((entry, records.get(&format!("{stem}.nca"))?))
+            })
+            .max_by_key(|(entry, _)| entry.size)
+            .context("Missing known NCZ")?;
+        ensure!(expected.size > 1024 * 1024 * 1024, "Select multi-GiB NCZ");
+        let prepared = prepare_verified_ncz_region(
+            &mut source,
+            entry.offset,
+            entry.size,
+            Some(expected),
+            &cancel,
+        )?;
+        let proof =
+            verify_prepared_ncz_readonly(&mut source, prepared, expected, Some(&keys), &cancel)?
+                .context("Fixture requires disk recovery")?;
+        let mut reference = None;
+        for streamed in [false, true, true, false] {
+            let mut out = BufWriter::with_capacity(2 * 1024 * 1024, tempfile::tempfile_in(&root)?);
+            let started = std::time::Instant::now();
+            let prepared = prepare_verified_ncz_region(
+                &mut source,
+                entry.offset,
+                entry.size,
+                Some(expected),
+                &cancel,
+            )?;
+            let (written, verification) = if streamed {
+                restore_verified_ncz_to_stage(
+                    &mut source,
+                    prepared,
+                    &mut out,
+                    Some(expected),
+                    Some(&keys),
+                    &cancel,
+                    |_, _| {},
+                )?
+            } else {
+                let written = crate::formats::ncz_stream::restore_prepared_ncz_region(
+                    &mut source,
+                    prepared,
+                    &mut out,
+                    &cancel,
+                    |_, _| {},
+                )?;
+                out.flush()?;
+                let verification = verify_decoded_ncz(
+                    &mut source,
+                    entry.offset,
+                    entry.size,
+                    out.get_mut(),
+                    0,
+                    written,
+                    expected,
+                    Some(&keys),
+                    &cancel,
+                )?;
+                (written, Some(verification))
+            };
+            out.flush()?;
+            let elapsed = started.elapsed().as_millis();
+            assert_eq!(written, expected.size);
+            assert_eq!(verification, Some(proof));
+            assert_eq!(out.get_ref().metadata()?.len(), expected.size);
+            out.seek(SeekFrom::Start(0))?;
+            let mut hash = Sha256::new();
+            std::io::copy(out.get_mut(), &mut hash)?;
+            let digest: [u8; 32] = hash.finalize().into();
+            if let Some(reference) = reference {
+                assert_eq!(digest, reference);
+            } else {
+                reference = Some(digest);
+            }
+            println!(
+                "STAGE11032_RESTORE streamed={streamed} encoded_bytes={} decoded_bytes={written} verify={proof:?} elapsed_ms={elapsed} exact_output=true",
+                entry.size
+            );
+        }
+        crate::atomic_file::check_stable_input(&input, &source, &stamp)?;
         Ok(())
     }
 

@@ -164,6 +164,10 @@ impl PreparedNczRegion {
         NCZ_HEADER_SIZE as u64 + self.body_size
     }
 
+    pub(crate) fn encoded_region(&self) -> (u64, u64) {
+        (self.base, self.size)
+    }
+
     /// Heap payload plus inline record size for a bounded preflight cache.
     /// No body bytes are retained. Count capacity, not just table length.
     pub(crate) fn metadata_bytes(&self) -> usize {

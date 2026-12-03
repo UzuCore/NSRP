@@ -1,7 +1,7 @@
 use crate::{
     formats::{
         nca::{NCA_NCZ_HEADER_SIZE, NCA_XTS_HEADER_SIZE, NczPlan, make_ncz_plan_from_reader},
-        ncz_stream::{restore_prepared_ncz_region, write_nca_region_to_ncz_unhashed},
+        ncz_stream::write_nca_region_to_ncz_unhashed,
         pfs0::{Pfs0Index, build_from_minimum_streams, build_from_sized_streams},
     },
     keys::KeySet,
@@ -11,7 +11,7 @@ use crate::{
         ncz_integrity::{
             ExpectedNcas, NczPreflightCache, NczVerification,
             copy_raw_member_verified_with_progress, discover_expected_ncas,
-            prepare_verified_ncz_region, verify_decoded_ncz,
+            prepare_verified_ncz_region, restore_verified_ncz_to_stage,
         },
     },
 };
@@ -490,7 +490,6 @@ fn decompress_nsz_verified_records(
         let lower = names[i].to_ascii_lowercase();
         if entry.name.to_ascii_lowercase().ends_with(".ncz") {
             let base_done = done_bytes;
-            let start = out.stream_position()?;
             let prepared = match preflight.take(i) {
                 Some(prepared) => prepared,
                 None => prepare_verified_ncz_region(
@@ -501,10 +500,12 @@ fn decompress_nsz_verified_records(
                     cancel,
                 )?,
             };
-            let decoded = restore_prepared_ncz_region(
+            let (_, verification) = restore_verified_ncz_to_stage(
                 &mut source,
                 prepared,
                 out,
+                expected.get(&lower),
+                keys,
                 cancel,
                 |current, total| {
                     let ratio = if total == 0 {
@@ -516,19 +517,7 @@ fn decompress_nsz_verified_records(
                     progress((weighted / total_payload as f64 * 0.94) as f32);
                 },
             )?;
-            if let Some(record) = expected.get(&lower) {
-                out.flush()?;
-                let result = verify_decoded_ncz(
-                    &mut source,
-                    abs,
-                    entry.size,
-                    out.get_mut(),
-                    start,
-                    decoded,
-                    record,
-                    keys,
-                    cancel,
-                )?;
+            if let (Some(record), Some(result)) = (expected.get(&lower), verification) {
                 if result == NczVerification::Exact {
                     exact.insert(lower, record.clone());
                 } else {

@@ -1,6 +1,6 @@
 use crate::{
     atomic_file::{ensure_distinct_output, publish_generated_file},
-    formats::{ncz_stream::restore_prepared_ncz_region, pfs0::build_from_sized_streams},
+    formats::pfs0::build_from_sized_streams,
     keys::KeySet,
     ops::{
         cnmt::discover_game_metadata,
@@ -9,7 +9,7 @@ use crate::{
         native_xci::XciSource,
         ncz_integrity::{
             ExpectedNcas, NczPreflightCache, expected_ncas, prepare_verified_ncz_region,
-            verify_decoded_ncz,
+            restore_verified_ncz_to_stage,
         },
         nsz_xci::try_native_nsz_to_xci,
         nsz_xci_stream::try_streamed_nsz_to_xci,
@@ -22,7 +22,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use std::{
     fs,
-    io::{BufReader, Seek, Write},
+    io::BufReader,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -441,7 +441,6 @@ pub fn container_to_nsp(
         let entry = &selected[ordered[i].1];
         if entry.name.to_ascii_lowercase().ends_with(".ncz") {
             let base = done;
-            let start = out.stream_position()?;
             let prepared = match cache.take(i) {
                 Some(prepared) => prepared,
                 None => prepare_verified_ncz_region(
@@ -452,8 +451,14 @@ pub fn container_to_nsp(
                     cancel,
                 )?,
             };
-            let decoded =
-                restore_prepared_ncz_region(&mut source, prepared, out, cancel, |cur, inner| {
+            let (_, verification) = restore_verified_ncz_to_stage(
+                &mut source,
+                prepared,
+                out,
+                expected.get(&names[i].to_ascii_lowercase()),
+                keys.as_ref(),
+                cancel,
+                |cur, inner| {
                     let frac = if inner == 0 {
                         1.0
                     } else {
@@ -462,20 +467,9 @@ pub fn container_to_nsp(
                     progress(
                         (base as f32 + entry.size as f32 * frac.min(1.0)) / total as f32 * 0.90,
                     );
-                })?;
-            if let Some(record) = expected.get(&names[i].to_ascii_lowercase()) {
-                out.flush()?;
-                let result = verify_decoded_ncz(
-                    &mut source,
-                    entry.offset,
-                    entry.size,
-                    out.get_mut(),
-                    start,
-                    decoded,
-                    record,
-                    keys.as_ref(),
-                    cancel,
-                )?;
+                },
+            )?;
+            if let Some(result) = verification {
                 log(format!("Verified NCZ: {} ({result:?})", entry.name));
             } else {
                 log(format!(
@@ -572,7 +566,7 @@ mod tests {
     };
     use std::{
         fs::File,
-        io::{Read, SeekFrom},
+        io::{Read, Seek, SeekFrom},
     };
 
     #[test]

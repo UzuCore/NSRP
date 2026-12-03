@@ -2,7 +2,7 @@ use crate::{
     atomic_file::ensure_distinct_output,
     formats::{
         nca::validate_legacy_ticketless_nca_region_for_hash,
-        ncz_stream::{decompress_ncz_region_to_nca, reconstructed_nca_size},
+        ncz_stream::{prepare_ncz_region_with_cancel, reconstructed_nca_size},
         pfs0::build_from_sized_streams,
     },
     keys::KeySet,
@@ -21,7 +21,7 @@ use crate::{
         native_xci::{self, XciSource},
         ncz_integrity::{
             ExpectedNca, copy_raw_member_verified_with_progress, discover_expected_ncas,
-            verify_decoded_ncz, verify_prepared_ncz_readonly, verify_raw_member_region,
+            restore_verified_ncz_to_stage, verify_prepared_ncz_readonly, verify_raw_member_region,
         },
         split::sanitize_filename,
         xci_output::{
@@ -1318,35 +1318,23 @@ impl<'a> DirectMergeIo<'a> {
             progress(((base + current) as f64 / total as f64 * 0.99) as f32);
         };
         if member.ncz {
-            let start = out.stream_position()?;
-            let written = decompress_ncz_region_to_nca(
+            let prepared =
+                prepare_ncz_region_with_cancel(input, member.offset, member.encoded_len, cancel)?;
+            let (written, _) = restore_verified_ncz_to_stage(
                 input,
-                member.offset,
-                member.encoded_len,
+                prepared,
                 out,
+                expected.as_ref(),
+                Some(keys),
                 cancel,
                 &mut report,
-            )?;
+            )
+            .with_context(|| format!("Merge NCZ verification failed: {}", member.name))?;
             ensure!(
                 written == member.decoded_len,
                 "Merge NCZ length mismatch: {}",
                 member.name
             );
-            if let Some(expected) = expected.as_ref() {
-                out.flush()?;
-                verify_decoded_ncz(
-                    input,
-                    member.offset,
-                    member.encoded_len,
-                    std::borrow::BorrowMut::borrow_mut(out.get_mut()),
-                    start,
-                    written,
-                    expected,
-                    Some(keys),
-                    cancel,
-                )
-                .with_context(|| format!("Merge NCZ verification failed: {}", member.name))?;
-            }
         } else {
             copy_raw_member_verified_with_progress(
                 input,
@@ -3486,7 +3474,7 @@ mod tests {
             {
                 let mut decoded = Vec::new();
                 decoded.try_reserve_exact(usize::try_from(entry.size)?)?;
-                let size = decompress_ncz_region_to_nca(
+                let size = crate::formats::ncz_stream::decompress_ncz_region_to_nca(
                     &mut source,
                     ncz.offset,
                     ncz.size,
