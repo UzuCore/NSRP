@@ -110,8 +110,27 @@ struct AuthenticatedMergeContent {
 /// materialize absent fragments or rewrite the signed CNMT. When a fragment
 /// *is* present, include it and preserve the existing size/hash checks.
 /// All other content types remain required even if their files are missing.
-fn include_merge_content(content: &CnmtContent, sources: &[SourceInfo]) -> bool {
-    if content.content_type != 6 {
+fn may_omit_merge_delta(
+    candidate: &Candidate,
+    content: &CnmtContent,
+    sources: &[SourceInfo],
+) -> bool {
+    candidate.cnmt.meta_type == ContentMetaType::Update
+        && content.content_type == 6
+        && content.size != 0
+        && content.hash != [0; 32]
+        && !sources[candidate.source]
+            .entries
+            .iter()
+            .any(|entry| crate::formats::name::ends_with_ascii_case(&entry.name, ".tik"))
+}
+
+fn include_merge_content(
+    candidate: &Candidate,
+    content: &CnmtContent,
+    sources: &[SourceInfo],
+) -> bool {
+    if !may_omit_merge_delta(candidate, content, sources) {
         return true;
     }
     let wanted = format!("{}.nca", content.nca_id);
@@ -263,8 +282,14 @@ pub fn merge_packages(
         candidates.sort_by_key(|c| (meta_order(c.cnmt.meta_type), c.cnmt.title_id.clone()));
         let missing_delta_fragments = candidates
             .iter()
-            .flat_map(|candidate| &candidate.cnmt.contents)
-            .filter(|content| !include_merge_content(content, &sources))
+            .flat_map(|candidate| {
+                candidate
+                    .cnmt
+                    .contents
+                    .iter()
+                    .map(move |content| (candidate, content))
+            })
+            .filter(|(candidate, content)| !include_merge_content(candidate, content, &sources))
             .count();
         if missing_delta_fragments > 0 {
             log(format!(
@@ -469,7 +494,7 @@ pub fn merge_packages(
                 .cnmt
                 .contents
                 .iter()
-                .filter(|content| include_merge_content(content, &sources))
+                .filter(|content| include_merge_content(candidate, content, &sources))
             {
                 let wanted = format!("{}.nca", content.nca_id);
                 let key = wanted.to_ascii_lowercase();
@@ -1162,7 +1187,7 @@ fn plan_direct_merge_members(
             slot.insert(make_direct_merge_member(name, own, entry, None)?);
         }
         for content in candidate.cnmt.contents.iter().filter(|content| {
-            content.content_type != 6 || {
+            !may_omit_merge_delta(candidate, content, sources) || {
                 let wanted = format!("{}.nca", content.nca_id);
                 indexes.iter().any(|index| index.resolve(&wanted).is_some())
             }
@@ -1865,9 +1890,6 @@ mod tests {
             cnmts: Vec::new(),
         };
         let mut sources = vec![source];
-        assert!(!include_merge_content(&delta, &sources));
-        assert!(include_merge_content(&program, &sources));
-
         let mut candidate = Candidate {
             source: 0,
             cnmt: CnmtInfo {
@@ -1882,17 +1904,70 @@ mod tests {
         };
         let preset = include_bytes!("../../bin/game_info_preset.ini");
         let cancel = AtomicBool::new(false);
+        assert!(!include_merge_content(&candidate, &delta, &sources));
+        assert!(include_merge_content(&candidate, &program, &sources));
         assert!(plan_direct_xci_members(&[candidate.clone()], &sources, preset, &cancel).is_ok());
 
-        candidate.cnmt.contents.push(program);
-        assert!(plan_direct_xci_members(&[candidate], &sources, preset, &cancel).is_err());
+        // Both the indexed direct planner and the legacy selection must
+        // reject missing fragments outside the narrow ticketless update case.
+        let assert_required = |candidate: &Candidate, sources: &[SourceInfo]| {
+            assert!(include_merge_content(
+                candidate,
+                &candidate.cnmt.contents[0],
+                sources
+            ));
+            assert!(
+                plan_direct_merge_members(std::slice::from_ref(candidate), sources, &cancel)
+                    .is_err()
+            );
+            assert!(
+                plan_direct_xci_members(std::slice::from_ref(candidate), sources, preset, &cancel)
+                    .is_err()
+            );
+        };
+        for meta_type in [
+            ContentMetaType::Base,
+            ContentMetaType::Dlc,
+            ContentMetaType::Other(0),
+        ] {
+            let mut invalid = candidate.clone();
+            invalid.cnmt.meta_type = meta_type;
+            assert_required(&invalid, &sources);
+        }
+        for invalid in [
+            CnmtContent {
+                hash: [0; 32],
+                ..delta.clone()
+            },
+            CnmtContent {
+                size: 0,
+                ..delta.clone()
+            },
+            program,
+        ] {
+            let mut required = candidate.clone();
+            required.cnmt.contents = vec![invalid];
+            assert_required(&required, &sources);
+        }
+        sources[0].entries.push(ContainerEntry {
+            name: "01000000000008000000000000000001.TIK".into(),
+            offset: 0x800,
+            size: 0x190,
+        });
+        assert_required(&candidate, &sources);
+        sources[0].entries.pop();
 
         sources[0].entries.push(ContainerEntry {
             name: format!("{}.nca", delta.nca_id),
             offset: 0x400,
             size: delta.size,
         });
-        assert!(include_merge_content(&delta, &sources));
+        assert!(include_merge_content(&candidate, &delta, &sources));
+        assert!(
+            plan_direct_merge_members(std::slice::from_ref(&candidate), &sources, &cancel).is_ok()
+        );
+        candidate.cnmt.contents[0].size += 1;
+        assert_required(&candidate, &sources);
         Ok(())
     }
 
