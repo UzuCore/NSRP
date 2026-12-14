@@ -2306,6 +2306,14 @@ pub(crate) struct Fixture {
 }
 
 pub(crate) fn fixture(root: &Path, block: bool) -> Result<Fixture> {
+    fixture_with_content_headers(root, block, false)
+}
+
+pub(crate) fn fixture_with_content_headers(
+    root: &Path,
+    block: bool,
+    valid_headers: bool,
+) -> Result<Fixture> {
     let dir = root.join(if block { "block" } else { "stream" });
     fs::create_dir_all(&dir)?;
     let mut prod = HashMap::new();
@@ -2326,7 +2334,19 @@ pub(crate) fn fixture(root: &Path, block: bool) -> Result<Fixture> {
     for index in 0..3u8 {
         let name = format!("{:032x}.nca", u64::from(index) + 0xD00D);
         // A native XCI's verified card layout requires at least 1 MiB.
-        let data = vec![0x43 + index; 512 * 1024 + index as usize * 0x200];
+        let mut data = vec![0x43 + index; 512 * 1024 + index as usize * 0x200];
+        if valid_headers {
+            let mut header = [0u8; NCA_XTS_HEADER_SIZE];
+            header[0x200..0x204].copy_from_slice(b"NCA3");
+            header[0x208..0x210].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            if index == 0 {
+                // A purely synthetic retail-style header for testing the
+                // existing exact-vs-historical repair decision.
+                header[0x230..0x238].copy_from_slice(&0x0100_1234_5678_0000u64.to_be_bytes());
+            }
+            nca_xts_transform(&mut header, keys.prod_key("header_key").unwrap(), true)?;
+            data[..NCA_XTS_HEADER_SIZE].copy_from_slice(&header);
+        }
         let off = 0x20 + index as usize * 0x38;
         cnmt[off..off + 0x20].copy_from_slice(&Sha256::digest(&data));
         cnmt[off + 0x20..off + 0x30].copy_from_slice(&hex::decode(name.trim_end_matches(".nca"))?);

@@ -67,7 +67,9 @@ fn expected_streamed_members(
             // A complete update may omit delta fragments while retaining
             // their signed CNMT records. Match merge's omission policy only
             // on ticketless inputs; present fragments remain authenticated.
-            if ticketless && content.content_type == 6 && !available.contains_key(&name) {
+            if !available.contains_key(&name)
+                && cnmt::may_omit_absent_delta(cnmt.meta_type, ticketless, content)
+            {
                 continue;
             }
             if available.get(&name) != Some(&content.size) {
@@ -412,6 +414,21 @@ mod tests {
         assert_eq!(map[&required_name].hash, required.hash);
         assert!(check(std::slice::from_ref(&cnmt), &available, false)?.is_none());
         assert!(check(std::slice::from_ref(&cnmt), &HashMap::new(), true)?.is_none());
+        for meta_type in [
+            ContentMetaType::Base,
+            ContentMetaType::Dlc,
+            ContentMetaType::Other(0),
+        ] {
+            let mut invalid = cnmt.clone();
+            invalid.meta_type = meta_type;
+            assert!(check(&[invalid], &available, true)?.is_none());
+        }
+        let mut invalid = cnmt.clone();
+        invalid.contents[1].hash = [0; 32];
+        assert!(check(&[invalid], &available, true)?.is_none());
+        let mut invalid = cnmt.clone();
+        invalid.contents[1].size = 0;
+        assert!(check(&[invalid], &available, true)?.is_none());
         available.insert(delta_name.clone(), delta.size - 1);
         assert!(check(std::slice::from_ref(&cnmt), &available, true)?.is_none());
         available.insert(delta_name.clone(), delta.size);

@@ -415,6 +415,20 @@ pub struct CnmtContent {
     pub content_type: u8,
 }
 
+/// Only absent, valid incremental delta records in a ticketless full
+/// update may be omitted. Present content must still be authenticated.
+pub(crate) fn may_omit_absent_delta(
+    meta_type: ContentMetaType,
+    ticketless: bool,
+    content: &CnmtContent,
+) -> bool {
+    ticketless
+        && meta_type == ContentMetaType::Update
+        && content.content_type == 6
+        && content.size != 0
+        && content.hash != [0; 32]
+}
+
 #[derive(Debug, Clone)]
 pub struct CnmtInfo {
     pub cnmt_nca_name: String,

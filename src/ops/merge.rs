@@ -115,10 +115,7 @@ fn may_omit_merge_delta(
     content: &CnmtContent,
     sources: &[SourceInfo],
 ) -> bool {
-    candidate.cnmt.meta_type == ContentMetaType::Update
-        && content.content_type == 6
-        && content.size != 0
-        && content.hash != [0; 32]
+    cnmt::may_omit_absent_delta(candidate.cnmt.meta_type, true, content)
         && !sources[candidate.source]
             .entries
             .iter()
@@ -644,6 +641,24 @@ fn direct_ncz_weak_compression_allowed(decoded: u64, encoded: u64, available: us
         && u128::from(encoded) * 10 >= u128::from(decoded) * 9
 }
 
+// Ticket-bearing inputs need an exact proof, with a separately bounded
+// double-decode budget. Do not enable this path in baseline comparisons.
+const DIRECT_TICKETED_NCZ_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+fn direct_ticketed_ncz_allowed(
+    decoded: u64,
+    encoded: u64,
+    total: u64,
+    available: usize,
+    space: Option<u64>,
+) -> bool {
+    decoded != 0
+        && decoded <= DIRECT_TICKETED_NCZ_MAX_BYTES
+        && available >= DIRECT_NCZ_PRESSURE_MIN_MEMORY
+        && (direct_ncz_preflight_allowed(decoded, total, available)
+            || space.is_some_and(|space| space < crate::disk_space::required_disk_space(total))
+            || (decoded >= 256 * 1024 * 1024 && u128::from(encoded) * 4 >= u128::from(decoded) * 3))
+}
+
 #[cfg(test)]
 fn verify_direct_ticketless_nsz(
     input: &Path,
@@ -651,14 +666,14 @@ fn verify_direct_ticketless_nsz(
     prod_keys: &Path,
     cancel: &AtomicBool,
 ) -> Result<bool> {
-    verify_direct_ticketless_nsz_with_space(input, hactool, prod_keys, cancel, None, false)
+    verify_direct_nsz_with_space(input, hactool, prod_keys, cancel, None, false)
 }
 
-/// Verify all members of a ticketless NSZ before allowing direct merge.
-/// A bounded mixed package can hash decoded NCZ members as a stream instead
-/// of creating a full intermediate NSP. A failed exact/historical digest
-/// qualification retains the full disk-backed counter recovery path.
-fn verify_direct_ticketless_nsz_with_space(
+/// Verify every member before allowing direct merge, without building an
+/// intermediate NSP. Ticket-bearing packages qualify only on complete,
+/// exact CNMT coverage and readable headers. Historical matches and
+/// unsupported metadata retain the established staged repair path.
+fn verify_direct_nsz_with_space(
     input: &Path,
     hactool: &Path,
     prod_keys: &Path,
@@ -670,18 +685,17 @@ fn verify_direct_ticketless_nsz_with_space(
         name::{ends_with_ascii_case, filename_collision_key, validate_container_filename},
         ncz_stream::{prepare_ncz_region_with_cancel, restore_prepared_ncz_region},
     };
-    use crate::ops::ncz_integrity::{NczPreflightCache, expected_ncas};
+    use crate::ops::ncz_integrity::{NczPreflightCache, NczVerification, expected_ncas};
 
     crate::cancel_io::check(cancel)?;
     let mut file = crate::atomic_file::open_stable_input(input)?;
     let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
     let entries = container::list_entries(input, false)?;
-    // The repaired path can change rights headers using packaged tickets.
-    // Never substitute direct original bytes in that situation.
-    if entries
+    let ticketed = entries
         .iter()
-        .any(|entry| ends_with_ascii_case(&entry.name, ".tik"))
-    {
+        .any(|entry| ends_with_ascii_case(&entry.name, ".tik"));
+    // Compatibility/baseline calls retain the previous ticket policy.
+    if ticketed && !allow_weak_compression {
         return Ok(false);
     }
     let Ok(keys) = KeySet::load(prod_keys, None) else {
@@ -689,6 +703,11 @@ fn verify_direct_ticketless_nsz_with_space(
     };
 
     let available = crate::memory_budget::available_memory_bytes();
+    let max_decoded = if ticketed {
+        DIRECT_TICKETED_NCZ_MAX_BYTES
+    } else {
+        DIRECT_NCZ_PRESSURE_MAX_BYTES
+    };
     let mut cache = NczPreflightCache::new(available);
     let mut names = HashSet::new();
     let mut planned = Vec::with_capacity(entries.len());
@@ -715,7 +734,7 @@ fn verify_direct_ticketless_nsz_with_space(
             if exceeds_small
                 && ((!allow_weak_compression && workspace_space.is_none())
                     || available < DIRECT_NCZ_PRESSURE_MIN_MEMORY
-                    || decoded_ncz > DIRECT_NCZ_PRESSURE_MAX_BYTES)
+                    || decoded_ncz > max_decoded)
             {
                 return Ok(false);
             }
@@ -736,7 +755,12 @@ fn verify_direct_ticketless_nsz_with_space(
             .context("Merge preflight total overflow")?;
         planned.push(size);
     }
-    if !direct_ncz_preflight_allowed(decoded_ncz, total, available)
+    if ticketed {
+        if !direct_ticketed_ncz_allowed(decoded_ncz, encoded_ncz, total, available, workspace_space)
+        {
+            return Ok(false);
+        }
+    } else if !direct_ncz_preflight_allowed(decoded_ncz, total, available)
         && !direct_ncz_pressure_allowed(decoded_ncz, total, available, workspace_space)
         && !(allow_weak_compression
             && direct_ncz_weak_compression_allowed(decoded_ncz, encoded_ncz, available))
@@ -763,21 +787,67 @@ fn verify_direct_ticketless_nsz_with_space(
                 }
             }
         }
+        if ticketed
+            && cnmts.iter().any(|cnmt| {
+                cnmt.contents
+                    .iter()
+                    .any(|record| record.size == 0 || record.hash == [0; 32])
+            })
+        {
+            return Ok(false);
+        }
         expected_ncas(&cnmts)?
     } else {
         discover_expected_ncas(input, hactool, prod_keys, cancel, &mut |_| {})?
     };
-    if expected.is_empty() {
+    if expected.is_empty()
+        || (ticketed
+            && expected
+                .keys()
+                .any(|name| !names.contains(&filename_collision_key(name))))
+    {
         return Ok(false);
     }
 
     let mut scratch =
         crate::memory_budget::try_zeroed::<u8>(largest_raw.clamp(1, 2 * 1024 * 1024) as usize)?;
+    // Exact-only hashing avoids speculative historical header candidates
+    // on the ticketed preflight. The final writer still verifies every
+    // selected member; no persistent verification token is introduced.
+    let verify_keys = (!ticketed).then_some(&keys);
+    let mut exact_count = 0usize;
     for (i, entry) in entries.iter().enumerate() {
         crate::cancel_io::check(cancel)?;
         let lower = entry.name.to_ascii_lowercase();
-        if let Some(stem) = lower.strip_suffix(".ncz") {
-            let record = expected.get(&format!("{stem}.nca"));
+        let compressed = lower.strip_suffix(".ncz");
+        let canonical = compressed.map(|stem| format!("{stem}.nca"));
+        let record = expected.get(canonical.as_deref().unwrap_or(&lower));
+        if ticketed {
+            // Decline unreferenced content NCAs and unknown metadata.
+            // The native parser has already read every actual CNMT.
+            if record.is_none()
+                && (compressed.is_some() || lower.ends_with(".nca"))
+                && !cnmt::is_cnmt_container_entry(&entry.name)
+            {
+                return Ok(false);
+            }
+            // Staged repair validates referenced headers even when an
+            // exact digest was proven. Keep that eligibility requirement.
+            if record.is_some() {
+                use crate::formats::nca::{NCA_XTS_HEADER_SIZE, decrypt_header};
+                if entry.size < NCA_XTS_HEADER_SIZE as u64 {
+                    return Ok(false);
+                }
+                let mut header = [0u8; NCA_XTS_HEADER_SIZE];
+                let mut reader = crate::cancel_io::CancelIo::new(&mut file, cancel);
+                reader.seek(std::io::SeekFrom::Start(entry.offset))?;
+                reader.read_exact(&mut header)?;
+                if decrypt_header(&header, &keys).is_err() {
+                    return Ok(false);
+                }
+            }
+        }
+        if compressed.is_some() {
             let prepared = match cache.take(i) {
                 Some(prepared) => prepared,
                 None => {
@@ -790,12 +860,13 @@ fn verify_direct_ticketless_nsz_with_space(
                 // Hash the decoded payload as a bounded stream. No whole
                 // NCA allocation or second memory scan is needed. A
                 // mismatch retains the existing full repair path.
-                if verify_prepared_ncz_readonly(&mut file, prepared, record, Some(&keys), cancel)?
-                    .is_none()
-                {
+                let proof =
+                    verify_prepared_ncz_readonly(&mut file, prepared, record, verify_keys, cancel)?;
+                if proof.is_none() || (ticketed && proof != Some(NczVerification::Exact)) {
                     crate::cancel_io::check(cancel)?;
                     return Ok(false);
                 }
+                exact_count += usize::from(proof == Some(NczVerification::Exact));
             } else {
                 let written = restore_prepared_ncz_region(
                     &mut file,
@@ -806,16 +877,22 @@ fn verify_direct_ticketless_nsz_with_space(
                 )?;
                 ensure!(written == size, "Unknown NCZ preflight length mismatch");
             }
-        } else if let Some(record) = expected.get(&lower) {
-            verify_raw_member_region(
+        } else if let Some(record) = record {
+            match verify_raw_member_region(
                 &mut file,
                 entry.offset,
                 entry.size,
                 record,
-                Some(&keys),
+                verify_keys,
                 &mut scratch,
                 cancel,
-            )?;
+            ) {
+                Ok(proof) => exact_count += usize::from(proof == NczVerification::Exact),
+                Err(error) if ticketed && crate::integrity::is_mismatch(&error) => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             copy_plain_region(
                 &mut file,
@@ -829,7 +906,7 @@ fn verify_direct_ticketless_nsz_with_space(
     }
     crate::atomic_file::check_stable_input(input, &file, &stamp)?;
     crate::cancel_io::check(cancel)?;
-    Ok(true)
+    Ok(!ticketed || exact_count == expected.len())
 }
 
 fn prepare_merge_inputs(
@@ -930,7 +1007,7 @@ fn prepare_merge_inputs_with_policy(
                         }
                         if direct_nsz_keys.is_none()
                             && let Some((hactool, prod_keys)) = verification_tools
-                            && verify_direct_ticketless_nsz_with_space(
+                            && verify_direct_nsz_with_space(
                                 input,
                                 hactool,
                                 prod_keys,
@@ -1009,7 +1086,7 @@ fn prepare_merge_inputs_with_policy(
             let mode = if direct_nsz_keys.is_some() {
                 "XCI direct input"
             } else {
-                "Verified ticketless NSZ"
+                "Verified NSZ"
             };
             log(format!(
                 "{mode}: 원본 컨테이너 직접 사용 (전체 NSP/XCI 사전 해제 없음): {}",
@@ -2658,10 +2735,7 @@ mod tests {
         )?;
         assert_eq!(prepared, [(raw.clone(), raw.clone())]);
         assert_eq!(fs::read_dir(&work)?.count(), 0);
-        assert!(
-            logs.iter()
-                .any(|line| line.contains("Verified ticketless NSZ"))
-        );
+        assert!(logs.iter().any(|line| line.contains("Verified NSZ")));
         let baseline = temp.path().join("baseline.nsp");
         decompress_nsz_repaired(
             &raw,
@@ -2772,7 +2846,7 @@ mod tests {
         assert!(!verify_direct_ticketless_nsz(
             &heavy, &helper, &prod, &cancel
         )?);
-        assert!(verify_direct_ticketless_nsz_with_space(
+        assert!(verify_direct_nsz_with_space(
             &heavy,
             &helper,
             &prod,
@@ -2780,7 +2854,7 @@ mod tests {
             Some(0),
             false
         )?);
-        assert!(!verify_direct_ticketless_nsz_with_space(
+        assert!(!verify_direct_nsz_with_space(
             &heavy,
             &helper,
             &prod,
@@ -2862,7 +2936,7 @@ mod tests {
         assert!(!verify_direct_ticketless_nsz(
             &bad, &helper, &prod, &cancel
         )?);
-        assert!(!verify_direct_ticketless_nsz_with_space(
+        assert!(!verify_direct_nsz_with_space(
             &bad,
             &helper,
             &prod,
@@ -2968,6 +3042,255 @@ mod tests {
     }
 
     #[test]
+    fn stage11053_ticketed_direct_merge_requires_complete_exact_proof() -> Result<()> {
+        use crate::formats::ncz::{ENC_NONE, NCZ_HEADER_SIZE, NczSection, build_streaming};
+        use crate::ops::cnmt::compressed_tests::fixture_with_content_headers;
+        let temp = tempfile::tempdir()?;
+        let f = fixture_with_content_headers(temp.path(), false, true)?;
+        let prod = temp.path().join("synthetic.keys");
+        fs::write(
+            &prod,
+            f.keys
+                .prod
+                .iter()
+                .map(|(name, value)| format!("{name} = {}", hex::encode(value)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        let helper = temp.path().join("missing-helper");
+        let work = temp.path().join("work");
+        fs::create_dir(&work)?;
+        let cancel = AtomicBool::new(false);
+        let ticket = temp.path().join("ticket.bin");
+        let ticket_bytes = vec![0x44; 0x190];
+        fs::write(&ticket, &ticket_bytes)?;
+        let ticket_name = "01001234567800000000000000000001.TIK";
+        let raw = fs::read(&f.content_paths[0].1)?;
+        let encode = |bytes: &[u8]| -> Result<Vec<u8>> {
+            build_streaming(
+                &bytes[..NCZ_HEADER_SIZE],
+                &bytes[NCZ_HEADER_SIZE..],
+                &[NczSection {
+                    offset: NCZ_HEADER_SIZE as u64,
+                    size: (bytes.len() - NCZ_HEADER_SIZE) as u64,
+                    crypto_type: ENC_NONE,
+                    crypto_key: [0; 16],
+                    crypto_counter: [0; 16],
+                }],
+                3,
+            )
+        };
+        let packed = temp.path().join("known.ncz");
+        fs::write(&packed, encode(&raw)?)?;
+        let packed_name = format!("{}.ncz", f.content_paths[0].0.trim_end_matches(".nca"));
+        let padding = temp.path().join("padding.bin");
+        fs::write(&padding, vec![0xa5; 4 * 1024 * 1024])?;
+        let mut files = vec![
+            ("base.cnmt.ncz".to_owned(), f.ncz_path.clone()),
+            (packed_name, packed.clone()),
+        ];
+        files.extend(f.content_paths.iter().skip(1).cloned());
+        files.push((ticket_name.into(), ticket));
+        files.push(("auxiliary.bin".into(), padding));
+        let input = temp.path().join("ticketed.nsz");
+        build_from_paths(&files, &input)?;
+        let original = fs::read(&input)?;
+        assert!(!verify_direct_ticketless_nsz(
+            &input, &helper, &prod, &cancel
+        )?);
+        assert!(verify_direct_nsz_with_space(
+            &input,
+            &helper,
+            &prod,
+            &cancel,
+            Some(0),
+            true
+        )?);
+        assert_eq!(
+            prepare_merge_inputs(
+                std::slice::from_ref(&input),
+                &work,
+                1,
+                None,
+                Some((&helper, &prod)),
+                &cancel,
+                &mut |_| {}
+            )?,
+            [(input.clone(), input.clone())]
+        );
+        assert_eq!(fs::read_dir(&work)?.count(), 0);
+        let staged = temp.path().join("staged.nsp");
+        decompress_nsz_repaired(
+            &input,
+            &staged,
+            &helper,
+            &prod,
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )?;
+        for (label, path) in [("direct", &input), ("staged", &staged)] {
+            let (entries, cnmts, _) =
+                discover_game_metadata(path, &work.join(label), &helper, &prod, &cancel)?;
+            let candidates = cnmts
+                .iter()
+                .cloned()
+                .map(|cnmt| Candidate { source: 0, cnmt })
+                .collect::<Vec<_>>();
+            let source = SourceInfo {
+                original: input.clone(),
+                path: path.clone(),
+                entries,
+                cnmts,
+            };
+            let members = plan_direct_merge_members(&candidates, &[source], &cancel)?;
+            let output = temp.path().join(format!("{label}-merged.nsp"));
+            write_direct_merged_nsp(&output, &members, &f.keys, &cancel, &mut |_| {})?;
+            let index = Pfs0Index::parse(&output)?;
+            assert_eq!(
+                index.read_entry(&output, index.entry(ticket_name).context("Missing ticket")?)?,
+                ticket_bytes
+            );
+        }
+        assert_eq!(
+            fs::read(temp.path().join("direct-merged.nsp"))?,
+            fs::read(temp.path().join("staged-merged.nsp"))?
+        );
+        let declines = |name: &str, members: &[(String, PathBuf)]| -> Result<()> {
+            let package = temp.path().join(name);
+            build_from_paths(members, &package)?;
+            assert!(!verify_direct_nsz_with_space(
+                &package,
+                &helper,
+                &prod,
+                &cancel,
+                Some(0),
+                true
+            )?);
+            Ok(())
+        };
+        let mut missing = files.clone();
+        missing.remove(2);
+        declines("missing.nsz", &missing)?;
+        let mut unknown = files.clone();
+        unknown.push(("unreferenced.nca".into(), f.content_paths[1].1.clone()));
+        declines("unknown.nsz", &unknown)?;
+        // An exact retail header may have a valid legacy counterpart, but
+        // direct preparation must decline it so staged repair can preserve
+        // the old behavior. This uses only the generated synthetic fixture.
+        let mut historical = raw.clone();
+        let mut header =
+            crate::formats::nca::decrypt_header(&historical, &f.keys)?.decrypted_header;
+        header[0x230..0x240].fill(0);
+        crate::crypto::nca_xts_transform(
+            &mut header,
+            f.keys.prod_key("header_key").unwrap(),
+            true,
+        )?;
+        historical[..header.len()].copy_from_slice(&header);
+        fs::write(&packed, encode(&historical)?)?;
+        declines("historical.nsz", &files)?;
+        let repaired = temp.path().join("historical-repaired.nsp");
+        decompress_nsz_repaired(
+            &temp.path().join("historical.nsz"),
+            &repaired,
+            &helper,
+            &prod,
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )?;
+        assert_eq!(fs::read(&repaired)?, fs::read(&staged)?);
+        let mut modified = raw.clone();
+        *modified.last_mut().unwrap() ^= 1;
+        fs::write(&packed, encode(&modified)?)?;
+        declines("mismatched-compressed.nsz", &files)?;
+        fs::write(&packed, encode(&raw)?)?;
+        let bad_raw = temp.path().join("bad-raw.nca");
+        let mut bytes = fs::read(&files[2].1)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&bad_raw, &bytes)?;
+        let mut damaged = files.clone();
+        damaged[2].1 = bad_raw;
+        declines("mismatched-raw.nsz", &damaged)?;
+        assert!(
+            verify_direct_nsz_with_space(
+                &input,
+                &helper,
+                &prod,
+                &AtomicBool::new(true),
+                Some(0),
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&input)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn stage11053_ticketed_direct_budget_is_bounded() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let memory = 2 * GIB as usize;
+        assert!(direct_ticketed_ncz_allowed(
+            12 * GIB,
+            9 * GIB,
+            13 * GIB,
+            memory,
+            Some(u64::MAX)
+        ));
+        assert!(!direct_ticketed_ncz_allowed(
+            12 * GIB,
+            9 * GIB - 1,
+            13 * GIB,
+            memory,
+            Some(u64::MAX)
+        ));
+        assert!(direct_ticketed_ncz_allowed(
+            12 * GIB,
+            GIB,
+            13 * GIB,
+            memory,
+            Some(0)
+        ));
+        assert!(!direct_ticketed_ncz_allowed(
+            16 * GIB + 1,
+            16 * GIB,
+            17 * GIB,
+            memory,
+            Some(0)
+        ));
+        assert!(!direct_ticketed_ncz_allowed(
+            GIB,
+            GIB,
+            GIB,
+            DIRECT_NCZ_PRESSURE_MIN_MEMORY - 1,
+            Some(0)
+        ));
+        assert!(!direct_ticketed_ncz_allowed(0, 0, GIB, memory, Some(0)));
+    }
+
+    #[test]
+    #[ignore = "requires a user-authorized multi-GiB ticket-bearing NSZ and isolated keys"]
+    fn stage11053_real_ticketed_nsz_abba() -> Result<()> {
+        let input = PathBuf::from(
+            std::env::var_os("NSRP_STAGE4280_INPUT").context("Missing isolated QA input")?,
+        );
+        let entries = container::list_entries(&input, false)?;
+        ensure!(
+            entries
+                .iter()
+                .any(|entry| crate::formats::name::ends_with_ascii_case(&entry.name, ".tik"))
+        );
+        ensure!(
+            entries
+                .iter()
+                .any(|entry| crate::formats::name::ends_with_ascii_case(&entry.name, ".ncz"))
+        );
+        run_real_heavy_nsz_comparison(true)
+    }
+
+    #[test]
     #[ignore = "requires a user-authorized multi-GiB ticketless NSZ and isolated keys"]
     fn stage11023_real_heavy_nsz_pressure_route() -> Result<()> {
         run_real_heavy_nsz_comparison(false)
@@ -3030,7 +3353,7 @@ mod tests {
                     );
                 } else {
                     ensure!(
-                        verify_direct_ticketless_nsz_with_space(
+                        verify_direct_nsz_with_space(
                             &input,
                             &helper,
                             &prod,

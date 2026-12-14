@@ -5,7 +5,7 @@ use crate::{
     ops::{
         cnmt::{
             CnmtContent, ContentMetaType, discover_game_metadata_for_split,
-            get_title_from_control_nca, select_latest_by_title,
+            get_title_from_control_nca, may_omit_absent_delta, select_latest_by_title,
         },
         container::ContainerEntry,
         ncz_integrity::{
@@ -165,11 +165,7 @@ pub fn split_package(
         for (content_index, content) in info.contents.iter().enumerate() {
             ensure!(!cancel.load(Ordering::Relaxed), "operation cancelled");
             let wanted = format!("{}.nca", content.nca_id);
-            let Some(entry) = resolve_split_content(
-                &entries,
-                content,
-                ticketless && info.meta_type == ContentMetaType::Update,
-            )?
+            let Some(entry) = resolve_split_content(&entries, content, info.meta_type, ticketless)?
             else {
                 log(format!(
                     "Split: absent optional CNMT delta fragment {wanted} (type 6); original CNMT preserved"
@@ -444,16 +440,14 @@ fn resolve_unique_entry<'a>(
 fn resolve_split_content<'a>(
     entries: &'a [ContainerEntry],
     content: &CnmtContent,
-    allow_absent_delta: bool,
+    meta_type: ContentMetaType,
+    ticketless: bool,
 ) -> Result<Option<&'a ContainerEntry>> {
     let wanted = format!("{}.nca", content.nca_id);
     let entry = resolve_unique_entry(entries, &wanted)?;
     if entry.is_none() {
         ensure!(
-            allow_absent_delta
-                && content.content_type == 6
-                && content.size != 0
-                && content.hash != [0; 32],
+            may_omit_absent_delta(meta_type, ticketless, content),
             "Missing required content: {wanted} (CNMT type {})",
             content.content_type
         );
@@ -501,18 +495,25 @@ mod stage70_split_tests {
             size: 4096,
             content_type: 6,
         };
-        assert!(resolve_split_content(&[], &content, true)?.is_none());
-        assert!(resolve_split_content(&[], &content, false).is_err());
+        assert!(resolve_split_content(&[], &content, ContentMetaType::Update, true)?.is_none());
+        assert!(resolve_split_content(&[], &content, ContentMetaType::Update, false).is_err());
+        for meta_type in [
+            ContentMetaType::Base,
+            ContentMetaType::Dlc,
+            ContentMetaType::Other(0),
+        ] {
+            assert!(resolve_split_content(&[], &content, meta_type, true).is_err());
+        }
         for kind in [0, 1, 2, 3, 4, 5, 7, 255] {
             content.content_type = kind;
-            assert!(resolve_split_content(&[], &content, true).is_err());
+            assert!(resolve_split_content(&[], &content, ContentMetaType::Update, true).is_err());
         }
         content.content_type = 6;
         content.hash = [0; 32];
-        assert!(resolve_split_content(&[], &content, true).is_err());
+        assert!(resolve_split_content(&[], &content, ContentMetaType::Update, true).is_err());
         content.hash = [0x39; 32];
         content.size = 0;
-        assert!(resolve_split_content(&[], &content, true).is_err());
+        assert!(resolve_split_content(&[], &content, ContentMetaType::Update, true).is_err());
         content.size = 4096;
         let present = ContainerEntry {
             name: format!("{}.ncz", content.nca_id),
@@ -520,7 +521,12 @@ mod stage70_split_tests {
             size: 2048,
         };
         assert_eq!(
-            resolve_split_content(std::slice::from_ref(&present), &content, true)?,
+            resolve_split_content(
+                std::slice::from_ref(&present),
+                &content,
+                ContentMetaType::Update,
+                true
+            )?,
             Some(&present)
         );
         let raw = ContainerEntry {
@@ -528,7 +534,10 @@ mod stage70_split_tests {
             offset: 4096,
             size: 4096,
         };
-        assert!(resolve_split_content(&[present, raw], &content, true).is_err());
+        assert!(
+            resolve_split_content(&[present, raw], &content, ContentMetaType::Update, true)
+                .is_err()
+        );
         Ok(())
     }
 
