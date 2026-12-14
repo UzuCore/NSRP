@@ -178,6 +178,37 @@ fn collect_prepared_merge_sources(
     Ok(sources)
 }
 
+/// Two independent game groups can have the same display title and content
+/// tag. Preserve the first published result, including destination aliases,
+/// instead of letting the next group silently replace it.
+fn distinct_group_output(
+    directory: &Path,
+    base_name: &str,
+    extension: &str,
+    base_id: &str,
+    previous: &[PathBuf],
+) -> Result<PathBuf> {
+    for attempt in 0..=previous.len() {
+        let name = match attempt {
+            0 => format!("{base_name}.{extension}"),
+            1 => format!("{base_name} [{base_id}].{extension}"),
+            _ => format!("{base_name} [{base_id}-{attempt}].{extension}"),
+        };
+        let path = directory.join(name);
+        let mut collision = false;
+        for prior in previous {
+            if crate::atomic_file::same_file(prior, &path)? {
+                collision = true;
+                break;
+            }
+        }
+        if !collision {
+            return Ok(path);
+        }
+    }
+    bail!("Cannot choose a distinct merge destination for {base_id}")
+}
+
 pub fn merge_packages(
     inputs: &[PathBuf],
     output_dir: &Path,
@@ -375,19 +406,25 @@ pub fn merge_packages(
             Some(tag) => sanitize_filename(&format!("[Merged] {game_title} {tag}")),
             None => sanitize_filename(&format!("[Merged] {game_title}")),
         };
-        let final_path = group_output_dir.join(format!(
-            "{base_name}.{}",
+        let final_path = distinct_group_output(
+            &group_output_dir,
+            &base_name,
             options
                 .output_format
-                .output_extension(options.compress_after)
-        ));
+                .output_extension(options.compress_after),
+            &base_id,
+            &outputs,
+        )?;
         // A prior merged package can itself be an input, and an existing
         // output may be a hard link to any source in this batch. The staged
         // writers cannot detect that relationship after materialization.
         for (path, file, stamp) in &input_guards {
             crate::atomic_file::check_stable_input(path, file, stamp)?;
         }
-        ensure_distinct_output(inputs.iter().map(PathBuf::as_path), &final_path)?;
+        ensure_distinct_output(
+            inputs.iter().chain(&outputs).map(PathBuf::as_path),
+            &final_path,
+        )?;
 
         if options.output_format == MergeFormat::Nsp {
             // Keep the existing full compressed-input preflight. After
@@ -410,7 +447,10 @@ pub fn merge_packages(
                 members.len()
             ));
             if options.compress_after {
-                ensure_distinct_output(inputs.iter().map(PathBuf::as_path), &final_path)?;
+                ensure_distinct_output(
+                    inputs.iter().chain(&outputs).map(PathBuf::as_path),
+                    &final_path,
+                )?;
                 compress_nsp(
                     &intermediate,
                     &final_path,
@@ -451,7 +491,10 @@ pub fn merge_packages(
                     if title_control_staged { 1 } else { 0 }
                 ));
                 if options.compress_after {
-                    ensure_distinct_output(inputs.iter().map(PathBuf::as_path), &final_path)?;
+                    ensure_distinct_output(
+                        inputs.iter().chain(&outputs).map(PathBuf::as_path),
+                        &final_path,
+                    )?;
                     compress_xci_verified(
                         &xci,
                         &final_path,
@@ -546,7 +589,10 @@ pub fn merge_packages(
             cancel,
             log,
         )?;
-        ensure_distinct_output(inputs.iter().map(PathBuf::as_path), &final_path)?;
+        ensure_distinct_output(
+            inputs.iter().chain(&outputs).map(PathBuf::as_path),
+            &final_path,
+        )?;
         if options.compress_after {
             compress_xci_verified(
                 &intermediate,
@@ -2671,6 +2717,53 @@ mod tests {
     }
 
     #[test]
+    fn stage11056_same_title_merge_groups_preserve_prior_outputs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let directory = temp.path();
+        let base_name = "[Merged] Same Game [B+U131072]";
+        let first = distinct_group_output(directory, base_name, "nsp", "0100123456780000", &[])?;
+        fs::write(&first, b"first group")?;
+        let second = distinct_group_output(
+            directory,
+            base_name,
+            "nsp",
+            "0100123456790000",
+            std::slice::from_ref(&first),
+        )?;
+        assert_eq!(
+            second,
+            directory.join(format!("{base_name} [0100123456790000].nsp"))
+        );
+        fs::write(&second, b"second group")?;
+        let third = distinct_group_output(
+            directory,
+            base_name,
+            "nsp",
+            "0100123456790000",
+            &[first.clone(), second.clone()],
+        )?;
+        assert_eq!(
+            third,
+            directory.join(format!("{base_name} [0100123456790000-2].nsp"))
+        );
+        let alias = directory.join("alias.nsp");
+        fs::hard_link(&first, &alias)?;
+        let alias_result = distinct_group_output(
+            directory,
+            "alias",
+            "nsp",
+            "0100123456800000",
+            std::slice::from_ref(&first),
+        )?;
+        assert_eq!(alias_result, directory.join("alias [0100123456800000].nsp"));
+        assert!(ensure_distinct_output([first.as_path(), second.as_path()], &alias).is_err());
+        assert_eq!(fs::read(&first)?, b"first group");
+        assert_eq!(fs::read(&second)?, b"second group");
+        assert_eq!(fs::read(&alias)?, b"first group");
+        Ok(())
+    }
+
+    #[test]
     fn already_integrated_single_source_is_not_a_merge_group() {
         let same_source = vec![
             candidate(0, "0100123456780000", ContentMetaType::Base),
@@ -3201,6 +3294,40 @@ mod tests {
             &mut |_| {},
         )?;
         assert_eq!(fs::read(&repaired)?, fs::read(&staged)?);
+        // Distinct direct and historical inputs may coexist in the same
+        // preparation pool. A repeated path must share its verified route,
+        // while the raw NSP remains untouched and input order is preserved.
+        let historical_input = temp.path().join("historical.nsz");
+        let mixed_work = temp.path().join("mixed-work");
+        fs::create_dir(&mixed_work)?;
+        let mixed_inputs = [
+            historical_input.clone(),
+            input.clone(),
+            staged.clone(),
+            input.clone(),
+            historical_input.clone(),
+        ];
+        let mixed_stage = mixed_work.join("prepared_0.nsp");
+        assert_eq!(
+            prepare_merge_inputs(
+                &mixed_inputs,
+                &mixed_work,
+                4,
+                None,
+                Some((&helper, &prod)),
+                &cancel,
+                &mut |_| {}
+            )?,
+            [
+                (historical_input.clone(), mixed_stage.clone()),
+                (input.clone(), input.clone()),
+                (staged.clone(), staged.clone()),
+                (input.clone(), input.clone()),
+                (historical_input, mixed_stage.clone()),
+            ]
+        );
+        assert_eq!(fs::read_dir(&mixed_work)?.count(), 1);
+        assert_eq!(fs::read(&mixed_stage)?, fs::read(&staged)?);
         let mut modified = raw.clone();
         *modified.last_mut().unwrap() ^= 1;
         fs::write(&packed, encode(&modified)?)?;

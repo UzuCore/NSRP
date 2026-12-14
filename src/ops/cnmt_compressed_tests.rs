@@ -988,6 +988,338 @@ fn stage4285_real_large_split_merge() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires authorized real multi-GiB ticketed raw NSP, keys and isolated QA output"]
+fn stage11057_real_multi_input_ticketed_compressed_merge() -> Result<()> {
+    use crate::ops::{
+        compress::{CompressOptions, compress_nsp},
+        merge::{MergeFormat, MergeOptions, merge_packages},
+        split::split_package,
+    };
+    let path = |key: &str| -> Result<PathBuf> {
+        Ok(PathBuf::from(
+            std::env::var_os(key).context("Missing isolated QA argument")?,
+        ))
+    };
+    let input = path("NSRP_STAGE4280_INPUT")?;
+    let prod = path("NSRP_STAGE4280_KEYS")?;
+    let root = path("NSRP_STAGE4280_OUTPUT")?;
+    ensure!(!root.exists(), "Refusing to overwrite prior QA workspace");
+    let guard = crate::atomic_file::open_stable_input(&input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+    ensure!(stamp.length > (4u64 << 30), "Real >4 GiB ROM required");
+    fs::create_dir_all(&root)?;
+    let resources = root.join("no-helpers");
+    fs::create_dir(&resources)?;
+    let helper = resources.join("nonexistent");
+    let cancel = AtomicBool::new(false);
+    let mut keys = KeySet::load_with_local_title_keys(&prod)?;
+    let compression = CompressOptions {
+        level: 1,
+        threads: 4,
+        block_mode: true,
+        long_mode: true,
+    };
+    let options = MergeOptions {
+        output_format: MergeFormat::Nsp,
+        compress_after: false,
+        use_game_title: false,
+        decompression_threads: 2,
+        compression: compression.clone(),
+    };
+    let split = split_package(
+        &input,
+        &root.join("split"),
+        &helper,
+        &prod,
+        false,
+        &cancel,
+        &mut |_| {},
+        &mut |line| println!("STAGE11057_SPLIT {line}"),
+    )?;
+    ensure!(
+        split.len() >= 2,
+        "Need independent base/update or DLC packages"
+    );
+    let baseline_start = std::time::Instant::now();
+    let baseline = merge_packages(
+        &split,
+        &root.join("baseline"),
+        true,
+        &resources,
+        &helper,
+        &prod,
+        &mut keys,
+        &options,
+        &cancel,
+        &mut |_| {},
+        &mut |_| {},
+    )?;
+    let baseline_ms = baseline_start.elapsed().as_millis();
+    ensure!(baseline.len() == 1, "Expected one baseline merge group");
+    let expected = large_member_snapshot(&baseline, false)?;
+    assert_eq!(large_nca_snapshot(&split)?, large_nca_snapshot(&baseline)?);
+    let compressed_dir = root.join("compressed");
+    fs::create_dir(&compressed_dir)?;
+    let mut compressed = Vec::new();
+    let mut ticketed = Vec::new();
+    for source in &split {
+        let mut output = compressed_dir.join(source.file_name().context("Missing split filename")?);
+        output.set_extension("nsz");
+        let stats = compress_nsp(
+            source,
+            &output,
+            &mut keys,
+            &compression,
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )?;
+        let entries = crate::ops::container::list_entries(&output, false)?;
+        if stats.ncz_count > 0
+            && entries
+                .iter()
+                .any(|entry| crate::formats::name::ends_with_ascii_case(&entry.name, ".tik"))
+        {
+            ticketed.push(output.clone());
+        }
+        println!(
+            "STAGE11057_COMPRESS raw_bytes={} encoded_bytes={} ncz={}",
+            stats.input_size, stats.output_size, stats.ncz_count
+        );
+        compressed.push(output);
+    }
+    ensure!(
+        !ticketed.is_empty(),
+        "No ticket-bearing compressed input was produced"
+    );
+    let compressed_guards = compressed
+        .iter()
+        .map(|p| -> Result<_> {
+            let file = crate::atomic_file::open_stable_input(p)?;
+            let stamp = crate::atomic_file::SourceStamp::capture(&file)?;
+            Ok((p.clone(), file, stamp))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut inputs = compressed.clone();
+    inputs.push(compressed[0].clone()); // duplicate literal path: do not stage/decode twice
+    let mut logs = Vec::new();
+    let start = std::time::Instant::now();
+    let mut fresh_keys = KeySet::load_with_local_title_keys(&prod)?;
+    let merged = merge_packages(
+        &inputs,
+        &root.join("compressed-merged"),
+        true,
+        &resources,
+        &helper,
+        &prod,
+        &mut fresh_keys,
+        &options,
+        &cancel,
+        &mut |_| {},
+        &mut |line| {
+            println!("STAGE11057_MERGE {line}");
+            logs.push(line);
+        },
+    )?;
+    let merge_ms = start.elapsed().as_millis();
+    ensure!(merged.len() == 1, "Expected one compressed merge group");
+    assert_eq!(large_member_snapshot(&merged, false)?, expected);
+    let digest = |p: &Path| -> Result<([u8; 32], u64)> {
+        let mut hash = Sha256::new();
+        let size = std::io::copy(&mut File::open(p)?, &mut hash)?;
+        Ok((hash.finalize().into(), size))
+    };
+    assert_eq!(digest(&merged[0])?, digest(&baseline[0])?);
+    let direct = ticketed
+        .iter()
+        .filter(|p| {
+            logs.iter().any(|line| {
+                line.starts_with("Verified NSZ:") && line.ends_with(&p.display().to_string())
+            })
+        })
+        .count();
+    // A split can legitimately separate a large ticketless Base from a
+    // small, predominantly compressed ticket-bearing Update. Neither may
+    // meet the normal-space direct policy. Correct fallback is a pass;
+    // do not weaken the production budget to satisfy a fixture assumption.
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.starts_with("Verified NSZ:") || line.contains("prepared_"))
+            .count(),
+        compressed.len(),
+        "Repeated literal input must not create a second preparation job"
+    );
+    for (p, file, stamp) in &compressed_guards {
+        crate::atomic_file::check_stable_input(p, file, stamp)?;
+    }
+    crate::atomic_file::check_stable_input(&input, &guard, &stamp)?;
+    println!(
+        "STAGE11057_MULTI_INPUT packages={} supplied={} ticketed={} direct_ticketed={} merged_members={} baseline_ms={baseline_ms} compressed_merge_ms={merge_ms} exact=true",
+        compressed.len(),
+        inputs.len(),
+        ticketed.len(),
+        direct,
+        expected.len()
+    );
+    Ok(())
+}
+
+/// Reuse the previous isolated split/baseline outputs as read-only test
+/// fixtures. A complete ticketed package overlaps a separate Update. The
+/// first input wins the equal-version Update selection, and the integrated
+/// direct input supplies the Base, exercising real mixed-route publication.
+#[test]
+#[ignore = "requires authorized original and Stage11057 isolated QA outputs"]
+fn stage11058_real_ticketed_overlap_direct_merge() -> Result<()> {
+    use crate::ops::{
+        compress::{CompressOptions, compress_nsp},
+        merge::{MergeFormat, MergeOptions, merge_packages},
+    };
+    let path = |key: &str| -> Result<PathBuf> {
+        Ok(PathBuf::from(
+            std::env::var_os(key).context("Missing isolated QA argument")?,
+        ))
+    };
+    let input = path("NSRP_STAGE4280_INPUT")?;
+    let prod = path("NSRP_STAGE4280_KEYS")?;
+    let root = path("NSRP_STAGE4280_OUTPUT")?;
+    let prepared = path("NSRP_STAGE11058_PREPARED")?;
+    ensure!(!root.exists(), "Refusing to overwrite prior QA workspace");
+    let list = |dir: &str, extension: &str| -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(prepared.join(dir))? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+            {
+                paths.push(entry.path());
+            }
+        }
+        paths.sort();
+        Ok(paths)
+    };
+    let baseline = list("baseline", "nsp")?;
+    let previous = list("compressed-merged", "nsp")?;
+    let compressed = list("compressed", "nsz")?;
+    ensure!(
+        baseline.len() == 1 && previous.len() == 1 && compressed.len() >= 2,
+        "Stage11057 fixtures incomplete"
+    );
+    let digest = |p: &Path| -> Result<([u8; 32], u64)> {
+        let mut hash = Sha256::new();
+        let size = std::io::copy(&mut File::open(p)?, &mut hash)?;
+        Ok((hash.finalize().into(), size))
+    };
+    let reference = digest(&baseline[0])?;
+    assert_eq!(digest(&previous[0])?, reference);
+    println!(
+        "STAGE11058_SPLIT_RECHECK bytes={} whole_hash_exact=true",
+        reference.1
+    );
+    let guard = crate::atomic_file::open_stable_input(&input)?;
+    let stamp = crate::atomic_file::SourceStamp::capture(&guard)?;
+    ensure!(stamp.length > (4u64 << 30));
+    fs::create_dir_all(&root)?;
+    let cancel = AtomicBool::new(false);
+    let mut keys = KeySet::load_with_local_title_keys(&prod)?;
+    let compression = CompressOptions {
+        level: 1,
+        threads: 4,
+        block_mode: true,
+        long_mode: true,
+    };
+    let mut selected = None;
+    for p in &compressed {
+        let entries = crate::ops::container::list_entries(p, false)?;
+        if entries
+            .iter()
+            .any(|e| crate::formats::name::ends_with_ascii_case(&e.name, ".tik"))
+            && entries
+                .iter()
+                .any(|e| crate::formats::name::ends_with_ascii_case(&e.name, ".ncz"))
+        {
+            selected = Some(p.clone());
+            break;
+        }
+    }
+    let selected = selected.context("No independent ticketed compressed package")?;
+    let full = root.join("full-ticketed.nsz");
+    let stats = compress_nsp(
+        &input,
+        &full,
+        &mut keys,
+        &compression,
+        &cancel,
+        &mut |_| {},
+        &mut |_| {},
+    )?;
+    ensure!(stats.ncz_count > 0);
+    ensure!(
+        crate::ops::container::list_entries(&full, false)?
+            .iter()
+            .any(|e| crate::formats::name::ends_with_ascii_case(&e.name, ".tik"))
+    );
+    println!(
+        "STAGE11058_FULL_COMPRESS input_bytes={} encoded_bytes={} ncz={}",
+        stats.input_size, stats.output_size, stats.ncz_count
+    );
+    let mut fresh_keys = KeySet::load_with_local_title_keys(&prod)?;
+    let resources = root.join("no-helpers");
+    fs::create_dir(&resources)?;
+    let inputs = [selected.clone(), full.clone(), selected];
+    let mut logs = Vec::new();
+    let start = std::time::Instant::now();
+    let merged = merge_packages(
+        &inputs,
+        &root.join("merged"),
+        true,
+        &resources,
+        &resources.join("nonexistent"),
+        &prod,
+        &mut fresh_keys,
+        &MergeOptions {
+            output_format: MergeFormat::Nsp,
+            compress_after: false,
+            use_game_title: false,
+            decompression_threads: 2,
+            compression,
+        },
+        &cancel,
+        &mut |_| {},
+        &mut |line| {
+            println!("STAGE11058_MERGE {line}");
+            logs.push(line);
+        },
+    )?;
+    let elapsed = start.elapsed().as_millis();
+    ensure!(merged.len() == 1, "Expected one overlap merge group");
+    assert_eq!(digest(&merged[0])?, reference);
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.starts_with("Verified NSZ:")
+                && line.ends_with(&full.display().to_string()))
+            .count(),
+        1,
+        "Integrated ticketed input must qualify for the direct route"
+    );
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.starts_with("Verified NSZ:") || line.contains("prepared_"))
+            .count(),
+        2
+    );
+    crate::atomic_file::check_stable_input(&input, &guard, &stamp)?;
+    println!(
+        "STAGE11058_OVERLAP unique_inputs=2 supplied=3 full_direct=true merged_bytes={} elapsed_ms={elapsed} whole_hash_exact=true",
+        reference.1
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "real authorized raw NCA encode benchmark; isolated keys and temporary output"]
 fn stage4256_real_ncz_encode_digest_abba() -> Result<()> {
     use crate::formats::ncz_stream::write_nca_region_to_ncz_unhashed;
